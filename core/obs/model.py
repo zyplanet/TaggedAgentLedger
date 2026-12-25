@@ -45,7 +45,10 @@ VACUUM_MIN_DELETED = 5000
 HISTS: dict[str, list[float]] = {
     "count": [0, 1, 3, 6, 10],  # [0],[1],[2-3],[4-6],[7-10],[11+]
     "coverage": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],  # 10 buckets [0,.1)..[.9,1.0]
-    "dur": [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000],  # 11 buckets in ms
+    # E29-1: real recall latency is seconds (1.1-6.7s measured), so 15 buckets
+    # up to 20s; the last bucket is open-ended and its quantile estimate is the
+    # lower edge (reported with *_open=True).
+    "dur": [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000],  # 15 buckets in ms
 }
 
 # -- R1..R9 advice thresholds (design §4.4, frozen v1) ----------------------
@@ -383,16 +386,17 @@ def hist_add(hist: Sequence[int], value: float, name: str) -> None:
         hist[idx] += 1
 
 
-def hist_percentile_est(hist: Sequence[int], name: str, q: float) -> float | None:
+def hist_percentile(hist: Sequence[int], name: str, q: float) -> tuple[float | None, bool]:
     """Estimate a quantile from a fixed-bucket histogram (linear in bucket).
 
-    Returns None for an empty histogram. The open-ended last bucket uses its
-    lower edge as the estimate (it is the only honest value we have).
+    Returns ``(value, is_open)``: None for an empty histogram; when the quantile
+    falls in the open-ended last bucket the value is that bucket's lower edge
+    and ``is_open`` is True (E29-1: reports print ``>=<boundary>``).
     """
     edges = HISTS.get(name) or []
     total = sum(int(n) for n in hist)
     if total <= 0:
-        return None
+        return None, False
     target = max(1.0, q * total)
     cum = 0
     for i, n in enumerate(hist):
@@ -403,11 +407,17 @@ def hist_percentile_est(hist: Sequence[int], name: str, q: float) -> float | Non
             frac = (target - cum) / float(n)
             lower = 0.0 if i == 0 else float(edges[i - 1])
             if i >= len(edges):
-                return lower  # open-ended bucket: no honest upper edge
+                return lower, True  # open-ended bucket: no honest upper edge
             upper = float(edges[i])
-            return lower + (upper - lower) * frac
+            return lower + (upper - lower) * frac, False
         cum += n
-    return float(edges[-1]) if edges else None
+    return (float(edges[-1]) if edges else None), False
+
+
+def hist_percentile_est(hist: Sequence[int], name: str, q: float) -> float | None:
+    """Value-only convenience wrapper (see ``hist_percentile``)."""
+    value, _is_open = hist_percentile(hist, name, q)
+    return value
 
 
 def hist_max_upper(hist: Sequence[int], name: str) -> float | None:
@@ -521,6 +531,7 @@ __all__ = [
     "hist_add",
     "hist_bucket",
     "hist_max_upper",
+    "hist_percentile",
     "hist_percentile_est",
     "hist_sum",
     "is_template_shape",

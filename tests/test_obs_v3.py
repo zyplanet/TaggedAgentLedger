@@ -264,16 +264,10 @@ def test_zero_hit_template_window_has_corpus_missing_and_missed_terms(tmp_path):
 # -- E20: R9 is live-gated like R8 -------------------------------------------
 
 
-def test_r9_only_fires_in_live_windows(tmp_path):
+def test_r9_live_gate_and_v2_proxy_hold(tmp_path):
+    """E20 live gate stays; E29-3 disables the ref-driven rules until v2."""
     store = ObsStore(tmp_path / "obs.db")
     try:
-        # 12 memories injected 5x each, no ref signals -> R9 candidates
-        events = []
-        for i in range(12):
-            for k in range(5):
-                events.append(_event(BASE + timedelta(seconds=k), injected=1, candidates=1,
-                                     origin="replay"))
-        # give every event a distinct memory id by rewriting items via build
         evs = []
         for i in range(12):
             for k in range(5):
@@ -285,10 +279,11 @@ def test_r9_only_fires_in_live_windows(tmp_path):
         _seed(store, evs)
         adv = report.advice(store, "24h", now=BASE + timedelta(hours=1), origins=("replay",))
         assert adv["live_only_rules_skipped"] == ["R8", "R9"]
-        assert "R9" not in {it["rule"] for it in adv["items"]}
-        assert "R8" not in {it["rule"] for it in adv["items"]}
+        assert adv["ref_rules_disabled"] == ["R6", "R9"]
+        live = {"R4", "R6", "R8", "R9"}
+        assert not (live & {it["rule"] for it in adv["items"]})
 
-        # same events as live -> R9 fires
+        # same events as live -> live_only_rules_skipped is gone, R6/R9 still off
         live_events = []
         for e in evs:
             e2 = _event(BASE + timedelta(seconds=1), injected=1, candidates=1)
@@ -300,10 +295,66 @@ def test_r9_only_fires_in_live_windows(tmp_path):
             _seed(store2, live_events)
             adv2 = report.advice(store2, "24h", now=BASE + timedelta(hours=1))
             rules = {it["rule"] for it in adv2["items"]}
-            assert "R9" in rules
             assert "live_only_rules_skipped" not in adv2
+            assert adv2["ref_rules_disabled"] == ["R6", "R9"]
+            assert "R9" not in rules and "R6" not in rules
+            assert "note : ref(proxy) is a provisional proxy (O1 pending)" in report.render_advice(adv2)
         finally:
             store2.close()
+    finally:
+        store.close()
+
+
+def test_e29_dur_buckets_seconds_scale_and_open_flag(tmp_path):
+    """E29-1: 6700ms lands in the 5-10s bucket; >20s reports >=20000 with open flag."""
+    store = ObsStore(tmp_path / "obs.db")
+    try:
+        evs = [_event(BASE, injected=1, dur=6700.0) for _ in range(30)]
+        _seed(store, evs)
+        h = report.health(store, "24h", now=BASE + timedelta(hours=1))
+        # bucket [5000,10000): p95 interpolates inside it, not clamped at 1000
+        assert 5000.0 <= h["latency_ms"]["p95_est"] < 10000.0
+        assert h["latency_ms"]["p95_open"] is False and h["latency_ms"]["p50_open"] is False
+        assert h["latency_ms"]["max"] == 6700.0
+        text = report.render_health(h)
+        assert "≥" not in text.split("latency_ms")[1].splitlines()[0]
+        # rollup stores the same 15-bucket shape
+        daily = rollup.RollupDay.build(model.local_day(BASE), evs, [])
+        assert len(daily["dur_hist"]) == 15
+        assert daily["dur_hist"][12] == 30  # [5000,10000)
+    finally:
+        store.close()
+
+    store2 = ObsStore(tmp_path / "obs2.db")
+    try:
+        evs = [_event(BASE, injected=1, dur=30000.0) for _ in range(30)]
+        _seed(store2, evs)
+        h = report.health(store2, "24h", now=BASE + timedelta(hours=1))
+        assert h["latency_ms"]["p95_est"] == 20000.0 and h["latency_ms"]["p95_open"] is True
+        assert h["latency_ms"]["p50_open"] is True
+        line = [ln for ln in report.render_health(h).splitlines() if ln.startswith("latency_ms")][0]
+        assert "p95_est=≥20000" in line
+    finally:
+        store2.close()
+
+
+def test_e29_bad_queries_five_len_buckets_and_worst_cell(tmp_path):
+    store = ObsStore(tmp_path / "obs.db")
+    try:
+        long_q = "模板噪声 " * 130  # ~650 chars, multiline via prefix
+        long_q = "Rules\n模板噪声 织团\nline3\nline4\n" + long_q
+        mid_q = TEMPLATE_QUERY  # ~270 chars -> 200-600 bucket
+        events = ([_event(BASE, query=long_q, injected=0, candidates=0) for _ in range(10)]
+                  + [_event(BASE, query=mid_q, injected=0, candidates=0) for _ in range(10)])
+        _seed(store, events)
+        bq = report.bad_queries(store, "24h", now=BASE + timedelta(hours=1))
+        labels = [b["bucket"] for b in bq["dims"]["len"]]
+        assert labels == ["≤20", "20-80", "80-200", "200-600", ">600"]
+        by = {b["bucket"]: b for b in bq["dims"]["len"]}
+        assert by[">600"]["n"] == 10 and by["200-600"]["n"] == 10
+        wc = bq["worst_cell"]
+        assert wc["cell"] == "len>600 × multiline" and wc["n"] == 10
+        assert wc["sample_hash"] == events[0].query_hash
     finally:
         store.close()
 

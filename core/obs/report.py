@@ -391,6 +391,10 @@ def _summary_metrics(
         ref_memories = sum(1 for rec in memory_day.values() if int(rec.get("ref_n") or 0) > 0)
     else:
         ref_memories = len(agg["ref_memories"])
+    dur_p50, dur_p50_open = model.hist_percentile(agg["dur_hist"], "dur", 0.50)
+    dur_p95, dur_p95_open = model.hist_percentile(agg["dur_hist"], "dur", 0.95)
+    search_p50, search_p50_open = model.hist_percentile(agg["search_dur_hist"], "dur", 0.50)
+    search_p95, search_p95_open = model.hist_percentile(agg["search_dur_hist"], "dur", 0.95)
     return {
         "events": n,
         "ok_n": int(agg["ok_n"]),
@@ -410,11 +414,15 @@ def _summary_metrics(
         "budget_cut_rate": _rate(drop.get("budget", 0), candidates_total),
         "low_cov_rate": _rate(drop.get("low_coverage", 0), candidates_total),
         "dup_rate": _rate(drop.get("duplicate", 0), candidates_total),
-        "p50_ms_est": _round(model.hist_percentile_est(agg["dur_hist"], "dur", 0.50)),
-        "p95_ms_est": _round(model.hist_percentile_est(agg["dur_hist"], "dur", 0.95)),
+        "p50_ms_est": _round(dur_p50),
+        "p95_ms_est": _round(dur_p95),
+        "p50_ms_open": dur_p50_open,
+        "p95_ms_open": dur_p95_open,
         "max_ms": agg["max_dur_ms"],
-        "search_p50_ms_est": _round(model.hist_percentile_est(agg["search_dur_hist"], "dur", 0.50)),
-        "search_p95_ms_est": _round(model.hist_percentile_est(agg["search_dur_hist"], "dur", 0.95)),
+        "search_p50_ms_est": _round(search_p50),
+        "search_p95_ms_est": _round(search_p95),
+        "search_p50_ms_open": search_p50_open,
+        "search_p95_ms_open": search_p95_open,
         "search_source": {"cache": int(agg["cache_n"]), "search": int(agg["search_n"]),
                           "cache_share": _rate(agg["cache_n"], int(agg["cache_n"]) + int(agg["search_n"]))},
         "cache_share": _rate(agg["cache_n"], int(agg["cache_n"]) + int(agg["search_n"])),
@@ -504,6 +512,11 @@ def advice(
         "notes": [],
         "status": "ok",
     }
+    # E29-3: ref(proxy) is not trustworthy yet on real room queries (whole-message
+    # queries make lexical_reuse ~always true), so the ref-driven rules are off
+    # until the v2 proxy (assistant-side text, query-word exclusion, df<=5%) lands.
+    ref_rules_disabled = ("R6", "R9")
+    out["ref_rules_disabled"] = list(ref_rules_disabled)
     live_window = "live" in data["origins"]
     if not live_window:
         out["live_only_rules_skipped"] = ["R8", "R9"]
@@ -598,7 +611,8 @@ def advice(
     # R6 injection not sticking (+ E6 dedup_empty note)
     dedup_note = m["dedup_empty_rate"] >= T["r6_dedup_empty_note"]
     if (
-        m["injected_n"] >= T["r6_injected_min"]
+        "R6" not in ref_rules_disabled
+        and m["injected_n"] >= T["r6_injected_min"]
         and _rate(m["ref_rows"], m["injected_n"]) < T["r6_ref_ratio"]
         and m["zero_hit_rate"] <= T["r6_zero_hit_max"]
     ):
@@ -671,8 +685,8 @@ def advice(
         {"memory_id": mid, "injected_n": rec["injected_n"], "ref_n": rec["ref_n"]}
         for mid, rec in data["memory_day"].items()
         if rec["injected_n"] >= int(T["r9_injected_min"]) and rec["ref_n"] == 0
-    ] if live_window else []
-    if live_window and len(noisy) >= int(T["r9_redundant_min"]):
+    ] if live_window and "R9" not in ref_rules_disabled else []
+    if live_window and "R9" not in ref_rules_disabled and len(noisy) >= int(T["r9_redundant_min"]):
         add("R9", "redundant_memories", {"redundant": len(noisy), "injected_min": int(T["r9_injected_min"])},
             int(T["r9_redundant_min"]),
             "down-weight or merge candidates (ref is a proxy signal, not a verdict)",
@@ -690,6 +704,18 @@ def _term_in_main_store(main_store: Any, term: str) -> bool:
     """True when at least one live row's text contains the term (df > 0)."""
     rows = main_store.live_rows()
     return any(term in (row.text or "").lower() for row in rows)
+
+
+def _len_bucket(n: int) -> str:
+    if n <= 20:
+        return "≤20"
+    if n <= 80:
+        return "20-80"
+    if n <= 200:
+        return "80-200"
+    if n <= 600:
+        return "200-600"
+    return ">600"
 
 
 def _repeat_split(events: Sequence[model.RecallEvent]) -> dict[str, Any]:
@@ -750,8 +776,10 @@ def health(
         "zero_hit_rate": m["zero_hit_rate"],
         "dedup_empty_n": m["dedup_empty_n"],
         "dedup_empty_rate": m["dedup_empty_rate"],
-        "latency_ms": {"p50_est": m["p50_ms_est"], "p95_est": m["p95_ms_est"], "max": m["max_ms"]},
-        "search_ms": {"p50_est": m["search_p50_ms_est"], "p95_est": m["search_p95_ms_est"]},
+        "latency_ms": {"p50_est": m["p50_ms_est"], "p95_est": m["p95_ms_est"], "max": m["max_ms"],
+                       "p50_open": m["p50_ms_open"], "p95_open": m["p95_ms_open"]},
+        "search_ms": {"p50_est": m["search_p50_ms_est"], "p95_est": m["search_p95_ms_est"],
+                      "p50_open": m["search_p50_ms_open"], "p95_open": m["search_p95_ms_open"]},
         "search_source": {"cache": m["search_source"]["cache"], "search": m["search_source"]["search"],
                           "cache_share": m["cache_share"]},
         "coverage": {"p50_est": m["coverage_p50_est"], "low_rate": m["low_coverage_rate"]},
@@ -991,12 +1019,15 @@ def bad_queries(
             out.append(rec)
         return out
 
-    by_len = [
-        ("≤20", [e for e in events if e.query_len <= 20]),
-        ("20-80", [e for e in events if 20 < e.query_len <= 80]),
-        ("80-200", [e for e in events if 80 < e.query_len <= 200]),
-        (">200", [e for e in events if e.query_len > 200]),
+    # E29-2: real room queries are 587-1556 chars, so the top bucket is split
+    len_preds = [
+        ("≤20", lambda n: n <= 20),
+        ("20-80", lambda n: 20 < n <= 80),
+        ("80-200", lambda n: 80 < n <= 200),
+        ("200-600", lambda n: 200 < n <= 600),
+        (">600", lambda n: n > 600),
     ]
+    by_len = [(label, [e for e in events if pred(e.query_len)]) for label, pred in len_preds]
     multiline = [e for e in events if _is_multiline(e)]
     single = [e for e in events if not _is_multiline(e)]
     seen: set[tuple[str, str]] = set()
@@ -1015,18 +1046,23 @@ def bad_queries(
         by_tier.setdefault(best or "none", []).append(e)
 
     worst = None
-    cell = [e for e in events if e.query_len > 200 and _is_multiline(e)]
-    if cell:
-        rec = _bucket_metrics(cell)
-        sample = sorted(cell, key=lambda e: (e.count, e.ts))[0]
-        worst = {
-            "cell": "len>200 × multiline",
-            "n": rec["n"],
-            "hit_rate": rec["hit_rate"],
-            "zero_hit": rec["zero_hit"],
-            "sample_hash": sample.query_hash,
-            "sample": sample.query_trim[:80],
-        }
+    # E29-2: longest populated length bucket among template-shaped events
+    for label, _pred in reversed(len_preds):
+        if label in ("≤20", "20-80", "80-200"):
+            continue
+        cell = [e for e in events if _len_bucket(e.query_len) == label and _is_multiline(e)]
+        if cell:
+            rec = _bucket_metrics(cell)
+            sample = sorted(cell, key=lambda e: (e.count, e.ts))[0]
+            worst = {
+                "cell": f"len{label} × multiline",
+                "n": rec["n"],
+                "hit_rate": rec["hit_rate"],
+                "zero_hit": rec["zero_hit"],
+                "sample_hash": sample.query_hash,
+                "sample": sample.query_trim[:80],
+            }
+            break
     return {
         "kind": "bad-queries",
         "window": window,
@@ -1083,6 +1119,13 @@ def _fmt(value: Any) -> str:
     return "-" if value is None else str(value)
 
 
+def _lat(value: Any, is_open: Any = False) -> str:
+    """Latency quantile render: open-ended bucket -> ``>=boundary`` (E29-1)."""
+    if value is None:
+        return "-"
+    return f"≥{value}" if is_open else str(value)
+
+
 def render_health(d: dict[str, Any]) -> str:
     lat = d["latency_ms"]
     lines = [
@@ -1091,8 +1134,10 @@ def render_health(d: dict[str, Any]) -> str:
         f"events          : {d['events']}  (ok={d['ok_n']} empty={d['empty_n']} error={d['error_n']})",
         f"hit_rate        : {d['hit_rate']:.2f}   zero_hit={d['zero_hit_rate']:.2f}   "
         f"dedup_empty={d['dedup_empty_rate']:.2f} ({d['dedup_empty_n']})   error_rate={d['error_rate']:.2f}",
-        f"latency_ms      : p50_est={_fmt(lat['p50_est'])}  p95_est={_fmt(lat['p95_est'])}  "
-        f"max={_fmt(lat['max'])}  | search_ms p95_est={_fmt(d['search_ms']['p95_est'])}",
+        f"latency_ms      : p50_est={_lat(lat['p50_est'], lat.get('p50_open'))}  "
+        f"p95_est={_lat(lat['p95_est'], lat.get('p95_open'))}  "
+        f"max={_fmt(lat['max'])}  | search_ms p95_est="
+        f"{_lat(d['search_ms']['p95_est'], d['search_ms'].get('p95_open'))}",
         f"search_source   : cache={d['search_source']['cache']} / search={d['search_source']['search']} "
         f"(cache_share={d['search_source']['cache_share']:.2f})",
         f"coverage        : p50_est={_fmt(d['coverage']['p50_est'])}  low(<0.4)={d['coverage']['low_rate']:.2f}",
@@ -1114,7 +1159,8 @@ def render_health(d: dict[str, Any]) -> str:
         f"repeat_query    : {d['repeat_query']['n']} / {d['events']} ({d['repeat_query']['rate']:.2f})"
         + ("  top: " + " ".join(f"{h}×{c}" for h, _t, c in d["repeat_query"]["top"][:1]) if d["repeat_query"]["top"] else ""),
         f"ref(proxy)      : lexical_reuse={d['ref_proxy']['lexical_reuse']}  "
-        f"searched_again={d['ref_proxy']['searched_again']}  memories_touched={d['ref_proxy']['memories_touched']}",
+        f"searched_again={d['ref_proxy']['searched_again']}  memories_touched={d['ref_proxy']['memories_touched']}"
+        "  (proxy; O1 pending; R6/R9 off)",
         f"obs_health      : size={d['obs_health']['size_bytes']}B  page={d['obs_health']['page_bytes']}B  "
         f"last_rollup_day={_fmt(d['obs_health']['last_rollup_day'] or None)}  "
         f"retention={'ok' if not d['obs_health']['last_cleanup_error'] else 'ERROR: ' + d['obs_health']['last_cleanup_error']}"
@@ -1139,6 +1185,11 @@ def render_advice(d: dict[str, Any]) -> str:
         lines.append(f"     → 旋钮: {it['knob']}  证据: {it['evidence']}  建议验证: {it['verify_cmd']}")
     for note in d.get("notes", []):
         lines.append(f"note : {note}")
+    if d.get("ref_rules_disabled"):
+        lines.append(
+            "note : ref(proxy) is a provisional proxy (O1 pending); "
+            f"rules disabled until v2: {', '.join(d['ref_rules_disabled'])}"
+        )
     return "\n".join(lines)
 
 
