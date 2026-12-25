@@ -48,7 +48,8 @@ HISTS: dict[str, list[float]] = {
     # E29-1: real recall latency is seconds (1.1-6.7s measured), so 15 buckets
     # up to 20s; the last bucket is open-ended and its quantile estimate is the
     # lower edge (reported with *_open=True).
-    "dur": [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000],  # 15 buckets in ms
+    "dur": [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000,
+            60000, 120000],  # E30-1: 17 buckets up to 120s
 }
 
 # -- R1..R9 advice thresholds (design §4.4, frozen v1) ----------------------
@@ -131,6 +132,7 @@ class RecallEvent:
     items: list[dict[str, Any]] = field(default_factory=list)
     corpus_missing: list[str] = field(default_factory=list)
     missed: list[str] = field(default_factory=list)
+    cold_start: int = 0
     origin: str = "live"
 
     def to_row(self) -> tuple[Any, ...]:
@@ -159,6 +161,7 @@ class RecallEvent:
             json.dumps(self.items, ensure_ascii=False, separators=(",", ":")),
             json.dumps(self.corpus_missing, ensure_ascii=False, separators=(",", ":")),
             json.dumps(self.missed, ensure_ascii=False, separators=(",", ":")),
+            int(self.cold_start or 0),
             self.origin,
         )
 
@@ -168,7 +171,7 @@ ROW_COLUMNS = (
     "query_len", "query_terms", "query_lines", "count", "candidates", "skipped_ledger",
     "coverage_min", "coverage_max", "outcome", "error", "duration_ms",
     "search_ms", "search_source", "tiers_json", "items_json",
-    "corpus_missing_json", "missed_json", "origin",
+    "corpus_missing_json", "missed_json", "cold_start", "origin",
 )
 
 
@@ -200,6 +203,7 @@ def row_to_event(row: Any) -> RecallEvent:
         items=list(_maybe_json(get("items_json"))),
         corpus_missing=list(_maybe_json(get("corpus_missing_json") or "[]")),
         missed=list(_maybe_json(get("missed_json") or "[]")),
+        cold_start=int(get("cold_start") or 0) if get("cold_start") is not None else 0,
         origin=get("origin") or "live",
     )
 
@@ -275,6 +279,7 @@ def build_event(
     origin: str = "live",
     profile: str = "",
     project: str = "",
+    cold_start: bool = False,
 ) -> RecallEvent:
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
 
@@ -345,6 +350,7 @@ def build_event(
         items=[item_projection(ev) for ev in injected[:MAX_ITEMS]],
         corpus_missing=corpus_missing,
         missed=missed,
+        cold_start=1 if cold_start else 0,
         origin=origin,
     )
 

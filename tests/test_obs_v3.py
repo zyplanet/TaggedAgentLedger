@@ -153,7 +153,8 @@ def test_rolled_window_reports_search_source_and_max_latency(tmp_path):
         assert h["latency_ms"]["max"] is not None and h["latency_ms"]["max"] >= 10.0
         text = report.render_health(h)
         assert "cache=28 / search=56" in text
-        assert "max=-" not in text
+        lat_line = [ln for ln in text.splitlines() if ln.startswith("latency_ms")][0]
+        assert "max=-" not in lat_line  # warm-only max is present even in a rolled window
     finally:
         store.close()
 
@@ -306,36 +307,106 @@ def test_r9_live_gate_and_v2_proxy_hold(tmp_path):
 
 
 def test_e29_dur_buckets_seconds_scale_and_open_flag(tmp_path):
-    """E29-1: 6700ms lands in the 5-10s bucket; >20s reports >=20000 with open flag."""
+    """E29-1/E30-1: 6700ms -> 5-10s bucket; 80s -> 60-120s; >120s -> open lower bound."""
     store = ObsStore(tmp_path / "obs.db")
     try:
         evs = [_event(BASE, injected=1, dur=6700.0) for _ in range(30)]
         _seed(store, evs)
         h = report.health(store, "24h", now=BASE + timedelta(hours=1))
-        # bucket [5000,10000): p95 interpolates inside it, not clamped at 1000
         assert 5000.0 <= h["latency_ms"]["p95_est"] < 10000.0
         assert h["latency_ms"]["p95_open"] is False and h["latency_ms"]["p50_open"] is False
         assert h["latency_ms"]["max"] == 6700.0
-        text = report.render_health(h)
-        assert "≥" not in text.split("latency_ms")[1].splitlines()[0]
-        # rollup stores the same 15-bucket shape
         daily = rollup.RollupDay.build(model.local_day(BASE), evs, [])
-        assert len(daily["dur_hist"]) == 15
+        assert len(daily["dur_hist"]) == 17
         assert daily["dur_hist"][12] == 30  # [5000,10000)
     finally:
         store.close()
 
+    # E30-1: the 80s cold-start reading lands in 60-120s, no longer open
     store2 = ObsStore(tmp_path / "obs2.db")
     try:
-        evs = [_event(BASE, injected=1, dur=30000.0) for _ in range(30)]
+        evs = [_event(BASE, injected=1, dur=80000.0) for _ in range(30)]
         _seed(store2, evs)
         h = report.health(store2, "24h", now=BASE + timedelta(hours=1))
-        assert h["latency_ms"]["p95_est"] == 20000.0 and h["latency_ms"]["p95_open"] is True
-        assert h["latency_ms"]["p50_open"] is True
-        line = [ln for ln in report.render_health(h).splitlines() if ln.startswith("latency_ms")][0]
-        assert "p95_est=≥20000" in line
+        assert 60000.0 <= h["latency_ms"]["p95_est"] < 120000.0
+        assert h["latency_ms"]["p95_open"] is False
+        daily = rollup.RollupDay.build(model.local_day(BASE), evs, [])
+        assert daily["dur_hist"][15] == 30  # (60000,120000]
     finally:
         store2.close()
+
+    # open bucket (>120s) -> lower bound + *_open True + text render
+    store3 = ObsStore(tmp_path / "obs3.db")
+    try:
+        evs = [_event(BASE, injected=1, dur=200000.0) for _ in range(30)]
+        _seed(store3, evs)
+        h = report.health(store3, "24h", now=BASE + timedelta(hours=1))
+        assert h["latency_ms"]["p95_est"] == 120000.0 and h["latency_ms"]["p95_open"] is True
+        assert h["latency_ms"]["p50_open"] is True
+        line = [ln for ln in report.render_health(h).splitlines() if ln.startswith("latency_ms")][0]
+        assert "p95_est=≥120000" in line
+        adv = report.advice(store3, "24h", now=BASE + timedelta(hours=1))
+        assert any("lower bound (open bucket)" in n for n in adv["notes"])
+    finally:
+        store3.close()
+
+
+def test_e30_cold_start_excluded_from_latency_but_counted(tmp_path):
+    store = ObsStore(tmp_path / "obs.db")
+    try:
+        cold = _event(BASE, injected=1, dur=80000.0)
+        cold.cold_start = 1
+        warm = [_event(BASE, injected=1, dur=5000.0) for _ in range(29)]
+        evs = [cold] + warm
+        _seed(store, evs)
+        daily = rollup.RollupDay.build(model.local_day(BASE), evs, [])
+        assert daily["events"] == 30 and daily["hit_rate"] == 1.0  # cold still counted as a call
+        assert sum(daily["dur_hist"]) == 29 and daily["dur_hist"][15] == 0
+        assert daily["cold_n"] == 1 and daily["cold_max_ms"] == 80000.0
+        assert daily["max_dur_ms"] == 5000.0
+
+        h = report.health(store, "24h", now=BASE + timedelta(hours=1))
+        assert h["events"] == 30 and h["hit_rate"] == 1.0
+        assert h["latency_ms"]["max"] == 5000.0  # warm-only
+        assert h["latency_ms"]["p95_est"] < 10000.0
+        assert h["cold_start"] == {"n": 1, "max": 80000.0}
+        assert "cold_start      : n=1  max=80000.0" in report.render_health(h)
+    finally:
+        store.close()
+
+
+def test_e30_additive_columns_migrate_in_place(tmp_path):
+    """E30-4: a deployed sidecar missing only additive columns migrates, keeps rows."""
+    from core.obs.api import ObsRecorder
+
+    path = tmp_path / "obs.db"
+    seed = ObsRecorder(path)
+    assert seed.record_recall(_event(BASE, injected=1)) is not None
+    seed.close()
+    # simulate the pre-E30 file: drop the additive columns, keep everything else
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE recall_event DROP COLUMN cold_start")
+    conn.execute("ALTER TABLE obs_daily DROP COLUMN cold_n")
+    conn.execute("ALTER TABLE obs_daily DROP COLUMN cold_max_ms")
+    conn.commit()
+    conn.close()
+
+    rec = ObsRecorder(path)
+    got = rec.record_recall(_event(BASE, injected=2))
+    assert got is not None and rec.suppressed == 0 and rec.degraded is False
+    obs = ObsStore(path)
+    try:
+        assert obs.get_meta("schema_version") == "1"
+        cols = {r[1] for r in obs._conn.execute("PRAGMA table_info(recall_event)").fetchall()}
+        assert "cold_start" in cols
+        eccols = {r[1] for r in obs._conn.execute("PRAGMA table_info(obs_daily)").fetchall()}
+        assert {"cold_n", "cold_max_ms"} <= eccols
+        assert len(obs.all_events()) == 2  # the pre-E30 row survived
+        h = report.health(obs, "24h", now=BASE + timedelta(hours=1))
+        assert h["events"] == 2 and h["cold_start"]["n"] == 0
+    finally:
+        obs.close()
+        rec.close()
 
 
 def test_e29_bad_queries_five_len_buckets_and_worst_cell(tmp_path):

@@ -89,3 +89,6 @@ class TieredResult:
     # Pure diagnostic (obs): wall time of the whole tiered_search call, so a
     # cached result carries the real search cost instead of a warm-path 0 ms.
     duration_ms: float = 0.0
+    # Pure diagnostic (obs, E30-2): True when this search was the first one in
+    # the process for this store (index build / cold start).
+    cold_start: bool = False

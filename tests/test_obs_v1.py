@@ -141,7 +141,9 @@ def test_hist_buckets_are_fixed_edges():
     assert hist_bucket(0.5, "dur") == 0 and hist_bucket(3.0, "dur") == 2
     # E29-1: 15 dur buckets up to 20s; 5s == edge index 11, 25s is the open bucket
     assert hist_bucket(5000, "dur") == 11 and hist_bucket(6700, "dur") == 12
-    assert hist_bucket(25000, "dur") == 14 and len(obs_model.HISTS["dur"]) == 14  # 15 buckets
+    # E30-1: 17 dur buckets up to 120s (16 edges)
+    assert hist_bucket(25000, "dur") == 14 and len(obs_model.HISTS["dur"]) == 16
+    assert hist_bucket(80000, "dur") == 15 and hist_bucket(200000, "dur") == 16
 
 
 def test_event_row_roundtrip():

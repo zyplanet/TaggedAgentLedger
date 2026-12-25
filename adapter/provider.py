@@ -291,6 +291,7 @@ class LedgerProvider(MemoryProvider):
         self._obs_df: dict[str, int] = {}
         self._obs_df_rows = 0
         self._obs_df_sync = 0
+        self._search_warm = False  # E30-2: first search in this process is a cold start
         self._seen: set[tuple[str, str]] = set()
         self._sync_calls = 0
         self._ledger_migrated = 0
@@ -372,6 +373,7 @@ class LedgerProvider(MemoryProvider):
             self._obs_df = {}
             self._obs_df_rows = 0
             self._obs_df_sync = 0
+            self._search_warm = False
             self._sync_calls = 0
             self._ledger_migrated = 0
             self._memory_write_warning = ""
@@ -399,6 +401,7 @@ class LedgerProvider(MemoryProvider):
             self._last_recall = None
             self._obs_df = {}
             self._obs_df_rows = 0
+            self._search_warm = False
             obs, self._obs = self._obs, None
             if obs is not None:
                 obs.close()
@@ -460,7 +463,9 @@ class LedgerProvider(MemoryProvider):
 
     def _run_search(self, query: str, session_id: str) -> TieredResult:
         assert self._store is not None
-        return self._store.tiered_search(
+        cold = not self._search_warm
+        self._search_warm = True
+        result = self._store.tiered_search(
             query,
             **self._scope_kwargs(session_id),
             budgets=self._budgets,
@@ -468,6 +473,11 @@ class LedgerProvider(MemoryProvider):
             final_limit=self._final_limit,
             min_coverage=self._min_coverage,
         )
+        try:
+            result.cold_start = cold  # E30-2 diagnostic: first search builds the index
+        except Exception:
+            pass
+        return result
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         """Background warm-up: runs the tiered search, prefetch() consumes it."""
@@ -611,6 +621,7 @@ class LedgerProvider(MemoryProvider):
                 error,
                 profile=self._profile,
                 project=self._project,
+                cold_start=bool(getattr(result, "cold_start", False)),
             )
             row_id = obs.record_recall(event)
             # E4: rare-word sets for the batch come from the cached df table; an

@@ -110,6 +110,8 @@ def _new_agg() -> dict[str, Any]:
         "template_missing_n": 0,
         "ref_lexical_n": 0,
         "ref_searched_n": 0,
+        "cold_n": 0,
+        "cold_max_ms": 0.0,
     }
 
 
@@ -164,6 +166,10 @@ def _add_daily(agg: dict[str, Any], row: dict[str, Any]) -> None:
     agg["template_missing_n"] += int(row.get("template_missing_n") or 0)
     for term, cnt in (row.get("corpus_missing_terms") or {}).items():
         agg["corpus_missing"][term] += int(cnt or 0)
+    agg["cold_n"] += int(row.get("cold_n") or 0)
+    cold_row_max = float(row.get("cold_max_ms") or 0.0)
+    if cold_row_max > agg["cold_max_ms"]:
+        agg["cold_max_ms"] = round(cold_row_max, 3)
 
 
 def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, str]]) -> None:
@@ -185,14 +191,20 @@ def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, s
     model.hist_add(agg["count_hist"], e.count, "count")
     if e.count > 0 and e.coverage_min is not None:
         model.hist_add(agg["coverage_hist"], e.coverage_min, "coverage")
-    model.hist_add(agg["dur_hist"], e.duration_ms, "dur")
-    model.hist_add(agg["search_dur_hist"], e.search_ms, "dur")
+    # E30-2: latency hists only cover warm events; cold starts are counted apart
+    if e.cold_start:
+        agg["cold_n"] += 1
+        if e.duration_ms > agg["cold_max_ms"]:
+            agg["cold_max_ms"] = round(float(e.duration_ms), 3)
     if e.search_source == "cache":
         agg["cache_n"] += 1
     else:
         agg["search_n"] += 1
-    if agg["max_dur_ms"] is None or e.duration_ms > agg["max_dur_ms"]:
-        agg["max_dur_ms"] = round(e.duration_ms, 3)
+    if not e.cold_start:
+        if agg["max_dur_ms"] is None or e.duration_ms > agg["max_dur_ms"]:
+            agg["max_dur_ms"] = round(e.duration_ms, 3)
+        model.hist_add(agg["dur_hist"], e.duration_ms, "dur")
+        model.hist_add(agg["search_dur_hist"], e.search_ms, "dur")
     is_tpl = model.is_template_shape(e.query_lines, e.query_trim)
     if is_tpl:
         agg["multiline_n"] += 1
@@ -419,6 +431,8 @@ def _summary_metrics(
         "p50_ms_open": dur_p50_open,
         "p95_ms_open": dur_p95_open,
         "max_ms": agg["max_dur_ms"],
+        "cold_n": int(agg["cold_n"]),
+        "cold_max_ms": round(float(agg["cold_max_ms"]), 3) if agg["cold_n"] else None,
         "search_p50_ms_est": _round(search_p50),
         "search_p95_ms_est": _round(search_p95),
         "search_p50_ms_open": search_p50_open,
@@ -624,6 +638,10 @@ def advice(
             "check injection placement / item cap / snippet length",
             {"injected_avg": m["injected_avg"]},
             "python -m core.obs.cli health --window 7d")
+    if m.get("p95_ms_open"):
+        out["notes"].append(
+            "p95_est is a lower bound (open bucket); R7 non-firing is not evidence of health"
+        )
     if dedup_note:
         out["notes"].append(
             f"dedup_empty_rate={m['dedup_empty_rate']} >= {T['r6_dedup_empty_note']}: "
@@ -780,6 +798,7 @@ def health(
                        "p50_open": m["p50_ms_open"], "p95_open": m["p95_ms_open"]},
         "search_ms": {"p50_est": m["search_p50_ms_est"], "p95_est": m["search_p95_ms_est"],
                       "p50_open": m["search_p50_ms_open"], "p95_open": m["search_p95_ms_open"]},
+        "cold_start": {"n": m["cold_n"], "max": m["cold_max_ms"]},
         "search_source": {"cache": m["search_source"]["cache"], "search": m["search_source"]["search"],
                           "cache_share": m["cache_share"]},
         "coverage": {"p50_est": m["coverage_p50_est"], "low_rate": m["low_coverage_rate"]},
@@ -1138,6 +1157,8 @@ def render_health(d: dict[str, Any]) -> str:
         f"p95_est={_lat(lat['p95_est'], lat.get('p95_open'))}  "
         f"max={_fmt(lat['max'])}  | search_ms p95_est="
         f"{_lat(d['search_ms']['p95_est'], d['search_ms'].get('p95_open'))}",
+        f"cold_start      : n={d['cold_start']['n']}  max={_fmt(d['cold_start']['max'])}  "
+        "(excluded from latency hists / R7)",
         f"search_source   : cache={d['search_source']['cache']} / search={d['search_source']['search']} "
         f"(cache_share={d['search_source']['cache_share']:.2f})",
         f"coverage        : p50_est={_fmt(d['coverage']['p50_est'])}  low(<0.4)={d['coverage']['low_rate']:.2f}",

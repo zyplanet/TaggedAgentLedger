@@ -75,6 +75,8 @@ class RollupDay:
         cache_n = 0
         search_n = 0
         max_dur_ms = 0.0
+        cold_n = 0
+        cold_max_ms = 0.0
         multiline_n = 0
         multiline_zero_hit_n = 0
         missing_occ_n = 0
@@ -85,8 +87,14 @@ class RollupDay:
                 cache_n += 1
             else:
                 search_n += 1
-            if e.duration_ms > max_dur_ms:
-                max_dur_ms = float(e.duration_ms)
+            # E30-2: latency histograms/max cover warm events only; cold starts get
+            # their own counters (they still count in events/hit_rate/etc).
+            if e.cold_start:
+                cold_n += 1
+                cold_max_ms = max(cold_max_ms, float(e.duration_ms))
+            else:
+                if e.duration_ms > max_dur_ms:
+                    max_dur_ms = float(e.duration_ms)
             is_tpl = model.is_template_shape(e.query_lines, e.query_trim)
             is_zero = e.outcome != "error" and e.count == 0 and e.candidates == 0
             if is_tpl:
@@ -98,8 +106,9 @@ class RollupDay:
             model.hist_add(count_hist, e.count, "count")
             if e.count > 0 and e.coverage_min is not None:
                 model.hist_add(coverage_hist, e.coverage_min, "coverage")
-            model.hist_add(dur_hist, e.duration_ms, "dur")
-            model.hist_add(search_dur_hist, e.search_ms, "dur")
+            if not e.cold_start:
+                model.hist_add(dur_hist, e.duration_ms, "dur")
+                model.hist_add(search_dur_hist, e.search_ms, "dur")
             for t in e.tiers:
                 name = str(t.get("tier") or "")
                 agg = tier_funnel.setdefault(
@@ -200,6 +209,8 @@ class RollupDay:
             "ref_lexical_n": sum(1 for r in live_refs if r.get("signal") == "lexical_reuse"),
             "ref_searched_n": sum(1 for r in live_refs if r.get("signal") == "searched_again"),
             "corpus_missing_terms": dict(top_corpus_missing),
+            "cold_n": cold_n,
+            "cold_max_ms": round(cold_max_ms, 3),
             "rollup_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "memory_day": memory_day,
         }

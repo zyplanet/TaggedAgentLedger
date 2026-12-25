@@ -54,6 +54,7 @@ DDL = (
       items_json     TEXT    NOT NULL,
       corpus_missing_json TEXT NOT NULL DEFAULT '[]',
       missed_json    TEXT    NOT NULL DEFAULT '[]',
+      cold_start     INTEGER NOT NULL DEFAULT 0,
       origin         TEXT    NOT NULL DEFAULT 'live'
     )
     """,
@@ -109,6 +110,8 @@ DDL = (
       ref_lexical_n  INTEGER NOT NULL DEFAULT 0,
       ref_searched_n INTEGER NOT NULL DEFAULT 0,
       corpus_missing_terms TEXT NOT NULL DEFAULT '{}',
+      cold_n         INTEGER NOT NULL DEFAULT 0,
+      cold_max_ms    REAL    NOT NULL DEFAULT 0,
       rollup_at      TEXT NOT NULL,
       rollup_seq     INTEGER NOT NULL
     )
@@ -136,7 +139,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "query_len", "query_terms", "query_lines", "count", "candidates", "skipped_ledger",
         "coverage_min", "coverage_max", "outcome", "error", "duration_ms", "search_ms",
         "search_source", "tiers_json", "items_json", "corpus_missing_json", "missed_json",
-        "origin",
+        "cold_start", "origin",
     ),
     "observe_ref": (
         "id", "ts", "day", "session_id", "memory_id", "event_id", "signal", "overlap_n",
@@ -149,9 +152,22 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "long_query_low_cov", "repeat_query_n", "ref_rows", "ref_memories", "cache_n",
         "search_n", "max_dur_ms", "multiline_n", "multiline_zero_hit_n", "missing_occ_n",
         "template_missing_n", "ref_lexical_n", "ref_searched_n", "corpus_missing_terms",
-        "rollup_at", "rollup_seq",
+        "cold_n", "cold_max_ms", "rollup_at", "rollup_seq",
     ),
     "obs_memory_day": ("day", "memory_id", "injected_n", "ref_n", "last_tier"),
+}
+
+# Columns added AFTER the first deployment may be migrated in place with
+# ``ALTER TABLE ADD COLUMN`` (E30-4): the real sidecar already holds recall_event
+# rows (10 at the time cold_start landed), so a missing additive column must be
+# added rather than rejected as a stale schema. Anything NOT listed here still
+# fails loudly via REQUIRED_COLUMNS / StaleSchemaError.
+ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "recall_event": (("cold_start", "cold_start INTEGER NOT NULL DEFAULT 0"),),
+    "obs_daily": (
+        ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),
+        ("cold_max_ms", "cold_max_ms REAL NOT NULL DEFAULT 0"),
+    ),
 }
 
 META_DEFAULTS = (
@@ -173,7 +189,8 @@ DAILY_COLS = (
     "tier_funnel", "drop_reason", "missing_terms", "top_queries", "long_query_low_cov",
     "repeat_query_n", "ref_rows", "ref_memories", "cache_n", "search_n", "max_dur_ms",
     "multiline_n", "multiline_zero_hit_n", "missing_occ_n", "template_missing_n",
-    "ref_lexical_n", "ref_searched_n", "corpus_missing_terms", "rollup_at",
+    "ref_lexical_n", "ref_searched_n", "corpus_missing_terms", "cold_n", "cold_max_ms",
+    "rollup_at",
 )
 DAILY_JSON_COLS = (
     "count_hist", "coverage_hist", "dur_hist", "search_dur_hist", "tier_funnel",
@@ -316,7 +333,8 @@ class ObsStore:
             if not self._has_table(conn, table):
                 continue  # missing tables are simply created
             have = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-            missing = [c for c in cols if c not in have]
+            additive = {c for c, _ddl in ADDITIVE_COLUMNS.get(table, ())}
+            missing = [c for c in cols if c not in have and c not in additive]
             if missing:
                 problems.append(f"{table}({', '.join(missing)})")
         if problems:
@@ -340,6 +358,7 @@ class ObsStore:
                 return
         for stmt in DDL:
             conn.execute(stmt)
+        self._migrate_additive(conn)
         stale = self._missing_columns(conn)
         if stale:
             raise StaleSchemaError(
@@ -357,6 +376,16 @@ class ObsStore:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def _migrate_additive(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add post-deployment columns (E30-4 migration path)."""
+        for table, cols in ADDITIVE_COLUMNS.items():
+            if not self._has_table(conn, table):
+                continue
+            have = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for name, ddl in cols:
+                if name not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
     @staticmethod
     def _missing_columns(conn: sqlite3.Connection) -> str:
@@ -756,6 +785,7 @@ class ObsStore:
 
 
 __all__ = [
+    "ADDITIVE_COLUMNS",
     "DAILY_COLS",
     "REQUIRED_COLUMNS",
     "StaleSchemaError",
