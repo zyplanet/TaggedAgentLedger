@@ -1,0 +1,1161 @@
+"""SQLite store for ledger: memories, graveyard, injection ledger, watermark.
+
+Concurrency (hard constraint, architecture §2)
+----------------------------------------------
+One connection per ``LedgerStore``, opened with ``check_same_thread=False`` so
+the Hermes provider can be called from the manager's background threads, plus
+``PRAGMA journal_mode=WAL`` and ``busy_timeout=5000`` for other processes (the
+nightly archiver, other bot profiles). Every write is a short explicit
+transaction (``tx()``); an in-process reentrant lock guards the in-memory BM25
+index and the connection, so threads serialise on the lock while processes
+serialise on SQLite's WAL writer lock.
+
+Search
+------
+Each scope query builds (and caches) its own BM25 index over the rows in that
+scope, so a tier's idf comes from that tier's own corpus — the reason
+cross-tier scores are not comparable and are never normalised (V2 §1.1).
+Superseded rows stay indexed: a hit on an old row is redirected to its
+replacement and keeps the old row's score (the old words are what matched).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from functools import wraps
+from pathlib import Path
+
+from core import retrieval
+from core._score_hygiene import COVERAGE_BETA, apply_coverage_boost, hygiene_enabled
+from core.paths import resolve_db_path
+from core.taxonomy import (
+    KINDS,
+    SOURCES,
+    TaxonomyError,
+    content_hash,
+    normalize_kind,
+    normalize_tag,
+    normalize_tags,
+)
+from core.models import Evidence, Memory, SearchResult, TieredResult, TierTrace
+
+MAX_CONTENT_CHARS = 100_000
+GRAVEYARD_CAP = 1000
+LEDGER_RETENTION_DAYS = 7
+
+_BUSY_TIMEOUT_MS = 5000
+
+_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS memories (
+    id            TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL CHECK(kind IN ({", ".join(repr(k) for k in KINDS)})),
+    text          TEXT NOT NULL,
+    index_text    TEXT,
+    tags          TEXT NOT NULL CHECK(length(trim(tags)) > 0),
+    project       TEXT,
+    cwd           TEXT,
+    profile       TEXT,
+    session_id    TEXT,
+    source        TEXT NOT NULL CHECK(source IN ({", ".join(repr(s) for s in SOURCES)})),
+    valid_from    TEXT,
+    valid_to      TEXT,
+    known_from    TEXT NOT NULL,
+    known_to      TEXT,
+    superseded_by TEXT,
+    weight        REAL NOT NULL DEFAULT 0.5,
+    access_count  INTEGER NOT NULL DEFAULT 0,
+    content_hash  TEXT NOT NULL,
+    version       INTEGER NOT NULL DEFAULT 1,
+    tokens        TEXT NOT NULL DEFAULT '',
+    token_branch  TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
+CREATE INDEX IF NOT EXISTS idx_memories_profile ON memories(profile);
+CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project);
+CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(content_hash);
+
+CREATE TABLE IF NOT EXISTS graveyard (
+    grave_seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    id            TEXT NOT NULL UNIQUE,
+    kind          TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    index_text    TEXT,
+    tags          TEXT NOT NULL,
+    project       TEXT,
+    cwd           TEXT,
+    profile       TEXT,
+    session_id    TEXT,
+    source        TEXT NOT NULL,
+    valid_from    TEXT,
+    valid_to      TEXT,
+    known_from    TEXT NOT NULL,
+    known_to      TEXT,
+    superseded_by TEXT,
+    weight        REAL NOT NULL DEFAULT 0.5,
+    access_count  INTEGER NOT NULL DEFAULT 0,
+    content_hash  TEXT NOT NULL,
+    version       INTEGER NOT NULL DEFAULT 1,
+    tokens        TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    deleted_at    TEXT NOT NULL,
+    reason        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_graveyard_session ON graveyard(session_id);
+
+CREATE TABLE IF NOT EXISTS injection_ledger (
+    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id          TEXT NOT NULL,
+    memory_id           TEXT NOT NULL,
+    injected_at         TEXT NOT NULL,
+    content_version     INTEGER NOT NULL,
+    carrier_message_id  TEXT,
+    UNIQUE(session_id, memory_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_session ON injection_ledger(session_id);
+
+CREATE TABLE IF NOT EXISTS archive_watermark (
+    profile             TEXT NOT NULL,
+    session_id          TEXT NOT NULL,
+    last_message_rowid  INTEGER NOT NULL,
+    archived_at         TEXT NOT NULL,
+    PRIMARY KEY(profile, session_id)
+);
+"""
+
+_MEMORY_COLS = (
+    "id, kind, text, index_text, tags, project, cwd, profile, session_id, source, "
+    "valid_from, valid_to, known_from, known_to, superseded_by, weight, "
+    "access_count, content_hash, version, tokens, created_at"
+)
+
+
+def _now(at: datetime | None = None) -> str:
+    """ISO timestamp in UTC so stored stamps compare correctly as strings (A12)."""
+    dt = at or datetime.now(UTC)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _locked(method):
+    """Serialise every connection touch on the instance lock.
+
+    sqlite3 connections opened with ``check_same_thread=False`` are shareable,
+    but concurrent statements on ONE connection interleave ("bad parameter or
+    other API misuse"). Reads take the same reentrant lock as writes, so a
+    thread never sees a half-committed write transaction either.
+    """
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _row_to_memory(row: sqlite3.Row) -> Memory:
+    return Memory(
+        id=row["id"],
+        kind=row["kind"],
+        text=row["text"],
+        tags=tuple(row["tags"].split()) if row["tags"] else (),
+        source=row["source"],
+        known_from=row["known_from"],
+        content_hash=row["content_hash"],
+        version=row["version"],
+        index_text=row["index_text"],
+        project=row["project"],
+        cwd=row["cwd"],
+        profile=row["profile"],
+        session_id=row["session_id"],
+        valid_from=row["valid_from"],
+        valid_to=row["valid_to"],
+        known_to=row["known_to"],
+        superseded_by=row["superseded_by"],
+        weight=row["weight"],
+        access_count=row["access_count"],
+    )
+
+
+class LedgerStore:
+    """Facade over one SQLite database (default: ``%LOCALAPPDATA%\\hermes-memory\\ledger.db``)."""
+
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        force_branch: str | None = None,
+        coverage_boost: bool = False,
+        busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
+        in_memory: bool = False,
+    ) -> None:
+        self._in_memory = bool(in_memory)
+        if in_memory:
+            self.path = Path(":memory:")  # A14: dry-run must not create file or directory
+        else:
+            self.path = resolve_db_path(path)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._force_branch = force_branch
+        self._coverage_boost = coverage_boost
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        self.conn = sqlite3.connect(
+            ":memory:" if in_memory else str(self.path),
+            timeout=busy_timeout_ms / 1000.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(_SCHEMA)
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(memories)").fetchall()}
+        if "token_branch" not in cols:  # pre-A17 databases
+            self.conn.execute(
+                "ALTER TABLE memories ADD COLUMN token_branch TEXT NOT NULL DEFAULT ''"
+            )
+        self._branch = retrieval.tokenizer_branch(self._force_branch)
+        self._rows: dict[str, Memory] = {}
+        self._tokens: dict[str, list[str]] = {}
+        self._index = None
+        self._scope_cache: dict[
+            tuple[tuple[str, ...] | None, tuple[str, ...] | None], object
+        ] = {}
+        self._data_version: int | None = None
+        self._dirty = True
+
+    # -- connection / transactions ------------------------------------------
+
+    def __enter__(self) -> "LedgerStore":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        """Short explicit write transaction; nested calls join the outer one."""
+        with self._lock:
+            if self._tx_depth == 0:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield self.conn
+            except BaseException:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self.conn.execute("ROLLBACK")
+                    # A10: the cached index may hold rows from the rolled-back tx
+                    self._dirty = True
+                    self._scope_cache = {}
+                raise
+            else:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self.conn.execute("COMMIT")
+                    self._dirty = True
+                    self._scope_cache = {}
+
+    @contextmanager
+    def batch(self) -> Iterator["LedgerStore"]:
+        """Single transaction for bulk writes (archiver); one index rebuild after."""
+        with self.tx():
+            yield self
+        self.mark_dirty()
+
+    def mark_dirty(self) -> None:
+        with self._lock:
+            self._dirty = True
+
+    def backup_paths(self) -> list[str]:
+        from core.paths import backup_paths
+
+        return backup_paths(self.path)
+
+    # -- write --------------------------------------------------------------
+
+    @_locked
+    def add(
+        self,
+        *,
+        kind: str,
+        tags: Sequence[str],
+        text: str,
+        index_text: str | None = None,
+        project: str | None = None,
+        cwd: str | None = None,
+        profile: str | None = None,
+        session_id: str | None = None,
+        source: str = "tool",
+        valid_from: str | None = None,
+        valid_to: str | None = None,
+        known_from: str | None = None,
+        weight: float = 0.5,
+        memory_id: str | None = None,
+        created_at: str | None = None,
+        dedupe: bool = False,
+    ) -> Memory:
+        """Insert one memory. ``kind`` and ``tags`` are mandatory, no defaults."""
+        kind_n = normalize_kind(kind)
+        tags_n = normalize_tags(tags)
+        if source not in SOURCES:
+            raise TaxonomyError(f"unknown source {source!r}; expected {SOURCES}")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must be a non-empty string")
+        if len(text) > MAX_CONTENT_CHARS:
+            raise ValueError(
+                f"text is {len(text)} chars, over MAX_CONTENT_CHARS={MAX_CONTENT_CHARS}"
+            )
+        now = _now()
+        chash = content_hash(text)
+        with self.tx() as conn:
+            if dedupe:
+                hit = conn.execute(
+                    "SELECT id FROM memories WHERE content_hash = ?"
+                    " AND superseded_by IS NULL LIMIT 1",
+                    (chash,),
+                ).fetchone()
+                if hit is not None:
+                    self.mark_dirty()
+                    existing = self.get(hit["id"])
+                    assert existing is not None
+                    return existing
+            mid = memory_id or uuid.uuid4().hex
+            index_fn, _ = retrieval.tokenizers(self._force_branch)
+            tokens = index_fn(index_text or text)
+            conn.execute(
+                f"INSERT INTO memories ({_MEMORY_COLS})"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    mid,
+                    kind_n,
+                    text,
+                    index_text,
+                    " ".join(tags_n),
+                    project,
+                    cwd,
+                    profile,
+                    session_id,
+                    source,
+                    valid_from,
+                    valid_to,
+                    known_from or now,
+                    None,
+                    None,
+                    float(weight),
+                    0,
+                    chash,
+                    1,
+                    " ".join(tokens),
+                    created_at or now,
+                ),
+            )
+            conn.execute("UPDATE memories SET token_branch = ? WHERE id = ?", (self._branch, mid))
+        self.mark_dirty()
+        mem = self.get(mid)
+        assert mem is not None
+        return mem
+
+    # -- read ---------------------------------------------------------------
+
+    @_locked
+    def get(self, memory_id: str) -> Memory | None:
+        row = self.conn.execute(
+            f"SELECT {_MEMORY_COLS} FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+        return _row_to_memory(row) if row is not None else None
+
+    @_locked
+    def live_rows(self) -> list[Memory]:
+        """Current (non-superseded) rows — read-only helper for diagnostics."""
+        return [m for m in self._select_rows() if not m.superseded_by]
+
+    @_locked
+    def count(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+
+    def _select_rows(self) -> list[Memory]:
+        rows = self.conn.execute(
+            f"SELECT {_MEMORY_COLS} FROM memories ORDER BY rowid"
+        ).fetchall()
+        return [_row_to_memory(r) for r in rows]
+
+    def _ensure_index(self) -> None:
+        with self._lock:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if self._index is not None and not self._dirty and dv == self._data_version:
+                return
+            rows = self._select_rows()
+            self._rows = {m.id: m for m in rows}
+            self._tokens = self._load_tokens(self._branch)
+            index_fn, _ = retrieval.tokenizers(self._force_branch)
+            prepared: list[tuple[str, list[str]]] = []
+            recomputed: list[tuple[str, list[str]]] = []
+            for mem in rows:
+                toks = self._tokens.get(mem.id)
+                if toks is None:  # missing or written under another tokeniser branch (A17)
+                    toks = index_fn(mem.index_text or mem.text)
+                    self._tokens[mem.id] = toks
+                    recomputed.append((mem.id, toks))
+                prepared.append((mem.id, toks))
+            if recomputed:
+                self._persist_tokens(recomputed)
+            self._index = retrieval.build_index(
+                prepared, force_branch=self._force_branch
+            )
+            self._scope_cache = {}
+            self._data_version = dv
+            self._dirty = False
+
+    def _persist_tokens(self, items: list[tuple[str, list[str]]]) -> None:
+        with self.tx() as conn:
+            conn.executemany(
+                "UPDATE memories SET tokens = ?, token_branch = ? WHERE id = ?",
+                [(" ".join(toks), self._branch, mid) for mid, toks in items],
+            )
+
+    def _load_tokens(self, branch: str | None = None) -> dict[str, list[str]]:
+        """Stored tokens, only for rows written under the active branch (A17).
+
+        ``memories.tokens`` is frozen at write time; the two interpreters on this
+        machine run different branches (system python has jieba, the Hermes venv
+        does not), so a row written by one branch must be re-tokenised when read
+        by the other instead of silently matching nothing.
+        """
+        out: dict[str, list[str]] = {}
+        want = branch or self._branch
+        for row in self.conn.execute(
+            "SELECT id, tokens, token_branch FROM memories"
+        ).fetchall():
+            if row["tokens"] and (row["token_branch"] or "") == want:
+                out[row["id"]] = row["tokens"].split()
+        return out
+
+    def _current(self, memory_id: str) -> str | None:
+        """Follow the supersede chain to the current row; visited set breaks cycles."""
+        seen: set[str] = set()
+        mid: str | None = memory_id
+        while mid is not None and mid not in seen:
+            seen.add(mid)
+            mem = self._rows.get(mid)
+            if mem is None:
+                return None
+            if not mem.superseded_by:
+                return mid
+            mid = mem.superseded_by
+        return None
+
+    def _index_for(
+        self,
+        tags: Sequence[str] | None,
+        kinds: Sequence[str] | None,
+    ):
+        self._ensure_index()
+        norm_tags = tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
+        key = (
+            norm_tags,
+            tuple(sorted(kinds)) if kinds is not None else None,
+        )
+        cached = self._scope_cache.get(key)
+        if cached is not None:
+            return cached
+        tag_set = set(norm_tags) if norm_tags is not None else None
+        kind_set = set(kinds) if kinds is not None else None
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        prepared: list[tuple[str, list[str]]] = []
+        for mem in self._rows.values():
+            if kind_set is not None and mem.kind not in kind_set:
+                continue
+            if tag_set is not None and not (tag_set & set(mem.tags)):
+                continue
+            toks = self._tokens.get(mem.id)
+            if toks is None:
+                toks = index_fn(mem.index_text or mem.text)
+                self._tokens[mem.id] = toks
+            prepared.append((mem.id, toks))
+        index = retrieval.build_index(prepared, force_branch=self._force_branch)
+        self._scope_cache[key] = index
+        return index
+
+    def _visible_in_scope(
+        self,
+        mem: Memory,
+        tag_set: set[str] | None,
+        kind_set: set[str] | None,
+    ) -> bool:
+        if kind_set is not None and mem.kind not in kind_set:
+            return False
+        if tag_set is not None and not (tag_set & set(mem.tags)):
+            return False
+        return True
+
+    @_locked
+    def search(
+        self,
+        query: str,
+        *,
+        tags: Sequence[str] | None = None,
+        kinds: Sequence[str] | None = None,
+        limit: int = 10,
+        include_superseded: bool = False,
+    ) -> SearchResult:
+        """Single-scope search over the rows matching ``tags``/``kinds``.
+
+        ``tags`` is OR over tokens (B4A semantics): a row matches when it carries
+        at least one of the given labels. Scope is a candidate-set filter, never
+        a score.
+        """
+        if limit < 1:
+            raise ValueError(f"limit must be at least 1, got {limit}")
+        if kinds is not None and isinstance(kinds, str):
+            kinds = [kinds]
+        if tags is not None and isinstance(tags, str):
+            tags = [tags]
+        index = self._index_for(tags, kinds)
+        searched = len(index)
+        result = SearchResult(query=query, evidence=[], searched=searched)
+        if not searched:
+            return result
+        raw = index.search(query, top_k=searched)
+        tag_set = {normalize_tag(t) for t in tags} if tags is not None else None
+        kind_set = set(kinds) if kinds is not None else None
+        seen: set[str] = set()
+        collected: list[Evidence] = []
+        for mid, score in raw:
+            target = mid if include_superseded else self._current(mid)
+            if target is None:
+                continue
+            mem = self._rows.get(target)
+            if mem is None:
+                continue
+            if not include_superseded and mem.superseded_by:
+                continue  # cycle in the chain; refuse to surface it
+            if not self._visible_in_scope(mem, tag_set, kind_set):
+                continue
+            if target in seen:
+                continue
+            seen.add(target)
+            if target != mid:
+                result.redirected += 1
+            coverage, missing = retrieval.coverage_fields(index, mid, query)
+            final_score = apply_coverage_boost(
+                score, coverage, coverage_boost=self._coverage_boost
+            )
+            collected.append(
+                Evidence(
+                    memory_id=mem.id,
+                    matched_memory_id=mid,
+                    score=final_score,
+                    content=mem.text,
+                    kind=mem.kind,
+                    tags=mem.tags,
+                    version=mem.version,
+                    coverage=coverage,
+                    missing_terms=missing,
+                )
+            )
+        # Stable tie-break contract: (-score, memory id) over the whole candidate
+        # set, THEN slice — truncating in BM25 order first let a lower id with the
+        # same score fall out of the top-k (A11).
+        collected.sort(key=lambda ev: (-ev.score, ev.memory_id))
+        result.evidence = collected[:limit]
+        return result
+
+    @_locked
+    def corpus_missing(self, query: str) -> tuple[str, ...]:
+        """Query terms that have df == 0 in the WHOLE store (D9).
+
+        This is a corpus-level statement: "the store has never contained these
+        terms". A per-hit ``Evidence.missing_terms`` only says "this row does
+        not cover these query words" and must not be reported as a corpus gap.
+        Uses the global (unscoped) index, same query tokenizer as retrieval.
+        """
+        self._ensure_index()
+        index = self._index
+        if index is None:
+            return ()
+        terms = [index.normalize(t) for t in index.query_fn(query or "")]
+        missing: list[str] = []
+        for term in dict.fromkeys(terms):
+            if not term or term in missing:
+                continue
+            if index._idf_of(term) > 0.0:
+                continue
+            # R2: a term the scorer can fuzzy-expand onto a corpus word is
+            # searchable, so it is not "the corpus never contained this".
+            expanded = index._expand([term])
+            if any(index._idf_of(cand) > 0.0 for cand in expanded if cand != term):
+                continue
+            missing.append(term)
+        return tuple(missing)
+
+    @_locked
+    def tiered_search(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+        project: str | None = None,
+        profile: str | None = None,
+        budgets: Sequence[int] = (2, 3, 2, 3),
+        kind: str | Sequence[str] | None = None,
+        per_tier_limit: int = 8,
+        final_limit: int = 10,
+        carry_over: bool = True,
+        min_coverage: float = 0.0,
+    ) -> TieredResult:
+        """Four-tier search: session → project → profile → global.
+
+        Each tier is its own scope query with its own index (so its own idf);
+        scores are never normalised across tiers and the result order IS the
+        tier priority order. Dedupe key is the resolved current memory id.
+
+        Empty-tier semantics (frozen): a tier uses its budget; whatever it does
+        not spend rolls over to the next tier when ``carry_over`` is true (the
+        design's "空层预算顺延下层"). With ``carry_over=False`` each tier is
+        capped at its own budget and an empty tier simply yields fewer rows.
+
+        ``min_coverage`` (D1): candidates whose ``coverage`` is below the
+        threshold are dropped **inside the tier, before they consume budget** —
+        the budget stays and rolls over, so admission never "leaks" a tier's
+        slots. ``<= 0`` disables admission. Single-scope ``search()`` is not
+        filtered (the memory_search tool returns everything, coverage included).
+        """
+        if len(budgets) != 4:
+            raise ValueError("budgets must have four entries: session, project, profile, global")
+        started = time.perf_counter()
+        kinds = [kind] if isinstance(kind, str) else (list(kind) if kind else None)
+        tiers: list[tuple[str, list[str] | None]] = [
+            ("session", [normalize_tag(f"session:{session_id}")] if session_id else None),
+            ("project", [normalize_tag(f"project:{project}")] if project else None),
+            ("profile", [normalize_tag(f"profile:{profile}")] if profile else None),
+            ("global", None),
+        ]
+        out: list[Evidence] = []
+        seen: set[str] = set()
+        traces: list[TierTrace] = []
+        leftover = 0
+        for (name, scope_tags), base_budget in zip(tiers, budgets, strict=True):
+            tier_started = time.perf_counter()
+            if name != "global" and scope_tags is None:
+                # Tier has no scope value for this caller: budget passes on.
+                effective = int(base_budget) + leftover
+                if carry_over:
+                    leftover = effective
+                traces.append(
+                    TierTrace(
+                        tier=name,
+                        budget=int(base_budget),
+                        effective_budget=effective,
+                        searched=0,
+                        candidates=0,
+                        kept=0,
+                        dropped_duplicate=0,
+                        duration_ms=round((time.perf_counter() - tier_started) * 1000.0, 3),
+                    )
+                )
+                continue
+            effective = int(base_budget) + leftover
+            if carry_over:
+                leftover = 0
+            trace = TierTrace(
+                tier=name,
+                budget=int(base_budget),
+                effective_budget=effective,
+                searched=0,
+                candidates=0,
+                kept=0,
+                dropped_duplicate=0,
+            )
+            traces.append(trace)
+            if effective <= 0:
+                trace.duration_ms = round((time.perf_counter() - tier_started) * 1000.0, 3)
+                continue
+            res = self.search(
+                query,
+                tags=scope_tags,
+                kinds=kinds,
+                limit=max(per_tier_limit, effective) + len(seen),
+            )
+            trace.searched = res.searched
+            trace.candidates = len(res.evidence)
+            kept = 0
+            for ev in res.evidence:
+                if kept >= effective:
+                    break
+                if ev.memory_id in seen:
+                    trace.dropped_duplicate += 1
+                    continue
+                if min_coverage > 0.0 and ev.coverage < min_coverage:
+                    trace.dropped_low_coverage += 1
+                    continue
+                seen.add(ev.memory_id)
+                out.append(replace(ev, tier=name))
+                trace.matched_ids.append(ev.memory_id)
+                kept += 1
+            trace.kept = kept
+            trace.duration_ms = round((time.perf_counter() - tier_started) * 1000.0, 3)
+            if carry_over:
+                leftover = max(0, effective - kept)
+        return TieredResult(
+            query=query,
+            evidence=out[:final_limit],
+            tiers=traces,
+            corpus_missing=self.corpus_missing(query),
+            duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
+        )
+
+    # -- injection ledger ---------------------------------------------------
+
+    def record_injections(
+        self,
+        session_id: str,
+        items: Iterable[tuple[str, int, str | None]],
+        *,
+        at: datetime | None = None,
+    ) -> int:
+        """Upsert (memory_id, content_version, carrier_message_id) for a session."""
+        stamp = _now(at)
+        rows = list(items)
+        with self.tx() as conn:
+            conn.executemany(
+                "INSERT INTO injection_ledger"
+                " (session_id, memory_id, injected_at, content_version, carrier_message_id)"
+                " VALUES (?,?,?,?,?)"
+                " ON CONFLICT(session_id, memory_id) DO UPDATE SET"
+                " injected_at=excluded.injected_at,"
+                " content_version=excluded.content_version,"
+                " carrier_message_id=excluded.carrier_message_id",
+                [(session_id, mid, stamp, int(ver), carrier) for mid, ver, carrier in rows],
+            )
+        return len(rows)
+
+    def clear_carrier_if(
+        self, session_id: str, memory_id: str, expected: str
+    ) -> bool:
+        """Compare-and-set: clear ``carrier_message_id`` only if it is still ``expected``.
+
+        Returns True for exactly one caller when two compactions race on the same
+        lost row (audit #4), so the row is re-injected at most once.
+        """
+        with self.tx() as conn:
+            cur = conn.execute(
+                "UPDATE injection_ledger SET carrier_message_id = NULL"
+                " WHERE session_id = ? AND memory_id = ? AND carrier_message_id = ?",
+                (session_id, memory_id, expected),
+            )
+        return cur.rowcount == 1
+
+    @_locked
+    def ledger_versions(self, session_id: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT memory_id, content_version FROM injection_ledger WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+        return {r["memory_id"]: int(r["content_version"]) for r in rows}
+
+    def unseen(
+        self, session_id: str, candidates: Iterable[tuple[str, int]]
+    ) -> list[tuple[str, int]]:
+        """Candidates whose (id, content_version) is not already in the ledger."""
+        ledger = self.ledger_versions(session_id)
+        return [
+            (mid, int(ver))
+            for mid, ver in candidates
+            if ledger.get(mid) != int(ver)
+        ]
+
+    @_locked
+    def claim_injections(
+        self,
+        session_id: str,
+        candidates: Iterable[tuple[str, int]],
+        *,
+        carrier: str | None = None,
+        at: datetime | None = None,
+    ) -> list[tuple[str, int, str | None]]:
+        """Atomically filter + record (P1-2): one transaction, returns what was claimed.
+
+        A candidate is claimed when the ledger has no row for it at this
+        content_version (new id, or a superseded row whose version moved). Two
+        concurrent prefetch calls for the same session can therefore never both
+        deliver the same row: the second transaction sees the first one's rows.
+        """
+        stamp = _now(at)
+        claimed: list[tuple[str, int, str | None]] = []
+        with self.tx() as conn:
+            existing = {
+                r["memory_id"]: int(r["content_version"])
+                for r in conn.execute(
+                    "SELECT memory_id, content_version FROM injection_ledger WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall()
+            }
+            # One entry per id at its highest offered version (A09b); a stale
+            # version never claims or downgrades a ledger row already at a newer
+            # version (A09).
+            offered: dict[str, int] = {}
+            for mid, ver in candidates:
+                v = int(ver)
+                if mid not in offered or v > offered[mid]:
+                    offered[mid] = v
+            rows: list[tuple[str, str, str, int, str | None]] = []
+            for mid, ver in offered.items():
+                have = existing.get(mid)
+                if have is not None and have >= ver:
+                    continue
+                existing[mid] = ver
+                rows.append((session_id, mid, stamp, ver, carrier))
+                claimed.append((mid, ver, carrier))
+            if rows:
+                conn.executemany(
+                    "INSERT INTO injection_ledger"
+                    " (session_id, memory_id, injected_at, content_version, carrier_message_id)"
+                    " VALUES (?,?,?,?,?)"
+                    " ON CONFLICT(session_id, memory_id) DO UPDATE SET"
+                    " injected_at=excluded.injected_at,"
+                    " content_version=excluded.content_version,"
+                    " carrier_message_id=excluded.carrier_message_id",
+                    rows,
+                )
+                # A24: being injected IS being recalled -- count the access in the
+                # same transaction so decay(protect_accessed) has real data.
+                conn.executemany(
+                    "UPDATE memories SET access_count = access_count + 1 WHERE id = ?",
+                    [(mid,) for mid, _ver, _car in claimed],
+                )
+        return claimed
+
+    @_locked
+    def migrate_ledger(self, old_session_id: str, new_session_id: str) -> int:
+        """Move a session's ledger rows to its successor (D8, compression rotation).
+
+        ``memory_id / injected_at / content_version`` are kept — "already
+        injected" stays true, so the new session does not re-inject everything.
+        ``carrier_message_id`` is set to NULL: the old carrier id lives in the
+        old session's message-row space and would read as "lost" on the next
+        on_pre_compress, re-injecting the whole batch. Rows the new session
+        already has are left alone (conflict does nothing). Old rows are removed
+        once moved. Returns the number of rows written into the new session.
+        """
+        old, new = (old_session_id or "").strip(), (new_session_id or "").strip()
+        if not old or not new or old == new:
+            return 0
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT memory_id, injected_at, content_version FROM injection_ledger"
+                " WHERE session_id = ?",
+                (old,),
+            ).fetchall()
+            if not rows:
+                return 0
+            moved = 0
+            for row in rows:
+                cur = conn.execute(
+                    "INSERT INTO injection_ledger"
+                    " (session_id, memory_id, injected_at, content_version, carrier_message_id)"
+                    " VALUES (?,?,?,?,NULL)"
+                    " ON CONFLICT(session_id, memory_id) DO NOTHING",
+                    (new, row["memory_id"], row["injected_at"], int(row["content_version"])),
+                )
+                moved += cur.rowcount
+            conn.execute("DELETE FROM injection_ledger WHERE session_id = ?", (old,))
+        return moved
+
+    @_locked
+    def ledger_rows(self, session_id: str | None = None) -> list[dict[str, object]]:
+        if session_id is None:
+            rows = self.conn.execute(
+                "SELECT * FROM injection_ledger ORDER BY seq"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM injection_ledger WHERE session_id = ? ORDER BY seq",
+                (session_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_ledger(self, session_id: str) -> int:
+        with self.tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM injection_ledger WHERE session_id = ?", (session_id,)
+            )
+        return cur.rowcount
+
+    def prune_ledger(
+        self, *, days: int = LEDGER_RETENTION_DAYS, now: datetime | None = None
+    ) -> int:
+        cutoff = _now((now or datetime.now(UTC)) - timedelta(days=days))
+        with self.tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM injection_ledger WHERE injected_at < ?", (cutoff,)
+            )
+        return cur.rowcount
+
+    # -- archive watermark --------------------------------------------------
+
+    @_locked
+    def watermark(self, profile: str, session_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT last_message_rowid FROM archive_watermark"
+            " WHERE profile = ? AND session_id = ?",
+            (profile, session_id),
+        ).fetchone()
+        return int(row["last_message_rowid"]) if row is not None else 0
+
+    def set_watermark(self, profile: str, session_id: str, rowid: int) -> bool:
+        """Monotonic advance; a lower rowid never moves the watermark back."""
+        rowid = int(rowid)
+        with self.tx() as conn:
+            cur = conn.execute(
+                "SELECT last_message_rowid FROM archive_watermark"
+                " WHERE profile = ? AND session_id = ?",
+                (profile, session_id),
+            ).fetchone()
+            current = int(cur["last_message_rowid"]) if cur is not None else 0
+            if rowid <= current:
+                return False
+            conn.execute(
+                "INSERT INTO archive_watermark"
+                " (profile, session_id, last_message_rowid, archived_at)"
+                " VALUES (?,?,?,?)"
+                " ON CONFLICT(profile, session_id) DO UPDATE SET"
+                " last_message_rowid=excluded.last_message_rowid,"
+                " archived_at=excluded.archived_at",
+                (profile, session_id, rowid, _now()),
+            )
+        return True
+
+    @_locked
+    def watermarks(self) -> list[dict[str, object]]:
+        rows = self.conn.execute("SELECT * FROM archive_watermark ORDER BY profile, session_id").fetchall()
+        return [dict(r) for r in rows]
+
+    # -- lookups used by the adapter ----------------------------------------
+
+    @_locked
+    def find_live_by_content(self, text: str, *, profile: str | None = None) -> Memory | None:
+        """Newest non-superseded row with the same normalized content hash.
+
+        ``profile`` narrows the lookup to one profile: two profiles mirroring the
+        same built-in memory entry must not delete or supersede each other's row
+        (B03).
+        """
+        chash = content_hash(text)
+        sql = (
+            f"SELECT {_MEMORY_COLS} FROM memories WHERE content_hash = ?"
+            " AND superseded_by IS NULL"
+        )
+        params: list[object] = [chash]
+        if profile is not None:
+            sql += " AND profile = ?"
+            params.append(profile)
+        sql += " ORDER BY rowid DESC LIMIT 1"
+        row = self.conn.execute(sql, params).fetchone()
+        return _row_to_memory(row) if row is not None else None
+
+    @_locked
+    def has_session_content(
+        self, session_id: str, text: str, *, source: str | None = None
+    ) -> bool:
+        """Does this session already hold a row with the same normalized content?
+
+        Uses the 4-way boundary tag match, not a bare LIKE: ``session:s1`` must not
+        match ``session:s1-extension``. ``source`` narrows the check (the archiver
+        asks only about live-written ``turn`` rows).
+        """
+        from core.taxonomy import normalize_tag, tag_clause, tag_clause_params
+
+        if not session_id or not str(session_id).strip() or not isinstance(text, str):
+            return False
+        chash = content_hash(text)
+        token = f"session:{normalize_tag(session_id)}"
+        sql = f"SELECT 1 FROM memories WHERE content_hash = ? AND {tag_clause()}"
+        params: list[object] = [chash, *tag_clause_params(token)]
+        if source is not None:
+            sql += " AND source = ?"
+            params.append(source)
+        sql += " LIMIT 1"
+        row = self.conn.execute(sql, params).fetchone()
+        return row is not None
+
+    @_locked
+    def live_turn_covers(self, session_id: str, content: str) -> bool:
+        """Is this message content already inside a live-written ``turn`` row?
+
+        ``sync_turn`` stores the exchange as ``user + "\\n" + assistant``, so a
+        single archived message is covered when its text equals a turn row or
+        appears as a full-line segment of one. Newline boundaries matter: a short
+        message must not count as covered because a longer turn happens to
+        contain it as a substring.
+        """
+        from core.taxonomy import normalize_tag, tag_clause, tag_clause_params
+
+        if not content or not content.strip():
+            return False
+        if not session_id or not str(session_id).strip():
+            return False
+        token = f"session:{normalize_tag(session_id)}"
+        rows = self.conn.execute(
+            f"SELECT text FROM memories WHERE source = 'turn' AND {tag_clause()}",
+            tag_clause_params(token),
+        ).fetchall()
+        chash = content_hash(content)
+        needle = "\n" + content.strip("\n") + "\n"
+        for row in rows:
+            text = row["text"] or ""
+            if content_hash(text) == chash:
+                return True
+            if needle in ("\n" + text + "\n"):
+                return True
+        return False
+
+    @_locked
+    def resolve_current(self, memory_id: str) -> Memory | None:
+        """The unified resolved exit: matched id -> supersede chain -> current row.
+
+        Returns None when the row is gone (graveyard) or the chain is broken or
+        cyclic — a caller must never walk ``superseded_by`` itself.
+        """
+        self._ensure_index()
+        current = self._current(memory_id)
+        return self._rows.get(current) if current is not None else None
+
+    @_locked
+    def topic_stats(self) -> list[dict[str, object]]:
+        """Per-``topic:`` activity for the archiver's promotion-candidate list.
+
+        Deterministic aggregation of what is already in the store: recall
+        accesses, supersessions and row counts per topic tag.
+        """
+        agg: dict[str, dict[str, int]] = {}
+        for row in self.conn.execute(
+            "SELECT tags, access_count, superseded_by FROM memories"
+        ).fetchall():
+            for token in (row["tags"] or "").split():
+                if not token.startswith("topic:"):
+                    continue
+                entry = agg.setdefault(token, {"rows": 0, "accesses": 0, "superseded": 0})
+                entry["rows"] += 1
+                entry["accesses"] += int(row["access_count"] or 0)
+                entry["superseded"] += 1 if row["superseded_by"] else 0
+        out: list[dict[str, object]] = [{"topic": k, **v} for k, v in agg.items()]
+        out.sort(key=lambda d: (-int(d["accesses"]), -int(d["superseded"]), -int(d["rows"]), str(d["topic"])))
+        return out
+
+    def _health_stats(self) -> dict[str, int]:
+        """D4: duplicate groups keyed by (session tag, content_hash) over live rows.
+
+        The old wording ("same session, same content") was blind under our
+        per-message grouping key: rows from one Hermes session carry the same
+        ``session:`` tag while their ``session_id`` differs. Diagnostic only.
+        """
+        groups: dict[tuple[str, str], int] = {}
+        for row in self.conn.execute(
+            "SELECT tags, content_hash FROM memories WHERE superseded_by IS NULL"
+        ).fetchall():
+            tags = (row["tags"] or "").split()
+            session_tag = next((t for t in tags if t.startswith("session:")), "")
+            key = (session_tag, row["content_hash"])
+            groups[key] = groups.get(key, 0) + 1
+        dup_groups = sum(1 for n in groups.values() if n > 1)
+        dup_rows = sum(n - 1 for n in groups.values() if n > 1)
+        return {
+            "dup_groups_session_tag_content": dup_groups,
+            "dup_extra_rows_session_tag_content": dup_rows,
+        }
+
+    # -- maintenance / stats ------------------------------------------------
+
+    @_locked
+    def disk_bytes(self) -> dict[str, int]:
+        out = {"main": 0, "wal": 0, "shm": 0}
+        for key, suffix in (("main", ""), ("wal", "-wal"), ("shm", "-shm")):
+            p = Path(str(self.path) + suffix)
+            out[key] = p.stat().st_size if p.exists() else 0
+        return out
+
+    @_locked
+    def compact(self) -> dict[str, object]:
+        """VACUUM + wal_checkpoint(TRUNCATE); reports before/after disk bytes."""
+        before = self.disk_bytes()
+        with self._lock:
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        after = self.disk_bytes()
+        self.mark_dirty()
+        return {"before": before, "after": after}
+
+    @_locked
+    def stats(self) -> dict[str, object]:
+        by_kind = {
+            r["kind"]: int(r["n"])
+            for r in self.conn.execute(
+                "SELECT kind, COUNT(*) AS n FROM memories GROUP BY kind"
+            ).fetchall()
+        }
+        return {
+            "db_path": str(self.path),
+            "memories": self.count(),
+            "by_kind": by_kind,
+            "superseded": int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE superseded_by IS NOT NULL"
+                ).fetchone()[0]
+            ),
+            "graveyard": int(
+                self.conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+            ),
+            "ledger_rows": int(
+                self.conn.execute("SELECT COUNT(*) FROM injection_ledger").fetchone()[0]
+            ),
+            "watermarks": int(
+                self.conn.execute("SELECT COUNT(*) FROM archive_watermark").fetchone()[0]
+            ),
+            "db_bytes": self.disk_bytes(),
+            "tokenizer": retrieval.tokenizer_branch(self._force_branch),
+            "health": self._health_stats(),
+            "hygiene": {
+                # "enabled" = a hygiene item is actually in effect (ruling 9):
+                # the layer switch on AND the single item switched on. Ships False.
+                "enabled": bool(hygiene_enabled() and self._coverage_boost),
+                "coverage_boost": bool(self._coverage_boost),
+                "layer_enabled": bool(hygiene_enabled()),
+                "coverage_beta": COVERAGE_BETA,
+            },
+        }
+
+
+def open_readonly(path: str | Path) -> sqlite3.Connection:
+    """Read-only connection (``mode=ro``) for state.db-style external reads."""
+    p = Path(path).resolve()
+    # escape URI metacharacters without importing urllib (the no-network import
+    # guard treats urllib as a network module); '#' or '?' in a path would
+    # otherwise truncate the filename or turn the rest into a URI query.
+    quoted = p.as_posix()
+    for ch, esc in (("%", "%25"), ("#", "%23"), ("?", "%3F")):
+        quoted = quoted.replace(ch, esc)
+    conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def dumps(obj: object) -> str:
+    return json.dumps(obj, ensure_ascii=False, default=str)

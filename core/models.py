@@ -1,0 +1,91 @@
+"""Row and result types shared by core modules (no Hermes imports)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True, slots=True)
+class Memory:
+    id: str
+    kind: str
+    text: str
+    tags: tuple[str, ...]
+    source: str
+    known_from: str
+    content_hash: str
+    version: int = 1
+    index_text: str | None = None
+    project: str | None = None
+    cwd: str | None = None
+    profile: str | None = None
+    session_id: str | None = None
+    valid_from: str | None = None
+    valid_to: str | None = None
+    known_to: str | None = None
+    superseded_by: str | None = None
+    weight: float = 0.5
+    access_count: int = 0
+
+    @property
+    def tag_string(self) -> str:
+        return " ".join(self.tags)
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
+    """One retrieval hit.
+
+    Contract: ``memory_id`` is the *current* row after following the supersede
+    chain; ``matched_memory_id`` is the row whose terms actually scored. Readers
+    must use ``memory_id`` and never assume ``matched_memory_id == memory_id``.
+    """
+
+    memory_id: str
+    matched_memory_id: str
+    score: float
+    content: str
+    kind: str
+    tags: tuple[str, ...]
+    version: int
+    coverage: float = 0.0
+    missing_terms: tuple[str, ...] = ()
+    # Set only by tiered_search (session/project/profile/global); single-scope
+    # search() leaves it "". The tier fact belongs to the merge layer in core,
+    # adapters must not recompute it (D7).
+    tier: str = ""
+
+
+@dataclass(slots=True)
+class SearchResult:
+    query: str
+    evidence: list[Evidence] = field(default_factory=list)
+    searched: int = 0
+    redirected: int = 0
+
+
+@dataclass(slots=True)
+class TierTrace:
+    tier: str
+    budget: int
+    effective_budget: int
+    searched: int
+    candidates: int
+    kept: int
+    dropped_duplicate: int
+    dropped_low_coverage: int = 0
+    matched_ids: list[str] = field(default_factory=list)
+    # Pure diagnostic (obs): wall time spent in this tier. Never scored, never
+    # compared in golden fixtures (they exclude this field; see obs design §5.3).
+    duration_ms: float = 0.0
+
+
+@dataclass(slots=True)
+class TieredResult:
+    query: str
+    evidence: list[Evidence] = field(default_factory=list)
+    tiers: list[TierTrace] = field(default_factory=list)
+    corpus_missing: tuple[str, ...] = ()
+    # Pure diagnostic (obs): wall time of the whole tiered_search call, so a
+    # cached result carries the real search cost instead of a warm-path 0 ms.
+    duration_ms: float = 0.0

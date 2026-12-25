@@ -1,0 +1,21 @@
+# Third-party notices
+
+## Brain4Agent (`vendor/brain4agent/`)
+
+`vendor/brain4agent/tokenize.py` and `vendor/brain4agent/simhash.py` are
+byte-identical copies of files from the Brain4Agent project, licensed under the
+Apache License, Version 2.0. A copy of that licence is at
+`vendor/brain4agent/LICENSE`. The vendored files are not modified.
+
+The store lifecycle semantics implemented in `core/store.py` and
+`core/lifecycle.py` (supersede redirect + inheritance, graveyard/restore,
+guarded decay/prune, bitemporal windows) are an independent re-implementation of
+Brain4Agent's documented rules; no B4A file outside the two vendored modules is
+copied.
+
+## grepGraph
+
+grepGraph is an independent project and no grepGraph code is vendored here. The
+single optional hygiene item (log-damped coverage boost in
+`core/_score_hygiene.py`) is an original re-implementation and ships disabled by
+default.

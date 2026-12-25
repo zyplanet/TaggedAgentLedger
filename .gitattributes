@@ -1,0 +1,2 @@
+# keep vendored files byte-identical to the upstream snapshot
+vendor/** -text

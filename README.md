@@ -1,0 +1,248 @@
+# TaggedAgentLedger
+
+**A local, tag-gated long-term memory ledger for [Hermes Agent](https://github.com/NousResearch/hermes-agent) — with four-tier retrieval, nightly archiving, and a built-in observability sidecar for hot analysis of the retrieval pipeline.**
+
+> 一句话定位：给你的 Agent 一个**单人、单机、可审计、可调优**的长期记忆层——快（本地 SQLite + BM25）、准（四级作用域 + 标签门控）、能看见（每次召回留结构化事件，用完能回答“为什么这条没召回”）。
+
+---
+
+## 1. 定位（What it is / is not）
+
+| 是 | 不是 |
+|---|---|
+| Hermes Agent 的 `MemoryProvider` 实现（插件形态，装在 `HERMES_HOME/plugins/ledger/`） | 不是多租户记忆服务 / 不是向量数据库 |
+| 纯本地：SQLite（WAL）+ 可选 jieba 中文分词，无网络、无模型调用 | 不依赖 embedding / LLM 打分 / 外部 API |
+| 可选的 `ledger_obs.db` 诊断 sidecar + CLI 热分析报告 | 不是 Prometheus/OTel 监控栈，不另起服务、不做 dashboard |
+| 小数据量、长期使用：1990 行量级约 15MB，检索毫秒~百毫秒级 | 不面向百万级记忆语料 |
+
+设计目标按优先级：
+
+1. **召回结果可复现**：开关观测前后召回结果与注入 id 逐条一致（bit-exact 由测试守卫）。
+2. **可定位**：每次 `prefetch` 留一条事件（query 摘要、四层漏斗、丢弃原因、耗时），14 天内能回放任意一次召回。
+3. **可改进**：报告把现象映射到具体旋钮（预算、去重、最小覆盖、词表/停用词、query 清洗、死记忆清理）。
+4. **成本均衡**：观测写入 p95 < 2ms，sidecar 有硬上限（20MB）与保留期，绝不影响正常召回。
+
+---
+
+## 2. 核心概念
+
+### 2.1 记忆与标签（Tagged）
+
+每条记忆是一个带**种类 + 标签**的文本行：
+
+- `kind`：白名单约束（`fact` / `preference` / `profile` / `project` / `raw_turn` / `decision` / `procedure` / `entity` 等，见 `core/taxonomy.py`）
+- `tags`：至少一个，典型形如 `session:sess-xxx`、`project:proj`、`profile:dev`、`topic:tpot`
+- **标签门控是强制的**：没有标签的写入会被拒绝；召回按作用域（session / project / profile / global）自动过滤，不会把别的项目/别的会话的记忆串进来。
+
+### 2.2 四级分层召回（Tiered retrieval）
+
+```
+session → project → profile → global
+```
+
+- 每层是独立的查询与独立的 BM25 索引（各自 idf），**分数跨层不做归一化**，返回顺序即层级优先级。
+- 每层有预算（默认 `(2, 3, 2, 3)`，最终最多 10 条）；某层没用完的预算默认**顺延**给下一层（`carry_over`）。
+- 去重键 = 解析后的当前记忆 id（被 supersede 的旧行重定向到新 id 但保留命中分数）。
+- 可选 `min_coverage` 准入门槛（默认 0 = 关），每层超预算后先按覆盖度淘汰再占预算。
+- 召回工具：**jieba 可用时走词级分词，否则中文走 bigram 兜底**（同一份代码两条分支，测试双跑）。
+- 英文 query 侧会滤掉闭类虚词（`LEDGER_EN_STOPWORDS`，默认开），保留工程实词（in/on/off/log/max 等）。
+
+### 2.3 生命周期（Ledger semantics）
+
+- `supersede`：版本递增、旧 id 重定向到新 id（保留分数、可追溯）；`delete` 进墓地；`restore` 恢复。
+- `decay` / `prune`：可选的衰减与清理（有保护阈值）。
+- `duplicates`：基于 simhash + 内容哈希的重复候选报告。
+- **注入账本（injection_ledger）**：记录某 session 已经注入过哪条记忆的哪个版本，防止同一会话反复注入同一条。
+- **载体绑定（anchor）**：每批注入带一次性 `ref`；当宿主回传消息列表时，批次绑定到真正落库的那条消息（可观测 `anchor` 率）。
+
+### 2.4 归档（Archiver）
+
+Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无模型、无网络、可重复执行：
+
+- **窗口模式**：rolling（默认 `[now-72h, now)`，覆盖“机器关了一晚”的补跑）或固定日 `--date YYYY-MM-DD`。
+- **幂等**：按 `(profile, session_id)` 维护 `archive_watermark`（最高已处理消息 rowid），重跑不重复插入；已由实时写入覆盖的消息会被跳过并计数。
+- **对账**：每个 session 满足 `candidates == inserted + skipped_*`，报告里逐条给出等式。
+- 自动按 `projects.db` / `project_folders` / cwd 规则推断 `project:` 标签，**live 写入与归档共用同一条命名规则**。
+
+### 2.5 可观测（Observability sidecar）
+
+独立文件 `ledger_obs.db`（与主库同目录，WAL），**四层**：
+
+1. **事件层 `recall_event`**：每次 prefetch 一行——`query_hash/query_trim(≤200字)/query_len/query_lines`、`count/candidates/skipped_ledger`、`coverage_min/max`、`outcome(ok|empty|error)`、`duration_ms/search_ms/search_source(search|cache)`、`origin(live|replay|fixture)`、有界 JSON `tiers_json`（四层漏斗：`budget/effective_budget/carry_in/searched/candidates/kept/dropped_duplicate/dropped_low_coverage/budget_cut/duration_ms/matched_ids`）与 `items_json`（≤30 条：id/ver/tier/score/coverage/missing），外加 `corpus_missing_json`（全库 df=0 的 query 词）与 `missed_json`（未被注入候选的缺词）。
+2. **代理信号层 `observe_ref`**：`lexical_reuse`（下一轮文本命中上一次注入批 ≥2 个罕见词）与 `searched_again`（刚注入又去搜）。**仅作代理信号（`ref(proxy)`）**，只用于候选清单，**不自动删除/修改任何记忆**。
+3. **派生汇总 `obs_daily` / `obs_memory_day`**（保留 180 天）：按天固定桶直方图（耗时分位 `*_est`、覆盖度、注入条数）、四层漏斗、丢弃原因、top 缺失词/query、模板 query 计数、代理信号计数、`rollup_seq` 幂等序号。
+4. **热分析报告**：`core.obs.cli` 的 4 个问题模板 + 1 个运维子命令（见 §4）。
+
+**生命周期与硬约束**：原始事件保留 **14 天**，sidecar 硬上限 **20MB**（超出时从最旧日整日删 raw，**今天永不删**；仍超则 VACUUM 并在 `obs_meta.cap_overflow` 标记）；`obs_daily`/`obs_memory_day` 保留 180 天；rollup 只收 `origin='live'`（回放数据永不固化进日汇总）；维护跑在现有 3 小时归档 cron 里，每天一个短事务。
+
+---
+
+## 3. 目录结构
+
+```
+core/                    # 纯库：无 Hermes 导入、无网络、无模型
+  paths.py               # ledger.db / ledger_obs.db 路径解析
+  taxonomy.py            # kind 白名单 + 标签门控 + content_hash
+  store.py               # LedgerStore：SQLite WAL、BM25 检索、四级检索、注入账本、统计
+  retrieval.py           # 分词选择（jieba / bigram）+ BM25 打分
+  lifecycle.py           # supersede / delete / restore / decay / prune / duplicates
+  models.py              # Memory / Evidence / TierTrace / TieredResult
+  _score_hygiene.py      # 可选 facade 卫生层（coverage boost，默认关）
+  obs/                   # 可观测 sidecar（store/api/model/rollup/report/cli）
+adapter/
+  provider.py            # LedgerProvider(MemoryProvider)：prefetch/sync_turn/8 个工具
+  archiver.py            # state.db → ledger 归档（幂等/窗口/对账报表）
+  topics.py              # 确定性 topic 标签与 project 规则
+plugin/
+  install.py             # 安装到 HERMES_HOME/plugins/ledger
+  ledger/__init__.py     # 加载入口 register(ctx) → register_memory_provider
+  ledger/cron/ledger_archive.py  # 零模型 cron 任务体（归档 + obs 维护）
+vendor/brain4agent/      # 逐字节保留的 B4A tokenize.py / simhash.py（Apache-2.0）
+tests/                   # pytest 单元测试 + venv_smoke + e2e 隔离脚本
+NOTICE                   # 第三方归属
+```
+
+---
+
+## 4. 使用指南
+
+### 4.1 安装（作为 Hermes Agent 插件）
+
+```bash
+python plugin/install.py <HERMES_HOME> --allow-real
+# 拷贝 __init__.py + plugin/ledger/ + core/ + adapter/ + vendor/ 到 <HERMES_HOME>/plugins/ledger/
+```
+
+在 `<HERMES_HOME>/config.yaml` 启用 provider 并重启 Hermes：
+
+```yaml
+memory:
+  provider: ledger
+  memory_enabled: true
+```
+
+> `install.py` 只装文件、不改配置；激活是单独一步。装完必须重启宿主进程，运行中的进程不会热加载插件代码。
+
+路径解析（优先级从高到低）：显式参数 > `HERMES_MEMORY_DB`（文件全路径）> `HERMES_MEMORY_HOME`（目录）> 默认 `%LOCALAPPDATA%\hermes-memory\ledger.db`（POSIX：`~/.local/share/...`）。
+
+### 4.2 环境变量（常用）
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `LEDGER_TIER_BUDGETS` | `2,3,2,3` | 四层预算（session,project,profile,global） |
+| `LEDGER_FINAL_LIMIT` | `10` | 单次召回最多注入条数 |
+| `LEDGER_PER_TIER_LIMIT` | `8` | 每层候选上限 |
+| `LEDGER_MIN_COVERAGE` | `0`（关） | 每层准入门槛（0~1）；非法值回退默认并写 `memory_stats.config_warning` |
+| `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤；`0` 关闭 |
+| `LEDGER_HYGIENE` | `1` | 卫生层总开关（`0` 关闭 coverage boost） |
+| `HERMES_MEMORY_OBS` | `1` | 观测总开关；`0` 时不建库、不读配置外文件（no-op 壳） |
+| `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | sidecar 路径 |
+| `HERMES_MEMORY_OBS_R7_MS` | 未设 | R7 延迟规则改用绝对阈值（覆盖相对基线） |
+| `LEDGER_ARCHIVE_ROOT` / `_LOOKBACK_HOURS` / `_DATE` / `_REPORT_DIR` / `_DRY_RUN` / `_PROFILES` | — | cron 任务体的归档参数 |
+
+### 4.3 记忆工具（暴露给 Agent 的 8 个工具）
+
+`memory_search`（单作用域检索）、`memory_add`、`memory_supersede`、`memory_delete`、`memory_restore`、`memory_duplicates`、`memory_decay`、`memory_stats`（含 `last_recall` 与 `obs` 窗口摘要）。
+
+### 4.4 归档与定时任务
+
+```bash
+# 一次性回填（先大窗口，再注册 cron——watermark 只前进）
+python -m adapter.archiver --hermes-root <HERMES_ROOT> --lookback-hours 168 --report report.md
+
+# 日常（rolling 72h，幂等）
+python -m adapter.archiver --hermes-root <HERMES_ROOT>
+```
+
+以 Hermes 零模型 cron 注册（`no_agent=True`，脚本 `plugin/ledger/cron/ledger_archive.py`，建议每 3 小时一次）：它先归档，再调用 `obs.maintenance()`（rollup + 保留/容量清理）；obs 失败不影响归档结果。
+
+### 4.5 热分析 CLI（观测数据怎么用）
+
+前提：真实数据累积出至少 30 条事件后判断类规则才会触发（否则输出 `insufficient_window`）。
+
+```bash
+# 环境：在插件目录（或把仓库根目录加入 sys.path）
+cd <HERMES_HOME>/plugins/ledger      # 或在源码仓库根目录
+
+python -m core.obs.cli health            # Q1：最近有没有问题（24h 默认，--window 7d|30d）
+python -m core.obs.cli advice            # Q4：下一步改哪里（R1–R9，带实测值/旋钮/证据/复核命令）
+python -m core.obs.cli bad-queries       # Q3：哪类查询效果差（len / multiline / repeat / tier 四维 + worst_cell）
+python -m core.obs.cli why-memory <id>   # Q2：某条记忆为什么没进来/进来了（8 步漏斗：exists→tier→term→relevance→budget→claim→injected→ref）
+python -m core.obs.cli why-query --query "..."   # Q2 另一视图（或 --hash <query_hash>）
+python -m core.obs.cli maintenance       # 手动跑一次 rollup + 保留/容量清理
+```
+
+通用开关：`--json`（与文本同构，便于脚本断言）、`--include-origin replay,fixture`（默认只看 `live`）、`--obs-db`、`--main-db`、`--now <ISO>`（冻结时钟做回放演练）、`--session <sid>`。退出码：0 正常，1 错误/旧 schema，2 无观测数据。
+
+`health` 典型输出（字段口径冻结）：
+
+```
+== Q1 HEALTH window=24h (...) ==
+events          : 42  (ok=30 empty=10 error=2)
+hit_rate        : 0.71   zero_hit=0.24   error_rate=0.05
+latency_ms      : p50_est=11.2  p95_est=48.0  max=233.4 | search_ms p95_est=40.1
+search_source   : cache=0 / search=42
+coverage        : p50_est=0.58  low(<0.4)=0.31
+injected        : 118 rows / 42 events (avg 2.8)
+drop_reason     : already_injected=210  budget=37  low_coverage=19  duplicate=8
+tier_funnel     : session 12/9/7 ... | profile 40/22/18 ...
+top_missing     : 织团×9 队搞×7 ...
+corpus_missing  : ... (n_terms=180)
+zero_hit / dedup_empty : ...
+ref(proxy)      : lexical_reuse=4  searched_again=3  memories_touched=6
+obs_health      : suppressed_writes=0  size=1.8MB  raw_days=14  retention=ok
+verdict         : 2 items flagged -> see Q4
+```
+
+**Q4 的 9 条规则（v1 冻结，阈值集中在 `core/obs/model.py`）**
+
+| 规则 | 触发现象 | 指向旋钮 |
+|---|---|---|
+| R1 | 某层 `budget_cut` 占比高 | 抬该层 budget / 调 `min_coverage` |
+| R2 | `low_coverage` 丢弃多，或缺失词里高频模板词 / df=0 词占比高 | query 清洗 / 停用词表 / 词表补词 |
+| R3 | 长 query + 低覆盖，或多行模板 query 零命中 | prefetch query 截取/去模板（取末轮用户文本） |
+| R4 | 同 session 重复 query 占比高 | 区分“召回问题（zero_hit 高）”与“注入不生效（hit 高、看 ref）” |
+| R5 | 跨层 `duplicate` 占比高 | 去重提前到 merge 前 |
+| R6 | 注入多但 `ref(proxy)` 极低，且 zero_hit 低 | 注入位置 / 条数上限 / 文案长度（`dedup_empty` 高时先查 anchor 与压缩重注入） |
+| R7 | `p95_est` 远超相对基线（前 7 日中位 × 2，或 `HERMES_MEMORY_OBS_R7_MS`） | 最慢层占比最高的层 |
+| R8 | 长期从未被匹配的 live 记忆 | 死记忆候选清单（仅候选，需人工确认） |
+| R9 | 注入多次但从未被引用的记忆 | 降权/合并候选清单（仅候选，live 窗口才算） |
+
+`memory_stats["obs"]` 同时给出 24h 摘要（读 `obs_daily` + `obs_meta`，不扫 raw），平时看一眼 `memory_stats` 就够。
+
+---
+
+## 5. 设计原则（为什么可以放心开）
+
+- **fail-open**：观测路径全部 `try/except`，失败只累加 `suppressed_writes` 并把 `degraded` 置真；写入在调用方热路径锁之外；recall 永远不受影响。
+- **有界**：单事件字段全部限长（query ≤200 字、items ≤30、每项 missing ≤5、matched_ids ≤10、error ≤200 字）；sidecar 20MB 硬上限 + 14 天 raw + 180 天 daily。
+- **只诊断不行动**：报告只给“触发实测值 + 旋钮 + 证据样本 + 复核命令”，不自动改记忆、不自动改配置。
+- **口径可复算**：所有分位以固定桶直方图落库再插值（字段带 `_est`）；跨 rollup 边界 raw 与 daily 不双计；回放数据（`replay/fixture`）不进日汇总。
+- **旧库显式失败**：schema 漂移会得到 `stale obs schema: missing …; delete <path>` 的明确提示并进入只读降级，不会静默丢事件或报 `IndexError`。
+
+---
+
+## 6. 测试
+
+```bash
+python3 -m pytest tests -q          # 245 passed（jieba 分支 + bigram 分支）
+python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒烟
+```
+
+需要 Python **3.11+**（使用 `datetime.UTC`/`dataclass(slots=True)`）；`pytest` 和 `jieba` 可选（有则跑 jieba 分支与完整用例，无则 bigram 兜底）。部分 `tests/e2e/*` 宿主链路测试需要本机有 Hermes Agent 源码树，缺失时自动跳过。
+
+---
+
+## 7. 已知边界
+
+- 单人、单机、本地 SQLite；并发安全限于单进程多线程（`ObsStore` 全部入口 `RLock`），不是分布式存储。
+- 代理信号（`lexical_reuse` / `searched_again`）是**启发式代理**，不是“模型真的用了这条记忆”的因果判断；死记忆/冗余记忆只给候选清单。
+- `why-memory` / `why-query` 逐事件回放只在 raw 窗口（14 天）内可用；更早只能看 `obs_daily` 汇总。
+- `query_terms` 只作粗量纲（去重 token 数，未做 fuzzy 展开），不与 coverage 分母比较。
+- 极少数情况下 WAL 自动 checkpoint 会让单次观测写入偶发到几十毫秒（在锁外、可接受）；报告不承诺 p99。
+
+---
+
+## 8. 归属
+
+见 [`NOTICE`](NOTICE)：`vendor/brain4agent/` 为 Apache-2.0 的逐字节第三方副本；其余代码为本项目原创。

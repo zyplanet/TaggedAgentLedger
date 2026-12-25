@@ -1,0 +1,536 @@
+"""obs data model: frozen constants, RecallEvent, pure projection helpers.
+
+No sqlite, no adapter imports — ``build_event`` is a pure function so tests can
+pin ``now`` and replay fixtures without a database (design §5.1).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable, Sequence
+
+SCHEMA_VERSION = 1
+
+# -- bounded payload limits (design C3) -------------------------------------
+MAX_QUERY_TRIM = 200
+MAX_ITEMS = 30
+MAX_MISSING_PER_ITEM = 5
+MAX_MATCHED_IDS = 10
+MAX_ERROR_CHARS = 200
+MAX_CORPUS_MISSING = 10  # E19: per-event df==0 query terms
+MAX_MISSED_TERMS = 10  # E19: per-event missing terms of non-injected candidates
+MAX_DAILY_MISSING = 30  # obs_daily.missing_terms top-N
+MAX_DAILY_CORPUS_MISSING = 20  # obs_daily.corpus_missing_terms top-N
+
+OUTCOMES = ("ok", "empty", "error")
+REASONS = ("duplicate", "low_coverage", "budget", "already_injected")
+SIGNALS = ("lexical_reuse", "searched_again")
+ORIGINS = ("live", "replay", "fixture")
+SEARCH_SOURCES = ("search", "cache")
+
+# -- retention / capacity (design §3.5) -------------------------------------
+RETENTION_DAYS = 14
+CAP_BYTES = 20 * 1024 * 1024
+DAILY_KEEP_DAYS = 180
+VACUUM_MIN_DELETED = 5000
+
+# -- fixed histogram buckets (design §3.4) ----------------------------------
+# Each entry is the inclusive upper bound of a bucket; the last bucket is open.
+HISTS: dict[str, list[float]] = {
+    "count": [0, 1, 3, 6, 10],  # [0],[1],[2-3],[4-6],[7-10],[11+]
+    "coverage": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],  # 10 buckets [0,.1)..[.9,1.0]
+    "dur": [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000],  # 11 buckets in ms
+}
+
+# -- R1..R9 advice thresholds (design §4.4, frozen v1) ----------------------
+THRESHOLDS: dict[str, float] = {
+    "min_events": 30,  # E11: every rule R1-R9 stays silent below this
+    "r1_budget_cut_rate": 0.10,
+    "r1_concentration": 0.50,  # one tier carries >= half of the budget cuts
+    "r2_low_cov_rate": 0.05,
+    "r2_template_top10_ratio": 0.30,
+    "r2_zero_df_top10_min": 3,
+    "r3_long_query_low_cov": 0.10,
+    "r3_multiline_zero_hit": 0.40,
+    "r4_repeat_query_rate": 0.10,
+    "r4_zero_hit_split": 0.40,  # repeat bucket zero_hit >= this -> recall problem
+    "r5_dup_rate": 0.15,
+    "r6_injected_min": 30,
+    "r6_ref_ratio": 0.05,
+    "r6_zero_hit_max": 0.10,
+    "r7_ratio": 2.0,  # E11: p95_est >= r7_ratio * baseline_p50
+    "r7_min_events": 30,
+    "r6_dedup_empty_note": 0.30,  # E6: note when dedup_empty_n / events >= this
+    "r8_dead_min": 30,
+    "r8_dead_ratio": 0.20,
+    "r9_injected_min": 5,
+    "r9_redundant_min": 10,
+    "low_coverage_flag": 0.40,
+    "long_query_chars": 200,
+    "template_lines": 3,
+}
+
+ENV_R7_MS = "HERMES_MEMORY_OBS_R7_MS"
+
+# window name -> length in hours (design §4)
+WINDOWS: dict[str, float] = {"24h": 24.0, "7d": 168.0, "30d": 720.0}
+
+# coverage buckets that count as "low" in health: coverage_min < 0.4
+LOW_COVERAGE_EDGE_INDEX = 4  # buckets [0,.1) [.1,.2) [.2,.3) [.3,.4)""
+
+_WS = re.compile(r"\s+")
+
+
+def norm_query(query: str) -> str:
+    """Normalisation frozen in design §3.1: strip + collapse whitespace + lower."""
+    return _WS.sub(" ", (query or "").strip()).lower()
+
+
+def query_hash(normalized: str) -> str:
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def _maybe_json(payload: Any) -> dict[str, Any]:
+    return json.loads(payload) if isinstance(payload, str) else dict(payload)
+
+
+@dataclass(slots=True)
+class RecallEvent:
+    """One prefetch event; mirrors ``recall_event`` columns one-to-one."""
+
+    ts: str
+    day: str
+    session_id: str
+    profile: str = ""
+    project: str = ""
+    query_hash: str = ""
+    query_trim: str = ""
+    query_len: int = 0
+    query_terms: int = 0
+    query_lines: int = 1
+    count: int = 0
+    candidates: int = 0
+    skipped_ledger: int = 0
+    coverage_min: float | None = None
+    coverage_max: float | None = None
+    outcome: str = "empty"
+    error: str = ""
+    duration_ms: float = 0.0
+    search_ms: float = 0.0
+    search_source: str = "search"
+    tiers: list[dict[str, Any]] = field(default_factory=list)
+    items: list[dict[str, Any]] = field(default_factory=list)
+    corpus_missing: list[str] = field(default_factory=list)
+    missed: list[str] = field(default_factory=list)
+    origin: str = "live"
+
+    def to_row(self) -> tuple[Any, ...]:
+        return (
+            self.ts,
+            self.day,
+            self.session_id,
+            self.profile or None,
+            self.project or None,
+            self.query_hash,
+            self.query_trim,
+            self.query_len,
+            self.query_terms,
+            self.query_lines,
+            self.count,
+            self.candidates,
+            self.skipped_ledger,
+            self.coverage_min,
+            self.coverage_max,
+            self.outcome,
+            self.error,
+            self.duration_ms,
+            self.search_ms,
+            self.search_source,
+            json.dumps(self.tiers, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(self.items, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(self.corpus_missing, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(self.missed, ensure_ascii=False, separators=(",", ":")),
+            self.origin,
+        )
+
+
+ROW_COLUMNS = (
+    "ts", "day", "session_id", "profile", "project", "query_hash", "query_trim",
+    "query_len", "query_terms", "query_lines", "count", "candidates", "skipped_ledger",
+    "coverage_min", "coverage_max", "outcome", "error", "duration_ms",
+    "search_ms", "search_source", "tiers_json", "items_json",
+    "corpus_missing_json", "missed_json", "origin",
+)
+
+
+def row_to_event(row: Any) -> RecallEvent:
+    """db row (sqlite3.Row or mapping) -> RecallEvent (inverse of to_row)."""
+    get = (lambda k: row[k]) if not isinstance(row, dict) else row.get
+    return RecallEvent(
+        ts=get("ts"),
+        day=get("day"),
+        session_id=get("session_id"),
+        profile=get("profile") or "",
+        project=get("project") or "",
+        query_hash=get("query_hash"),
+        query_trim=get("query_trim"),
+        query_len=int(get("query_len")),
+        query_terms=int(get("query_terms")),
+        query_lines=int(get("query_lines") if get("query_lines") is not None else 1),
+        count=int(get("count")),
+        candidates=int(get("candidates")),
+        skipped_ledger=int(get("skipped_ledger")),
+        coverage_min=get("coverage_min"),
+        coverage_max=get("coverage_max"),
+        outcome=get("outcome"),
+        error=get("error") or "",
+        duration_ms=float(get("duration_ms")),
+        search_ms=float(get("search_ms")),
+        search_source=get("search_source") or "search",
+        tiers=list(_maybe_json(get("tiers_json"))),
+        items=list(_maybe_json(get("items_json"))),
+        corpus_missing=list(_maybe_json(get("corpus_missing_json") or "[]")),
+        missed=list(_maybe_json(get("missed_json") or "[]")),
+        origin=get("origin") or "live",
+    )
+
+
+def _query_terms(query: str) -> int:
+    """Raw token count from the active tokenizer (deduped, pre-expansion).
+
+    Best-effort: diagnostic only, so a tokenizer failure must not lose the event.
+    """
+    try:
+        from core import retrieval
+
+        _index_fn, query_fn = retrieval.tokenizers()
+        raw = [t for t in query_fn(query or "") if t]
+        return len(dict.fromkeys(raw))
+    except Exception:
+        return len([t for t in (query or "").split() if t])
+
+
+def tier_projection(trace: Any) -> dict[str, Any]:
+    """TierTrace -> frozen tiers_json element (design §3.2).
+
+    ``budget_cut`` and ``carry_in`` are derived values, clamped non-negative;
+    ``matched_ids`` is capped and carries ``matched_total`` when truncated.
+    """
+    candidates = int(trace.candidates)
+    kept = int(trace.kept)
+    dup = int(trace.dropped_duplicate)
+    low = int(trace.dropped_low_coverage)
+    budget_cut = max(0, candidates - kept - dup - low)
+    matched = [str(m) for m in list(trace.matched_ids)[:MAX_MATCHED_IDS]]
+    total = len(trace.matched_ids)
+    out: dict[str, Any] = {
+        "tier": trace.tier,
+        "budget": int(trace.budget),
+        "effective_budget": int(trace.effective_budget),
+        "carry_in": int(trace.effective_budget) - int(trace.budget),
+        "searched": int(trace.searched),
+        "candidates": candidates,
+        "kept": kept,
+        "dropped_duplicate": dup,
+        "dropped_low_coverage": low,
+        "budget_cut": budget_cut,
+        "duration_ms": round(float(getattr(trace, "duration_ms", 0.0) or 0.0), 3),
+        "matched_ids": matched,
+    }
+    if total > len(matched):
+        out["matched_total"] = total
+    return out
+
+
+def item_projection(ev: Any) -> dict[str, Any]:
+    """Evidence -> frozen items_json element (design §3.2)."""
+    return {
+        "id": str(ev.memory_id),
+        "ver": int(ev.version),
+        "tier": str(ev.tier or ""),
+        "score": round(float(ev.score), 6),
+        "coverage": round(float(ev.coverage), 6),
+        "missing": [str(t) for t in tuple(ev.missing_terms)[:MAX_MISSING_PER_ITEM]],
+    }
+
+
+def build_event(
+    now: datetime,
+    session: str,
+    query: str,
+    selected: Sequence[Any],
+    result: Any | None,
+    timings: dict[str, Any] | None = None,
+    error: str = "",
+    *,
+    origin: str = "live",
+    profile: str = "",
+    project: str = "",
+) -> RecallEvent:
+    """Pure builder: one prefetch -> one RecallEvent (design §5.1).
+
+    ``selected`` is the list of Evidence actually injected; ``result`` is the
+    TieredResult (None on the error path). ``timings`` keys:
+    ``duration_ms`` (observed segment), ``search_ms``, ``source`` ('search'|'cache').
+    """
+    timings = timings or {}
+    raw_query = query or ""
+    normalized = norm_query(raw_query)
+    evidence = list(getattr(result, "evidence", None) or []) if result is not None else []
+    injected = list(selected or [])
+    count = len(injected)
+    candidates = len(evidence)
+    injected_ids = {str(ev.memory_id) for ev in injected}
+    missed_counter: "Counter[str]" = Counter()
+    for ev in evidence:
+        if str(ev.memory_id) in injected_ids:
+            continue
+        for term in tuple(ev.missing_terms or ()):
+            missed_counter[str(term)] += 1
+    missed = [
+        term for term, _n in sorted(missed_counter.items(), key=lambda kv: (-kv[1], kv[0]))[
+            :MAX_MISSED_TERMS
+        ]
+    ]
+    corpus_missing = [
+        str(t) for t in (getattr(result, "corpus_missing", None) or ())[:MAX_CORPUS_MISSING]
+    ]
+    covs = [float(ev.coverage) for ev in injected]
+    err = (error or "")[:MAX_ERROR_CHARS]
+    outcome = "error" if err else ("empty" if count == 0 else "ok")
+    source = str(timings.get("source") or "search")
+    if source not in SEARCH_SOURCES:
+        source = "search"
+    if origin not in ORIGINS:
+        origin = "live"
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    local = now.astimezone()
+    ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + (
+        f"{now.microsecond // 1000:03d}Z"
+    )
+    return RecallEvent(
+        ts=ts,
+        day=local.strftime("%Y-%m-%d"),
+        session_id=session or "",
+        profile=profile or "",
+        project=project or "",
+        query_hash=query_hash(normalized),
+        query_trim=normalized[:MAX_QUERY_TRIM],
+        query_len=len(raw_query),
+        query_terms=_query_terms(raw_query),
+        # query_trim collapses whitespace (frozen §3.1), so line structure for
+        # Q3's template dimension must be captured here (errata E15).
+        query_lines=max(1, len([ln for ln in raw_query.splitlines() if ln.strip()])),
+        count=count,
+        candidates=candidates,
+        skipped_ledger=max(0, candidates - count),
+        coverage_min=min(covs) if covs else None,
+        coverage_max=max(covs) if covs else None,
+        outcome=outcome,
+        error=err,
+        duration_ms=round(float(timings.get("duration_ms") or 0.0), 3),
+        search_ms=round(float(timings.get("search_ms") or 0.0), 3),
+        search_source=source,
+        tiers=[tier_projection(t) for t in (getattr(result, "tiers", None) or [])],
+        items=[item_projection(ev) for ev in injected[:MAX_ITEMS]],
+        corpus_missing=corpus_missing,
+        missed=missed,
+        origin=origin,
+    )
+
+
+def drop_reasons(event: RecallEvent) -> dict[str, int]:
+    """Frozen drop-reason attribution for one event (design §2.2)."""
+    dup = low = budget = 0
+    for t in event.tiers:
+        dup += int(t.get("dropped_duplicate") or 0)
+        low += int(t.get("dropped_low_coverage") or 0)
+        budget += int(t.get("budget_cut") or 0)
+    return {
+        "duplicate": dup,
+        "low_coverage": low,
+        "budget": budget,
+        "already_injected": max(0, int(event.skipped_ledger)),
+    }
+
+
+def hist_bucket(value: float, name: str) -> int:
+    """Index of the fixed bucket for ``value``; guards unknown bucket names."""
+    edges = HISTS.get(name)
+    if not edges:
+        return 0
+    for i, edge in enumerate(edges):
+        if value <= edge:
+            return i
+    return len(edges)
+
+
+def empty_hist(name: str) -> list[int]:
+    return [0] * (len(HISTS[name]) + 1)
+
+
+def hist_add(hist: Sequence[int], value: float, name: str) -> None:
+    """Accumulate one value into a fixed histogram list (in place)."""
+    idx = hist_bucket(value, name)
+    if 0 <= idx < len(hist):
+        hist[idx] += 1
+
+
+def hist_percentile_est(hist: Sequence[int], name: str, q: float) -> float | None:
+    """Estimate a quantile from a fixed-bucket histogram (linear in bucket).
+
+    Returns None for an empty histogram. The open-ended last bucket uses its
+    lower edge as the estimate (it is the only honest value we have).
+    """
+    edges = HISTS.get(name) or []
+    total = sum(int(n) for n in hist)
+    if total <= 0:
+        return None
+    target = max(1.0, q * total)
+    cum = 0
+    for i, n in enumerate(hist):
+        n = int(n)
+        if n <= 0:
+            continue
+        if cum + n >= target:
+            frac = (target - cum) / float(n)
+            lower = 0.0 if i == 0 else float(edges[i - 1])
+            if i >= len(edges):
+                return lower  # open-ended bucket: no honest upper edge
+            upper = float(edges[i])
+            return lower + (upper - lower) * frac
+        cum += n
+    return float(edges[-1]) if edges else None
+
+
+def hist_max_upper(hist: Sequence[int], name: str) -> float | None:
+    """Upper edge of the highest non-empty bucket (a lower bound for true max)."""
+    edges = HISTS.get(name) or []
+    for i in range(len(hist) - 1, -1, -1):
+        if int(hist[i]) > 0:
+            if i < len(edges):
+                return float(edges[i])
+            return float(edges[-1]) if edges else None
+    return None
+
+
+def hist_sum(a: Sequence[int], b: Sequence[int]) -> list[int]:
+    n = max(len(a), len(b))
+    return [int(a[i] if i < len(a) else 0) + int(b[i] if i < len(b) else 0) for i in range(n)]
+
+
+def local_day(now: datetime) -> str:
+    dt = now.astimezone() if now.tzinfo else now
+    return dt.strftime("%Y-%m-%d")
+
+
+def day_range(day_from: str, day_to: str) -> list[str]:
+    """Inclusive list of local days between two 'YYYY-MM-DD' strings."""
+    d0 = datetime.strptime(day_from, "%Y-%m-%d").date()
+    d1 = datetime.strptime(day_to, "%Y-%m-%d").date()
+    out: list[str] = []
+    while d0 <= d1:
+        out.append(d0.isoformat())
+        d0 += timedelta(days=1)
+    return out
+
+
+def add_days(day: str, delta: int) -> str:
+    return (datetime.strptime(day, "%Y-%m-%d").date() + timedelta(days=delta)).isoformat()
+
+
+def is_template_shape(query_lines: int, query_trim: str) -> bool:
+    """Frozen §4.3 template proxy: >= THRESHOLDS['template_lines'] non-empty lines."""
+    need = int(THRESHOLDS["template_lines"])
+    if int(query_lines or 0) >= need:
+        return True
+    return len([ln for ln in (query_trim or "").splitlines() if ln.strip()]) >= need
+
+
+def window_bounds(now: datetime, window: str) -> tuple[str, str, float]:
+    """(first_day, last_day, hours) for a window ending 'now' (local days)."""
+    hours = WINDOWS.get(window, 24.0)
+    last = local_day(now)
+    first = local_day(now - timedelta(hours=hours))
+    return first, last, hours
+
+
+def parse_r7_env_override() -> float | None:
+    raw = os.environ.get(ENV_R7_MS, "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def iter_terms(event: RecallEvent) -> Iterable[str]:
+    """Frozen (E19): injected items' residual missing terms + missed_json.
+
+    Deliberately excludes ``corpus_missing`` (df==0 query terms live in their
+    own histogram so they cannot skew R2/R3 shares).
+    """
+    for item in event.items:
+        for term in item.get("missing") or []:
+            yield str(term)
+    for term in event.missed or []:
+        yield str(term)
+
+
+__all__ = [
+    "CAP_BYTES",
+    "ENV_R7_MS",
+    "DAILY_KEEP_DAYS",
+    "HISTS",
+    "MAX_CORPUS_MISSING",
+    "MAX_DAILY_CORPUS_MISSING",
+    "MAX_DAILY_MISSING",
+    "MAX_ERROR_CHARS",
+    "MAX_ITEMS",
+    "MAX_MISSED_TERMS",
+    "MAX_MATCHED_IDS",
+    "MAX_MISSING_PER_ITEM",
+    "MAX_QUERY_TRIM",
+    "ORIGINS",
+    "OUTCOMES",
+    "REASONS",
+    "RETENTION_DAYS",
+    "ROW_COLUMNS",
+    "RecallEvent",
+    "SCHEMA_VERSION",
+    "SEARCH_SOURCES",
+    "SIGNALS",
+    "THRESHOLDS",
+    "VACUUM_MIN_DELETED",
+    "LOW_COVERAGE_EDGE_INDEX",
+    "WINDOWS",
+    "add_days",
+    "build_event",
+    "day_range",
+    "drop_reasons",
+    "empty_hist",
+    "hist_add",
+    "hist_bucket",
+    "hist_max_upper",
+    "hist_percentile_est",
+    "hist_sum",
+    "is_template_shape",
+    "local_day",
+    "parse_r7_env_override",
+    "window_bounds",
+    "item_projection",
+    "iter_terms",
+    "norm_query",
+    "query_hash",
+    "row_to_event",
+    "tier_projection",
+]
