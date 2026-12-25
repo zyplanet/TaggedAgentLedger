@@ -225,7 +225,7 @@ verdict         : 2 items flagged -> see Q4
 ## 6. 测试
 
 ```bash
-python3 -m pytest tests -q          # 249 passed（jieba 分支 + bigram 分支）
+python3 -m pytest tests -q          # 249 passed（jieba 分支 + bigram 分支；fresh clone: 247 passed, 2 skipped）
 python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒烟
 ```
 
