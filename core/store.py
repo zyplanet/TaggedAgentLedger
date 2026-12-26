@@ -65,10 +65,12 @@ DEFAULT_SEARCH_DEADLINE_MS = 4000.0
 ENV_SEARCH_DEADLINE_MS = "LEDGER_SEARCH_DEADLINE_MS"
 
 
-def parse_search_deadline(raw: Any) -> tuple[float, str | None]:
-    """Parse ``LEDGER_SEARCH_DEADLINE_MS``: unset -> default, bad -> default + warning."""
+def parse_deadline_ms(
+    raw: Any, *, default: float, env_name: str
+) -> tuple[float, str | None]:
+    """Parse a deadline env var: unset -> ``default``, bad -> ``default`` + warning."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return DEFAULT_SEARCH_DEADLINE_MS, None
+        return default, None
     try:
         if isinstance(raw, bool):
             raise ValueError("bool")
@@ -76,12 +78,15 @@ def parse_search_deadline(raw: Any) -> tuple[float, str | None]:
         if value != value or value in (float("inf"), float("-inf")) or value < 0.0:
             raise ValueError("out of range")
     except (TypeError, ValueError):
-        return (
-            DEFAULT_SEARCH_DEADLINE_MS,
-            f"invalid {ENV_SEARCH_DEADLINE_MS} {raw!r}; using default "
-            f"{DEFAULT_SEARCH_DEADLINE_MS:g}",
-        )
+        return default, f"invalid {env_name} {raw!r}; using default {default:g}"
     return value, None
+
+
+def parse_search_deadline(raw: Any) -> tuple[float, str | None]:
+    """Parse ``LEDGER_SEARCH_DEADLINE_MS``: unset -> default, bad -> default + warning."""
+    return parse_deadline_ms(
+        raw, default=DEFAULT_SEARCH_DEADLINE_MS, env_name=ENV_SEARCH_DEADLINE_MS
+    )
 
 
 def resolve_deadline_ms(deadline_ms: float | None) -> float:
@@ -190,17 +195,34 @@ def _now(at: datetime | None = None) -> str:
 
 
 def _locked(method):
-    """Serialise every connection touch on the instance lock.
+    """Serialise sqlite connection touches on the CONNECTION lock (P1-2).
 
-    sqlite3 connections opened with ``check_same_thread=False`` are shareable,
-    but concurrent statements on ONE connection interleave ("bad parameter or
-    other API misuse"). Reads take the same reentrant lock as writes, so a
-    thread never sees a half-committed write transaction either.
+    Write paths (add/supersede/rollback/prune/claim_injections/...) only take
+    this lock, never the search lock, so a long CPU search can no longer make a
+    one-row write wait for it. sqlite3 connections opened with
+    ``check_same_thread=False`` are shareable but concurrent statements on ONE
+    connection interleave, so every connection touch is still serialised here.
     """
 
     @wraps(method)
     def wrapper(self, *args, **kwargs):
-        with self._lock:
+        with self._conn_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _search_locked(method):
+    """Serialise the search path (index cache + scoring) on the SEARCH lock.
+
+    Lock order is always search -> conn: search methods take the connection
+    lock only inside ``_ensure_index`` / row-fetch helpers and never while
+    scoring candidates. Two searches still serialise on this lock.
+    """
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._search_lock:
             return method(self, *args, **kwargs)
 
     return wrapper
@@ -266,7 +288,13 @@ class LedgerStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._force_branch = force_branch
         self._coverage_boost = coverage_boost
-        self._lock = threading.RLock()
+        # P1-2: two locks. ``_conn_lock`` guards the sqlite connection and the
+        # write-side catalog; ``_search_lock`` guards the search path (index
+        # caches, snapshot install, scoring). Lock order is strictly
+        # search -> conn; write paths never take the search lock.
+        self._conn_lock = threading.RLock()
+        self._search_lock = threading.RLock()
+        self._lock = self._conn_lock  # backward-compat alias (connection lock)
         self._tx_depth = 0
         self.conn = sqlite3.connect(
             ":memory:" if in_memory else str(self.path),
@@ -323,13 +351,17 @@ class LedgerStore:
         self.close()
 
     def close(self) -> None:
-        with self._lock:
-            self.conn.close()
+        with self._search_lock:
+            with self._conn_lock:
+                self.conn.close()
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
-        """Short explicit write transaction; nested calls join the outer one."""
-        with self._lock:
+        """Short explicit write transaction; nested calls join the outer one.
+
+        Takes only the connection lock (P1-2): writes never wait for a search.
+        """
+        with self._conn_lock:
             if self._tx_depth == 0:
                 self.conn.execute("BEGIN IMMEDIATE")
             self._tx_depth += 1
@@ -365,7 +397,7 @@ class LedgerStore:
         self.mark_dirty()
 
     def mark_dirty(self) -> None:
-        with self._lock:
+        with self._conn_lock:
             self._dirty = True
             self._write_gen += 1
 
@@ -519,25 +551,27 @@ class LedgerStore:
         snapshot. Otherwise every change goes through the single invalidation
         entry ``_invalidate``.
         """
-        with self._lock:
-            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-            if self._index is not None and not self._dirty and dv == self._data_version:
-                return 0.0
-            t0 = time.perf_counter()
-            meta_rows = self._meta_rows()
+        with self._search_lock:
+            with self._conn_lock:
+                dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                if self._index is not None and not self._dirty and dv == self._data_version:
+                    return 0.0
+                t0 = time.perf_counter()
+                meta_rows = self._meta_rows()
             self._invalidate(meta_rows, dv)
             return (time.perf_counter() - t0) * 1000.0
 
     def _fetch_rows(self, ids: Sequence[str]) -> dict[str, Memory]:
         out: dict[str, Memory] = {}
         ids = [i for i in ids if i]
-        for k in range(0, len(ids), 400):
-            chunk = ids[k : k + 400]
-            ph = ",".join("?" for _ in chunk)
-            for row in self.conn.execute(
-                f"SELECT {_MEMORY_COLS} FROM memories WHERE id IN ({ph})", chunk
-            ).fetchall():
-                out[row["id"]] = _row_to_memory(row)
+        with self._conn_lock:
+            for k in range(0, len(ids), 400):
+                chunk = ids[k : k + 400]
+                ph = ",".join("?" for _ in chunk)
+                for row in self.conn.execute(
+                    f"SELECT {_MEMORY_COLS} FROM memories WHERE id IN ({ph})", chunk
+                ).fetchall():
+                    out[row["id"]] = _row_to_memory(row)
         return out
 
     def _persist_tokens(self, items: list[tuple[str, list[str]]]) -> None:
@@ -774,7 +808,8 @@ class LedgerStore:
         """Conservative rebuild of the global index (first load, branch switch,
         physical delete, or an incremental step that could not be applied)."""
         new_meta = dict(new_meta)
-        rows = self._select_rows()
+        with self._conn_lock:
+            rows = self._select_rows()
         rows_map = {m.id: m for m in rows}
         index_fn, _ = retrieval.tokenizers(self._force_branch)
         tokens: dict[str, list[str]] = {}
@@ -827,7 +862,9 @@ class LedgerStore:
         result atomically if the DB did not change meanwhile. Requests wait on
         ``self._warm_done`` (``wait_warm``) instead of competing with it.
         """
-        with self._lock:
+        with self._search_lock:
+            with self._conn_lock:
+                gen = self._write_gen
             if self._warming:
                 return
             if self._index is not None and not self._dirty:
@@ -837,7 +874,7 @@ class LedgerStore:
                 return
             self._warming = True
             self._warm_done = threading.Event()
-            self._warm_write_gen = self._write_gen
+            self._warm_write_gen = gen
             thread = threading.Thread(
                 target=self._prewarm_worker,
                 args=(list(scopes),),
@@ -868,7 +905,7 @@ class LedgerStore:
         except Exception:
             pass
         finally:
-            with self._lock:
+            with self._search_lock:
                 self._warming = False
                 if self._warm_done is not None:
                     self._warm_done.set()
@@ -876,32 +913,35 @@ class LedgerStore:
     def _prewarm_once(
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
     ) -> bool:
-        with self._lock:
-            if self._index is not None and not self._dirty:
-                return True
-            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-            gen = self._write_gen
-            meta_rows = self._meta_rows()
-            new_order = [r["id"] for r in meta_rows]
-            new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
-            rows = self._select_rows()
-            index_fn, _ = retrieval.tokenizers(self._force_branch)
-            tokens: dict[str, list[str]] = {}
-            recomputed: list[tuple[str, list[str]]] = []
-            for mem in rows:
-                meta = new_meta[mem.id]
-                if meta[4] and meta[5] == self._branch:
-                    tokens[mem.id] = meta[4].split()
-                else:
-                    toks = index_fn(mem.index_text or mem.text)
-                    tokens[mem.id] = toks
-                    recomputed.append((mem.id, toks))
-                    new_meta[mem.id] = (
-                        meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
-                    )
-            if recomputed:
-                self._persist_tokens(recomputed)
-            rows_map = {m.id: m for m in rows}
+        with self._search_lock:
+            with self._conn_lock:
+                if self._index is not None and not self._dirty:
+                    return True
+                dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                gen = self._write_gen
+                meta_rows = self._meta_rows()
+                rows = self._select_rows()
+        new_order = [r["id"] for r in meta_rows]
+        new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
+
+        # tokenising is CPU heavy: do it WITHOUT holding either lock
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        tokens: dict[str, list[str]] = {}
+        recomputed: list[tuple[str, list[str]]] = []
+        for mem in rows:
+            meta = new_meta[mem.id]
+            if meta[4] and meta[5] == self._branch:
+                tokens[mem.id] = meta[4].split()
+            else:
+                toks = index_fn(mem.index_text or mem.text)
+                tokens[mem.id] = toks
+                recomputed.append((mem.id, toks))
+                new_meta[mem.id] = (
+                    meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
+                )
+        if recomputed:
+            self._persist_tokens(recomputed)
+        rows_map = {m.id: m for m in rows}
 
         # chunked private builds: lock NOT held, GIL yielded between chunks
         def _build(members: list[str]) -> object:
@@ -925,11 +965,15 @@ class LedgerStore:
             members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
             built[key] = _build(members)
 
-        with self._lock:
-            dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
-            if dv2 != dv or self._write_gen != gen:
+        with self._search_lock:
+            with self._conn_lock:
+                dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                gen2 = self._write_gen
+                dirty = self._dirty
+                already = self._index is not None and not dirty
+            if dv2 != dv or gen2 != gen:
                 return False  # DB moved while building: drop and retry
-            if self._index is not None and not self._dirty:
+            if already:
                 return True  # someone else already synced
             self._rows = rows_map
             self._tokens = tokens
@@ -958,7 +1002,7 @@ class LedgerStore:
             return self._index
         self._ensure_index(build_sink=build_sink)
         key = (norm_tags, kind_key)
-        with self._lock:
+        with self._search_lock:
             cached = self._scope_cache.get(key)
             if cached is not None:
                 return cached
@@ -998,7 +1042,7 @@ class LedgerStore:
             return False
         return True
 
-    @_locked
+    @_search_locked
     def search(
         self,
         query: str,
@@ -1007,6 +1051,7 @@ class LedgerStore:
         kinds: Sequence[str] | None = None,
         limit: int = 10,
         include_superseded: bool = False,
+        deadline_ms: float = 0,
     ) -> SearchResult:
         """Single-scope search over the rows matching ``tags``/``kinds``.
 
@@ -1021,6 +1066,11 @@ class LedgerStore:
         if tags is not None and isinstance(tags, str):
             tags = [tags]
         index = self._index_for(tags, kinds)
+        # P1-1: the single-scope deadline starts after the index is ready and
+        # is checked inside the candidate loop; 0/negative disables it.
+        deadline_at = (
+            (time.perf_counter() + deadline_ms / 1000.0) if deadline_ms > 0 else None
+        )
         searched = len(index)
         result = SearchResult(query=query, evidence=[], searched=searched)
         if not searched:
@@ -1036,6 +1086,9 @@ class LedgerStore:
         seen: set[str] = set()
         collected: list[Evidence] = []
         for mid, score in raw:
+            if deadline_at is not None and time.perf_counter() >= deadline_at:
+                result.deadline_hit = True
+                break
             target = mid if include_superseded else self._current(mid)
             if target is None:
                 continue
@@ -1075,7 +1128,7 @@ class LedgerStore:
         result.evidence = collected[:limit]
         return result
 
-    @_locked
+    @_search_locked
     def corpus_missing(
         self, query: str, *, terms: Sequence[str] | None = None
     ) -> tuple[str, ...]:
@@ -1226,6 +1279,36 @@ class LedgerStore:
                 deadline_hit=True,
                 build_ms=0.0,
             )
+        with self._search_lock:
+            return self._tiered_search_run(
+                query,
+                tiers=tiers,
+                budgets=budgets,
+                kinds=kinds,
+                deadline=deadline,
+                per_tier_limit=per_tier_limit,
+                final_limit=final_limit,
+                carry_over=carry_over,
+                min_coverage=min_coverage,
+                started=started,
+            )
+
+    def _tiered_search_run(
+        self,
+        query: str,
+        *,
+        tiers: Sequence[tuple[str, list[str] | None]],
+        budgets: Sequence[int],
+        kinds: Sequence[str] | None,
+        deadline: float,
+        per_tier_limit: int,
+        final_limit: int,
+        carry_over: bool,
+        min_coverage: float,
+        started: float,
+    ) -> TieredResult:
+        """Search phase of ``tiered_search`` (caller holds ``_search_lock``)."""
+        deadline_hit = False
         # P0-1: resolve/build every tier index BEFORE the deadline clock starts.
         build_sink: list[float] = []
         for name, scope_tags in tiers:
@@ -1717,7 +1800,7 @@ class LedgerStore:
                 return True
         return False
 
-    @_locked
+    @_search_locked
     def resolve_current(self, memory_id: str) -> Memory | None:
         """The unified resolved exit: matched id -> supersede chain -> current row.
 
@@ -1786,7 +1869,7 @@ class LedgerStore:
     def compact(self) -> dict[str, object]:
         """VACUUM + wal_checkpoint(TRUNCATE); reports before/after disk bytes."""
         before = self.disk_bytes()
-        with self._lock:
+        with self._conn_lock:
             self.conn.execute("VACUUM")
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         after = self.disk_bytes()

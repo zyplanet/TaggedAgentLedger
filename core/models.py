@@ -62,6 +62,9 @@ class SearchResult:
     evidence: list[Evidence] = field(default_factory=list)
     searched: int = 0
     redirected: int = 0
+    # P1-1: True when the single-scope deadline cut the candidate loop short
+    # (partial results are returned; ``deadline_ms <= 0`` never sets it).
+    deadline_hit: bool = False
 
 
 @dataclass(slots=True)

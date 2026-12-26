@@ -582,7 +582,7 @@ def test_queue_prefetch_cache_key_uses_used_query(tmp_path, db_path):
         p.shutdown()
 
 
-def test_memory_search_tool_passes_deadline_zero(db_path, monkeypatch):
+def test_memory_search_tool_passes_tool_deadline(db_path, monkeypatch):
     LedgerProvider = _provider_cls()
     p = LedgerProvider()
     _init_provider(p)
@@ -600,7 +600,11 @@ def test_memory_search_tool_passes_deadline_zero(db_path, monkeypatch):
         monkeypatch.setattr(store, "tiered_search", spy)
         out = json.loads(p.handle_tool_call("memory_search", {"query": "TPOT", "tiers": True}))
         assert out["count"] >= 1
-        assert seen.get("deadline_ms") == 0
+        # P1-1: the tool uses its own loose deadline (default 2000ms), no longer 0
+        assert seen.get("deadline_ms") == 2000.0
+        assert out["deadline_hit"] is False
+        assert out["query_truncated"] is False
+        assert out["query_used_len"] == len("TPOT")
     finally:
         p.shutdown()
 
