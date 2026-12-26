@@ -171,6 +171,16 @@ class ObsRecorder:
             self._degrade(exc)
             return None
 
+    def record_delivery(self, event_id: int) -> bool:
+        """C3 deliver segment: fail-open stamp of ``delivered_at`` (idempotent)."""
+        if not self.enabled or self._store is None:
+            return False
+        try:
+            return bool(self._store.record_delivery(int(event_id), at=self._now()))
+        except Exception as exc:
+            self._degrade(exc)
+            return False
+
     # -- early-exit counter (E2) -------------------------------------------
 
     def skip_prefetch(self) -> None:

@@ -226,14 +226,17 @@ def _query_terms(query: str) -> int:
 def tier_projection(trace: Any) -> dict[str, Any]:
     """TierTrace -> frozen tiers_json element (design §3.2).
 
-    ``budget_cut`` and ``carry_in`` are derived values, clamped non-negative;
-    ``matched_ids`` is capped and carries ``matched_total`` when truncated.
+    ``budget_cut`` is the tier's own counter from the admit loop (it is never
+    derived from the other three counters, so ``candidates == kept + dup + low
+    + budget_cut`` is a real invariant); ``carry_in`` is derived, clamped
+    non-negative; ``matched_ids`` is capped and carries ``matched_total`` when
+    truncated.
     """
     candidates = int(trace.candidates)
     kept = int(trace.kept)
     dup = int(trace.dropped_duplicate)
     low = int(trace.dropped_low_coverage)
-    budget_cut = max(0, candidates - kept - dup - low)
+    budget_cut = max(0, int(getattr(trace, "budget_cut", 0) or 0))
     matched = [str(m) for m in list(trace.matched_ids)[:MAX_MATCHED_IDS]]
     total = len(trace.matched_ids)
     out: dict[str, Any] = {
@@ -293,7 +296,14 @@ def build_event(
     evidence = list(getattr(result, "evidence", None) or []) if result is not None else []
     injected = list(selected or [])
     count = len(injected)
-    candidates = len(evidence)
+    tier_traces = list(getattr(result, "tiers", None) or []) if result is not None else []
+    # C1: candidates is the pre-admit count — the sum of per-tier kept (each
+    # tier's post-dedup contribution), never ``len(evidence)`` (evidence is the
+    # post-claim survivor set). Error path (result is None) keeps 0.
+    candidates = sum(int(getattr(t, "kept", 0) or 0) for t in tier_traces)
+    # skipped_ledger comes from its own source (admitted minus claimed), not
+    # from candidates.
+    skipped_ledger = max(0, len(evidence) - count)
     injected_ids = {str(ev.memory_id) for ev in injected}
     missed_counter: "Counter[str]" = Counter()
     for ev in evidence:
@@ -338,7 +348,7 @@ def build_event(
         query_lines=max(1, len([ln for ln in raw_query.splitlines() if ln.strip()])),
         count=count,
         candidates=candidates,
-        skipped_ledger=max(0, candidates - count),
+        skipped_ledger=skipped_ledger,
         coverage_min=min(covs) if covs else None,
         coverage_max=max(covs) if covs else None,
         outcome=outcome,
@@ -346,7 +356,7 @@ def build_event(
         duration_ms=round(float(timings.get("duration_ms") or 0.0), 3),
         search_ms=round(float(timings.get("search_ms") or 0.0), 3),
         search_source=source,
-        tiers=[tier_projection(t) for t in (getattr(result, "tiers", None) or [])],
+        tiers=[tier_projection(t) for t in tier_traces],
         items=[item_projection(ev) for ev in injected[:MAX_ITEMS]],
         corpus_missing=corpus_missing,
         missed=missed,

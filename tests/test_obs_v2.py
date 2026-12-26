@@ -38,8 +38,8 @@ def _event(dt: datetime, *, session: str = "s1", query: str = "检索 召回", i
         evidence=evs,
         tiers=tiers if tiers is not None else [
             TierTrace("session", 2, 2, 4, 0, 0, 0, 0, [], 0.1),
-            TierTrace("project", 3, 3, 4, len(evs), min(injected, len(evs)), 0, 0,
-                      [e.memory_id for e in evs[:injected]], 0.1),
+            TierTrace("project", 3, 3, 4, len(evs), len(evs), 0, 0,
+                      [e.memory_id for e in evs], 0.1),
         ],
         duration_ms=search,
     )
@@ -87,7 +87,7 @@ def test_rollup_day_build_metrics_and_zero_hit_split(tmp_path):
         assert sum(daily["coverage_hist"]) == 1  # only injected events carry coverage
         assert sum(daily["dur_hist"]) == 4 and sum(daily["search_dur_hist"]) == 4
         assert daily["repeat_query_n"] == 1  # second "检索 召回" in the same session/day
-        assert daily["tier_funnel"]["project"]["kept"] == 2
+        assert daily["tier_funnel"]["project"]["kept"] == 5  # 2 + 0 + 3 + 0 (pre-claim kept, C1)
         assert daily["drop_reason"]["already_injected"] == 3  # event 3: 3 candidates, all claimed
         # 2 from the injected items' residual missing + 1 from missed_json
         # (the 3 already-claimed candidates carry the same missing term, E19)
@@ -209,17 +209,21 @@ def _replay_fixture_events(now: datetime, n: int = 36):
     template_query = "Rules\n房间消息模板 织团 队搞 时候\nline3\nline4\n" + "房间消息模板 织团 队搞 时候 " * 30
     for i in range(n):
         if i < 12:
+            # zero-hit template query: no tier kept anything, so the event's
+            # pre-admit candidates is 0 too (C1: candidates == sum(tier.kept)).
             tiers = [
-                TierTrace("session", 2, 2, 5, 4, 1, 0, 0, ["mem_1"], 0.1),
-                TierTrace("profile", 3, 3, 6, 6, 6, 0, 0, [f"m{j}" for j in range(6)], 0.1),
+                TierTrace("session", 2, 2, 5, 0, 0, 0, 0, [], 0.1),
+                TierTrace("profile", 3, 3, 6, 0, 0, 0, 0, [], 0.1),
             ]
             ev = _event(now, query=template_query, injected=0, candidates=0, tiers=tiers, origin="replay")
         elif i < 24:
+            # budget cut + cross-tier duplicate on one tier: trace candidates 5
+            # == kept 3 + dup 1 + budget_cut 1 (the identity is now a real check).
             tiers = [
-                TierTrace("session", 2, 2, 5, 6, 0, 6, 0, [], 0.1),
-                TierTrace("profile", 3, 3, 6, 4, 4, 0, 0, [f"m{j}" for j in range(4)], 0.1),
+                TierTrace("session", 2, 2, 5, 0, 0, 0, 0, [], 0.1),
+                TierTrace("project", 3, 3, 6, 5, 3, 1, 0, ["m0", "m1", "m2"], 0.1, 1),
             ]
-            ev = _event(now, query=f"dup {i}", injected=4, candidates=4, tiers=tiers, origin="replay")
+            ev = _event(now, query=f"dup {i}", injected=1, candidates=3, tiers=tiers, origin="replay")
         else:
             ev = _event(now, query=f"normal {i}", injected=1, candidates=1, origin="replay")
         events.append(ev)
@@ -234,7 +238,7 @@ def test_advice_flags_r1_r3_r5_from_replay_events(tmp_path):
         adv = report.advice(store, "24h", now=BASE + timedelta(hours=1), origins=("replay",))
         rules = {it["rule"]: it for it in adv["items"]}
         assert "R1" in rules and "R3" in rules and "R5" in rules, rules.keys()
-        assert rules["R1"]["evidence"]["tier"] == "session"
+        assert rules["R1"]["evidence"]["tier"] == "project"
         assert rules["R1"]["measured"]["rate"] >= 0.10
         assert rules["R5"]["measured"]["duplicate"] > 0
         assert rules["R3"]["evidence"][0]["query_hash"]  # sample carries a hash

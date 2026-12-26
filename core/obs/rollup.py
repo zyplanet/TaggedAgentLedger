@@ -227,7 +227,7 @@ def _maybe_load(value: Any) -> Any:
 
 def rollup_day(store: ObsStore, day: str, *, now: datetime | None = None) -> dict[str, Any] | None:
     """Build and persist one day's rollup in its own transaction (E9 短事务)."""
-    raw_events = store.raw_events_between(day, day, origins=("live",))
+    raw_events = store.raw_events_between(day, day, origins=("live",), channel="recall")
     raw_refs = store.raw_refs_between(day, day, origins=("live",))
     if not raw_events and store.daily_row(day) is None:
         return None

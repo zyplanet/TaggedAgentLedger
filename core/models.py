@@ -78,6 +78,9 @@ class TierTrace:
     # Pure diagnostic (obs): wall time spent in this tier. Never scored, never
     # compared in golden fixtures (they exclude this field; see obs design §5.3).
     duration_ms: float = 0.0
+    # Candidates dropped because this tier's effective budget was already full
+    # (counted in the admit loop, never derived from the other counters).
+    budget_cut: int = 0
 
 
 @dataclass(slots=True)

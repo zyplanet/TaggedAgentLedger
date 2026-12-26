@@ -39,8 +39,8 @@ def _event(dt: datetime, *, session: str = "s1", query: str = "检索 召回", i
         evidence=evs,
         tiers=[
             TierTrace("session", 2, 2, 4, 0, 0, 0, 0, [], 0.1),
-            TierTrace("project", 3, 3, 4, n_cand, min(injected, n_cand), 0, 0,
-                      [e.memory_id for e in evs[:injected]], 0.1),
+            TierTrace("project", 3, 3, 4, n_cand, n_cand, 0, 0,
+                      [e.memory_id for e in evs], 0.1),
         ],
         corpus_missing=tuple(corpus_missing),
         duration_ms=2.0,

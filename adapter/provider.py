@@ -42,7 +42,7 @@ from core.obs.api import ObsRecorder
 from core.obs.model import build_event as _build_obs_event
 from core.paths import backup_paths as _backup_paths
 from core.paths import resolve_db_path
-from core.store import LedgerStore
+from core.store import LedgerStore, budget_cap
 from core.taxonomy import TaxonomyError, build_tags, content_hash, normalize_tag
 
 PROVIDER_LABEL = "ledger"
@@ -243,6 +243,13 @@ def _load_search_config() -> tuple[tuple[int, int, int, int], int, int, float, s
     except ValueError:
         per_tier = DEFAULT_PER_TIER_LIMIT
     min_coverage, warning = parse_min_coverage(os.environ.get(ENV_MIN_COVERAGE, ""))
+    if warning is None:
+        cap = budget_cap(budgets, (True, True, True, True), True)
+        if cap > final_limit:
+            warning = (
+                f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
+                f" recall will fail until LEDGER_TIER_BUDGETS / LEDGER_FINAL_LIMIT are fixed"
+            )
     return budgets, final_limit, per_tier, min_coverage, warning
 
 
@@ -536,13 +543,6 @@ class LedgerProvider(MemoryProvider):
             selected = [by_id[mid] for mid, _ver, _carrier in claimed if mid in by_id]
             ref = secrets.token_hex(ANCHOR_REF_BYTES)
             text = self._assemble(selected, line_for, result, sid, ref) if selected else ""
-            if selected:
-                with self._lock:
-                    queue = self._pending_anchor.setdefault(sid, [])
-                    queue.append({"ref": ref, "ids": [(ev.memory_id, ev.version) for ev in selected]})
-                    del queue[:-MAX_PENDING_BATCHES]  # keep the newest batches
-                    self._anchor_stats["batches"] += 1
-                    self._anchor_stats["rows"] += len(selected)
         except Exception as exc:  # recall must never break a turn
             err = f"{type(exc).__name__}: {exc}"
             self._remember_recall(sid, query, [], None, error=err)
@@ -552,9 +552,24 @@ class LedgerProvider(MemoryProvider):
         # + claim + assemble); ledger/status bookkeeping is not recall latency.
         elapsed_ms = (_time.perf_counter() - started) * 1000.0
         self._remember_recall(sid, query, selected, result)
-        self._record_obs(
+        row_id = self._record_obs(
             sid, query, selected, result, started, elapsed_ms=elapsed_ms, cached=cached
         )
+        if selected:
+            # The anchor batch carries the obs row id so the delivery segment
+            # (C3) can be stamped when the host actually binds the carrier.
+            with self._lock:
+                queue = self._pending_anchor.setdefault(sid, [])
+                queue.append(
+                    {
+                        "ref": ref,
+                        "ids": [(ev.memory_id, ev.version) for ev in selected],
+                        "event_id": row_id,
+                    }
+                )
+                del queue[:-MAX_PENDING_BATCHES]  # keep the newest batches
+                self._anchor_stats["batches"] += 1
+                self._anchor_stats["rows"] += len(selected)
         return text
 
     def _init_obs(self) -> None:
@@ -592,15 +607,17 @@ class LedgerProvider(MemoryProvider):
         error: str = "",
         cached: bool = False,
         elapsed_ms: float | None = None,
-    ) -> None:
+    ) -> int | None:
         """Write one obs recall event; runs outside ``self._lock`` (design §2.2).
 
         Event is fully built before the write so a builder fault is one
         suppressed counter increment, never a partial row or a raised call.
+        Returns the inserted row id (None when obs is off or the write failed)
+        so the delivery segment can stamp ``delivered_at`` on the same row.
         """
         obs = self._obs
         if obs is None or not obs.enabled:
-            return
+            return None
         try:
             observed = elapsed_ms if elapsed_ms is not None else (_time.perf_counter() - started) * 1000.0
             timings = {
@@ -642,6 +659,8 @@ class LedgerProvider(MemoryProvider):
                     pass
         except Exception as exc:  # fail-open, surfaced through memory_stats.obs
             obs.note_suppressed(f"{type(exc).__name__}: {exc}")
+            return None
+        return row_id
 
     def _observe_turn(self, sid: str, text: str) -> None:
         """lexical_reuse proxy on sync_turn with a bounded df refresh (E4)."""
@@ -705,7 +724,9 @@ class LedgerProvider(MemoryProvider):
                     }
                     for ev in selected
                 ],
-                "candidates": len(result.evidence) if result is not None else 0,
+                "candidates": (
+                    sum(int(t.kept) for t in result.tiers) if result is not None else 0
+                ),
                 "skipped_injected": (
                     (len(result.evidence) - len(selected)) if result is not None else 0
                 ),
@@ -843,6 +864,16 @@ class LedgerProvider(MemoryProvider):
                     )
                 except Exception:
                     continue
+                # C3 deliver segment: the host has stamped the carrier row, so
+                # this recall event's delivery fact can be stamped once (no-op
+                # if the obs row was trimmed by retention).
+                ev_id = entry.get("event_id")
+                obs = self._obs
+                if ev_id is not None and obs is not None:
+                    try:
+                        obs.record_delivery(int(ev_id))
+                    except Exception:
+                        pass
                 used.add(idx)
                 bound += n
                 with self._lock:

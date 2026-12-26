@@ -187,6 +187,22 @@ def _row_to_memory(row: sqlite3.Row) -> Memory:
     )
 
 
+def budget_cap(
+    budgets: Sequence[int], active_flags: Sequence[bool], carry_over: bool
+) -> int:
+    """Upper bound on ``sum(tier.kept)`` for one ``tiered_search`` call.
+
+    With ``carry_over=True`` an inactive tier passes ``base + leftover`` on, so
+    its budget is never lost and the bound is ``sum(budgets)``; with
+    ``carry_over=False`` each tier is capped at its own base, so only the active
+    tiers count. ``tiered_search`` raises when this cap exceeds ``final_limit``
+    (the ``out[:final_limit]`` truncation would silently break reconciliation).
+    """
+    if carry_over:
+        return int(sum(int(b) for b in budgets))
+    return int(sum(int(b) for b, active in zip(budgets, active_flags, strict=True) if active))
+
+
 class LedgerStore:
     """Facade over one SQLite database (default: ``%LOCALAPPDATA%\\hermes-memory\\ledger.db``)."""
 
@@ -647,6 +663,18 @@ class LedgerStore:
             ("profile", [normalize_tag(f"profile:{profile}")] if profile else None),
             ("global", None),
         ]
+        # Appendix A guard: ``out[:final_limit]`` below would silently drop kept
+        # candidates whenever the reachable budget can exceed final_limit, which
+        # breaks every reconciliation identity (C1). Refuse that configuration
+        # loudly instead; the message carries both numbers.
+        cap = budget_cap(
+            budgets, [name == "global" or tags is not None for name, tags in tiers], carry_over
+        )
+        if cap > final_limit:
+            raise ValueError(
+                f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
+                f" lower LEDGER_TIER_BUDGETS or raise LEDGER_FINAL_LIMIT"
+            )
         out: list[Evidence] = []
         seen: set[str] = set()
         traces: list[TierTrace] = []
@@ -696,9 +724,11 @@ class LedgerStore:
             trace.searched = res.searched
             trace.candidates = len(res.evidence)
             kept = 0
+            consumed = 0
             for ev in res.evidence:
                 if kept >= effective:
                     break
+                consumed += 1
                 if ev.memory_id in seen:
                     trace.dropped_duplicate += 1
                     continue
@@ -710,6 +740,9 @@ class LedgerStore:
                 trace.matched_ids.append(ev.memory_id)
                 kept += 1
             trace.kept = kept
+            # Counted in the loop (not derived): whatever the budget break left
+            # unvisited is exactly this tier's budget_cut.
+            trace.budget_cut = max(0, len(res.evidence) - consumed)
             trace.duration_ms = round((time.perf_counter() - tier_started) * 1000.0, 3)
             if carry_over:
                 leftover = max(0, effective - kept)

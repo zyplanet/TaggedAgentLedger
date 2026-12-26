@@ -55,7 +55,7 @@ def _result(tiers: list[TierTrace] | None = None, evidence: list[Evidence] | Non
         evidence=evidence if evidence is not None else [_ev("mem_a"), _ev("mem_b")],
         tiers=tiers if tiers is not None else [
             TierTrace("session", 2, 2, 3, 1, 1, 0, 0, ["mem_a"], 0.2),
-            TierTrace("project", 3, 5, 10, 6, 2, 1, 1, ["mem_b", "mem_c"], 1.1),
+            TierTrace("project", 3, 5, 10, 6, 2, 1, 1, ["mem_b", "mem_c"], 1.1, 2),
         ],
         duration_ms=duration_ms,
     )
@@ -86,7 +86,7 @@ def test_build_event_normalises_query_and_is_bounded():
     assert ev.search_source == "cache"
     assert ev.duration_ms == 12.346 and ev.search_ms == 3.5
     assert ev.outcome == "ok"
-    assert ev.skipped_ledger == 5  # candidates(45) - injected(40)
+    assert ev.skipped_ledger == 5  # admitted(45) - injected(40)
     assert ev.coverage_min == 0.5 and ev.coverage_max == 0.5
 
 
@@ -106,11 +106,11 @@ def test_tier_projection_derived_fields_and_caps():
         tier="profile", budget=3, effective_budget=5, searched=10, candidates=6,
         kept=2, dropped_duplicate=1, dropped_low_coverage=1,
         matched_ids=[f"m{i}" for i in range(14)], duration_ms=0.1234,
+        budget_cut=2,  # counted in the admit loop (C1), not derived
     )
     proj = tier_projection(trace)
     assert proj["carry_in"] == 2
-    assert proj["budget_cut"] == 6 - 2 - 1 - 1
-    assert proj["budget_cut"] >= 0
+    assert proj["budget_cut"] == 2
     assert len(proj["matched_ids"]) == 10 and proj["matched_total"] == 14
     assert proj["duration_ms"] == 0.123
     assert set(proj) >= {
