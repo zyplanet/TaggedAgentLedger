@@ -1678,6 +1678,7 @@ class LedgerProvider(MemoryProvider):
                 "query_used_len": len(query),
                 "query_truncated": query_truncated,
                 "deadline_hit": bool(result.deadline_hit),
+                "build_ms": round(float(getattr(result, "build_ms", 0.0) or 0.0), 3),
                 "tiers": [
                     {
                         "tier": t.tier,
@@ -1719,6 +1720,7 @@ class LedgerProvider(MemoryProvider):
             "query_used_len": len(query),
             "query_truncated": query_truncated,
             "deadline_hit": bool(getattr(res, "deadline_hit", False)),
+            "build_ms": round(float(getattr(res, "build_ms", 0.0) or 0.0), 3),
         }
 
     def _tool_add(self, store: LedgerStore, args: dict[str, Any]) -> dict[str, Any]:

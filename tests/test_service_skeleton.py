@@ -1,0 +1,328 @@
+"""Service skeleton tests: protocol v0 loopback server + thin client/provider."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from adapter.service_client import ServiceClient, ServiceError, service_json_path
+
+ROOT = Path(__file__).resolve().parent.parent
+AGENT_DIR = Path(
+    os.environ.get("HERMES_AGENT_DIR", str(Path(os.environ.get("LOCALAPPDATA", "")) / "hermes" / "hermes-agent"))
+)
+
+
+@pytest.fixture
+def service_server(tmp_path, monkeypatch):
+    pytest.importorskip("agent.memory_provider")
+    from service.server import create_server, serve
+
+    monkeypatch.setenv("HERMES_MEMORY_DB", str(tmp_path / "ledger.db"))
+    monkeypatch.setenv("HERMES_MEMORY_HOME", str(tmp_path))
+    httpd, state = create_server(port=0, state_dir=tmp_path)
+    thread = threading.Thread(target=serve, args=(httpd, state), daemon=True)
+    thread.start()
+    try:
+        yield state, httpd
+    finally:
+        httpd.shutdown()
+        thread.join(timeout=5)
+
+
+def _raw_post(port: int, method: str, body: bytes, token: str | None = None, headers: dict | None = None):
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    hdrs = {"Content-Type": "application/json"}
+    if token is not None:
+        hdrs["Authorization"] = f"Bearer {token}"
+    if headers:
+        hdrs.update(headers)
+    conn.request("POST", f"/v1/{method}", body=body, headers=hdrs)
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    try:
+        payload = json.loads(data.decode("utf-8")) if data else {}
+    except Exception:
+        payload = {}
+    return resp.status, payload
+
+
+def test_service_json_and_health_no_auth(service_server, tmp_path):
+    state, httpd = service_server
+    sj = tmp_path / "service.json"
+    assert sj.is_file()
+    info = json.loads(sj.read_text(encoding="utf-8"))
+    assert info["protocol"] == 1
+    assert info["pid"] == os.getpid()
+    assert info["port"] == state.port and info["port"] > 0
+    assert len(info["token"]) == 64
+    assert info["started_at"] and info["server_version"]
+    with urllib.request.urlopen(f"http://127.0.0.1:{state.port}/v1/health", timeout=5) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    assert payload["ok"] is True
+    res = payload["result"]
+    assert res["ok"] is True and res["pid"] == os.getpid() and res["protocol"] == 1
+    assert isinstance(res["uptime_s"], (int, float))
+
+
+def test_auth_unknown_method_bad_request_and_body_limit(service_server):
+    state, _httpd = service_server
+    port = state.port
+    # missing token -> 401 unauthorized
+    status, payload = _raw_post(port, "tools.list", b'{"id":"1","instance":"","params":{}}')
+    assert status == 401 and payload["error"]["code"] == "unauthorized"
+    # wrong token
+    status, payload = _raw_post(port, "tools.list", b"{}", token="deadbeef")
+    assert status == 401
+    # unknown method -> 404 unknown_method
+    status, payload = _raw_post(port, "no.such", b'{"id":"1","params":{}}', token=state.token)
+    assert status == 404 and payload["error"]["code"] == "unknown_method"
+    # bad json -> 400 bad_request
+    status, payload = _raw_post(port, "tools.list", b"not-json", token=state.token)
+    assert status == 400 and payload["error"]["code"] == "bad_request"
+    # body over 1MB -> 413
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.putrequest("POST", "/v1/tools.list")
+    conn.putheader("Authorization", f"Bearer {state.token}")
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Content-Length", str(1_048_577))
+    conn.endheaders()
+    conn.send(b"{}")
+    resp = conn.getresponse()
+    payload = json.loads(resp.read().decode("utf-8"))
+    conn.close()
+    assert resp.status == 413 and payload["error"]["code"] == "bad_request"
+
+
+def test_rpc_contract_prefetch_tools_sync_and_shutdown(service_server, tmp_path):
+    state, _httpd = service_server
+    client = ServiceClient(tmp_path / "service.json")
+    health = client.health()
+    assert health["ok"] is True
+
+    init = client.call(
+        "instance.initialize",
+        params={
+            "session_id": "s1",
+            "hermes_home": str(tmp_path),
+            "cwd": "C:/work/alpha",
+            "agent_context": "cli",
+        },
+        timeout=3.0,
+    )
+    inst = init["instance_id"]
+    assert isinstance(inst, str) and len(inst) == 16
+    assert any(s["name"] == "memory_search" for s in init["tool_schemas"])
+    assert init["protocol"] == 1 and "prefetch" in init["capabilities"]
+
+    added = json.loads(
+        client.call("tool.call", inst, {
+            "tool": "memory_add",
+            "args": {"kind": "fact", "tags": ["project:alpha"], "text": "部署脚本 日志 超时报警 排查"},
+        })["content"]
+    )
+    assert added.get("ok") is True
+
+    pf = client.call("prefetch", inst, {"query": "部署脚本 日志 超时报警", "session_id": "s1"}, timeout=7.0)
+    for key in ("text", "count", "ids", "tiers", "query_used_len", "truncated", "deadline_hit", "cached"):
+        assert key in pf
+    assert pf["text"] and "ledger recall" in pf["text"]
+    assert pf["count"] >= 1
+
+    search = json.loads(
+        client.call("tool.call", inst, {"tool": "memory_search", "args": {"query": "部署脚本 日志"}})["content"]
+    )
+    assert search["count"] >= 1
+    assert "build_ms" in search and search["query_used_len"] == len("部署脚本 日志")
+
+    # business errors: tool.call answers with the {"error": ...} content string
+    # (same contract as inproc handle_tool_call); unknown instance is bad_request
+    bad_status, bad_payload = _raw_post(
+        state.port,
+        "tool.call",
+        json.dumps({
+            "id": "b1",
+            "instance": inst,
+            "params": {"tool": "memory_delete", "args": {"memory_id": "i" * 200}},
+        }).encode(),
+        token=state.token,
+    )
+    assert bad_status == 200
+    content = json.loads(bad_payload["result"]["content"])
+    assert "error" in content and "128" in content["error"]
+    st_unknown, p_unknown = _raw_post(
+        state.port,
+        "prefetch",
+        json.dumps({"id": "u1", "instance": "nope", "params": {"query": "x"}}).encode(),
+        token=state.token,
+    )
+    assert st_unknown == 400 and p_unknown["error"]["code"] == "bad_request"
+
+    ok = client.call("sync_turn", inst, {
+        "user_content": "用户问题", "assistant_content": "助手回答", "session_id": "s1",
+    }, timeout=30.0)
+    assert ok["ok"] is True
+
+    client.call("instance.shutdown", inst, {}, timeout=1.0)
+    with pytest.raises(ServiceError) as ei:
+        client.call("prefetch", inst, {"query": "x"})
+    assert ei.value.code == "bad_request"
+
+
+def test_write_method_idempotency_by_instance_and_id(service_server, tmp_path):
+    state, _httpd = service_server
+    client = ServiceClient(tmp_path / "service.json")
+    inst = client.call(
+        "instance.initialize",
+        params={"session_id": "sidem", "hermes_home": str(tmp_path), "cwd": "C:/work/alpha"},
+    )["instance_id"]
+    provider = state.instances[inst]
+    before = provider._store.count()
+    body = {
+        "id": "fixed-write-id",
+        "instance": inst,
+        "params": {"user_content": "幂等 写入 测试 部署 日志", "assistant_content": "回答", "session_id": "sidem"},
+    }
+    s1, p1 = _raw_post(state.port, "sync_turn", json.dumps(body).encode(), token=state.token)
+    s2, p2 = _raw_post(state.port, "sync_turn", json.dumps(body).encode(), token=state.token)
+    assert s1 == 200 and s2 == 200 and p1["result"] == p2["result"]
+    assert provider._store.count() == before + 1
+
+
+def _contract(provider, tmp_path) -> None:
+    provider.initialize(
+        "s1",
+        hermes_home=str(tmp_path),
+        platform="cli",
+        agent_context="primary",
+        agent_workspace="hermes",
+        cwd="C:/work/alpha",
+        resumed=False,
+        message_count=0,
+    )
+    assert provider.is_available() is True
+    assert provider.name == "ledger"
+    schemas = provider.get_tool_schemas()
+    assert any(s["name"] == "memory_search" for s in schemas)
+    add = json.loads(provider.handle_tool_call(
+        "memory_add", {"kind": "fact", "tags": ["project:alpha"], "text": "契约 测试 部署 脚本 日志"},
+    ))
+    assert add.get("ok") is True
+    text = provider.prefetch("部署脚本 日志 契约", session_id="s1")
+    assert isinstance(text, str) and "ledger recall" in text
+    status = provider.recall_status()
+    assert status is not None and status.count >= 1
+    out = json.loads(provider.handle_tool_call("memory_search", {"query": "部署脚本 日志 契约"}))
+    assert out["count"] >= 1 and "build_ms" in out and "query_used_len" in out
+    bad = json.loads(provider.handle_tool_call("memory_delete", {"memory_id": "i" * 200}))
+    assert "error" in bad and "128" in bad["error"]
+    provider.sync_turn("契约 用户", "契约 助手", session_id="s1")
+    provider.queue_prefetch("部署脚本", session_id="s1")
+    provider.shutdown()
+
+
+def test_dual_stack_contract_inproc_and_service(service_server, tmp_path):
+    pytest.importorskip("agent.memory_provider")
+    from adapter.provider import LedgerProvider
+
+    _contract(LedgerProvider(), tmp_path)
+    # service mode: same assertion set against the running loopback server
+    os.environ["HERMES_MEMORY_HOME"] = str(tmp_path)
+    os.environ.pop("LEDGER_SERVICE_JSON", None)
+    from adapter.service_provider import ServiceLedgerProvider
+
+    _contract(ServiceLedgerProvider(), tmp_path)
+
+
+def test_plugin_register_switches_transport(service_server, tmp_path, monkeypatch):
+    pytest.importorskip("agent.memory_provider")
+    from adapter.provider import LedgerProvider
+    from adapter.service_provider import ServiceLedgerProvider
+
+    spec = importlib.util.spec_from_file_location(
+        "ledger_plugin_entry", ROOT / "plugin" / "ledger" / "__init__.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class Ctx:
+        def __init__(self):
+            self.providers = []
+
+        def register_memory_provider(self, p):
+            self.providers.append(p)
+
+    monkeypatch.delenv("LEDGER_TRANSPORT", raising=False)
+    ctx = Ctx()
+    mod.register(ctx)
+    assert isinstance(ctx.providers[0], LedgerProvider)
+
+    monkeypatch.setenv("LEDGER_TRANSPORT", "service")
+    ctx2 = Ctx()
+    mod.register(ctx2)
+    assert isinstance(ctx2.providers[0], ServiceLedgerProvider)
+
+
+def test_service_cli_loopback_probe(tmp_path):
+    """Real subprocess loopback probe: service.json, health, one RPC, clean stop."""
+    svc_dir = tmp_path / "svc"
+    svc_dir.mkdir()
+    env = dict(os.environ)
+    env["HERMES_MEMORY_DB"] = str(tmp_path / "probe.db")
+    env["HERMES_MEMORY_HOME"] = str(svc_dir)
+    env.pop("LEDGER_SERVICE_JSON", None)
+    py_path = [str(ROOT)]
+    if AGENT_DIR.is_dir():
+        py_path.append(str(AGENT_DIR))
+    if env.get("PYTHONPATH"):
+        py_path.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_path)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "service", "--port", "0", "--state-dir", str(svc_dir)],
+        cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        sj = svc_dir / "service.json"
+        deadline = time.time() + 15
+        while time.time() < deadline and not sj.is_file():
+            assert proc.poll() is None, proc.stderr.read().decode(errors="replace")
+            time.sleep(0.05)
+        assert sj.is_file(), "service.json not written"
+        info = json.loads(sj.read_text(encoding="utf-8"))
+        with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/v1/health", timeout=5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        assert health["ok"] is True and health["result"]["pid"] == proc.pid
+        client = ServiceClient(sj)
+        init = client.call(
+            "instance.initialize",
+            params={"session_id": "probe", "hermes_home": str(svc_dir), "cwd": "C:/work/alpha"},
+            timeout=5.0,
+        )
+        assert init["instance_id"] and init["protocol"] == 1
+        client.call("instance.shutdown", init["instance_id"], {}, timeout=1.0)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    # hard terminate on Windows cannot run the graceful cleanup; a stale
+    # service.json is expected and the next client call must fail cleanly
+    assert (svc_dir / "service.json").exists()
+    stale = ServiceClient(svc_dir / "service.json")
+    with pytest.raises(ServiceError):
+        stale.call("tools.list", timeout=1.0)
