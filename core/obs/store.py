@@ -58,7 +58,11 @@ DDL = (
       origin         TEXT    NOT NULL DEFAULT 'live',
       delivered_at   TEXT,
       channel        TEXT    NOT NULL DEFAULT 'recall'
-                     CHECK(channel IN ('recall','tool'))
+                     CHECK(channel IN ('recall','tool')),
+      query_used_trim  TEXT    NOT NULL DEFAULT '',
+      query_used_len   INTEGER NOT NULL DEFAULT 0,
+      query_used_flags TEXT    NOT NULL DEFAULT '',
+      deadline_hit     INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rq_day  ON recall_event(day)",
@@ -143,6 +147,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "coverage_min", "coverage_max", "outcome", "error", "duration_ms", "search_ms",
         "search_source", "tiers_json", "items_json", "corpus_missing_json", "missed_json",
         "cold_start", "origin", "delivered_at", "channel",
+        "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
     ),
     "observe_ref": (
         "id", "ts", "day", "session_id", "memory_id", "event_id", "signal", "overlap_n",
@@ -170,6 +175,10 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("cold_start", "cold_start INTEGER NOT NULL DEFAULT 0"),
         ("delivered_at", "delivered_at TEXT"),
         ("channel", "channel TEXT NOT NULL DEFAULT 'recall' CHECK(channel IN ('recall','tool'))"),
+        ("query_used_trim", "query_used_trim TEXT NOT NULL DEFAULT ''"),
+        ("query_used_len", "query_used_len INTEGER NOT NULL DEFAULT 0"),
+        ("query_used_flags", "query_used_flags TEXT NOT NULL DEFAULT ''"),
+        ("deadline_hit", "deadline_hit INTEGER NOT NULL DEFAULT 0"),
     ),
     "obs_daily": (
         ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),

@@ -22,6 +22,7 @@ replacement and keeps the old row's score (the old words are what matched).
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -32,6 +33,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from pathlib import Path
+from typing import Any
 
 from core import retrieval
 from core._score_hygiene import COVERAGE_BETA, apply_coverage_boost, hygiene_enabled
@@ -52,6 +54,45 @@ GRAVEYARD_CAP = 1000
 LEDGER_RETENTION_DAYS = 7
 
 _BUSY_TIMEOUT_MS = 5000
+
+# Internal wall-clock deadline for ``tiered_search`` (the prefetch path). The
+# host joins prefetch for 8s and cannot cancel the thread, so a pathological
+# input must still bound the cost inside the search itself: 4000ms leaves half
+# the host budget as headroom. ``deadline_ms <= 0`` disables the deadline;
+# ``LEDGER_SEARCH_DEADLINE_MS`` overrides the default (bad value -> default +
+# config_warning, same precedent as LEDGER_MIN_COVERAGE).
+DEFAULT_SEARCH_DEADLINE_MS = 4000.0
+ENV_SEARCH_DEADLINE_MS = "LEDGER_SEARCH_DEADLINE_MS"
+
+
+def parse_search_deadline(raw: Any) -> tuple[float, str | None]:
+    """Parse ``LEDGER_SEARCH_DEADLINE_MS``: unset -> default, bad -> default + warning."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_SEARCH_DEADLINE_MS, None
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("bool")
+        value = float(raw)
+        if value != value or value in (float("inf"), float("-inf")) or value < 0.0:
+            raise ValueError("out of range")
+    except (TypeError, ValueError):
+        return (
+            DEFAULT_SEARCH_DEADLINE_MS,
+            f"invalid {ENV_SEARCH_DEADLINE_MS} {raw!r}; using default "
+            f"{DEFAULT_SEARCH_DEADLINE_MS:g}",
+        )
+    return value, None
+
+
+def resolve_deadline_ms(deadline_ms: float | None) -> float:
+    """Effective deadline for one ``tiered_search`` call (0/negative = disabled)."""
+    if deadline_ms is not None:
+        return float(deadline_ms)
+    raw = os.environ.get(ENV_SEARCH_DEADLINE_MS, "")
+    if raw.strip():
+        value, _warning = parse_search_deadline(raw)
+        return value
+    return DEFAULT_SEARCH_DEADLINE_MS
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS memories (
@@ -295,9 +336,13 @@ class LedgerStore:
             else:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
+                    # The BM25 index/scope cache covers the ``memories`` table
+                    # only. Ledger/watermark writes (claim_injections,
+                    # record_injections, release, set_watermark …) commit many
+                    # times per turn and must NOT invalidate it — rebuilding on
+                    # every prefetch made the next search pay a full cold build.
+                    # Memory-mutating callers mark dirty explicitly.
                     self.conn.execute("COMMIT")
-                    self._dirty = True
-                    self._scope_cache = {}
 
     @contextmanager
     def batch(self) -> Iterator["LedgerStore"]:
@@ -560,6 +605,11 @@ class LedgerStore:
         if not searched:
             return result
         raw = index.search(query, top_k=searched)
+        # P0-A: expanded query terms depend only on (index, query), never on the
+        # candidate — compute them ONCE per call and reuse across candidates.
+        # (Per-call local: no cross-call memo, no cross-tier sharing; each
+        # scope index has its own vocab/idf.)
+        q_terms = retrieval.expanded_query_terms(index, query) if raw else None
         tag_set = {normalize_tag(t) for t in tags} if tags is not None else None
         kind_set = set(kinds) if kinds is not None else None
         seen: set[str] = set()
@@ -580,7 +630,7 @@ class LedgerStore:
             seen.add(target)
             if target != mid:
                 result.redirected += 1
-            coverage, missing = retrieval.coverage_fields(index, mid, query)
+            coverage, missing = retrieval.coverage_fields(index, mid, query, q_terms=q_terms)
             final_score = apply_coverage_boost(
                 score, coverage, coverage_boost=self._coverage_boost
             )
@@ -605,19 +655,26 @@ class LedgerStore:
         return result
 
     @_locked
-    def corpus_missing(self, query: str) -> tuple[str, ...]:
+    def corpus_missing(
+        self, query: str, *, terms: Sequence[str] | None = None
+    ) -> tuple[str, ...]:
         """Query terms that have df == 0 in the WHOLE store (D9).
 
         This is a corpus-level statement: "the store has never contained these
         terms". A per-hit ``Evidence.missing_terms`` only says "this row does
         not cover these query words" and must not be reported as a corpus gap.
         Uses the global (unscoped) index, same query tokenizer as retrieval.
+
+        ``terms`` (keyword-only): already-normalised query tokens (the output of
+        ``[index.normalize(t) for t in index.query_fn(query or "")]`` on the
+        global index) from the caller; ``None`` computes them here.
         """
         self._ensure_index()
         index = self._index
         if index is None:
             return ()
-        terms = [index.normalize(t) for t in index.query_fn(query or "")]
+        if terms is None:
+            terms = [index.normalize(t) for t in index.query_fn(query or "")]
         missing: list[str] = []
         for term in dict.fromkeys(terms):
             if not term or term in missing:
@@ -646,12 +703,24 @@ class LedgerStore:
         final_limit: int = 10,
         carry_over: bool = True,
         min_coverage: float = 0.0,
+        deadline_ms: float | None = None,
     ) -> TieredResult:
         """Four-tier search: session → project → profile → global.
 
         Each tier is its own scope query with its own index (so its own idf);
         scores are never normalised across tiers and the result order IS the
         tier priority order. Dedupe key is the resolved current memory id.
+
+        ``deadline_ms`` (P0-B/P1 defence): wall-clock budget for the whole call,
+        ``None`` -> ``LEDGER_SEARCH_DEADLINE_MS`` or 4000ms, ``<= 0`` disables.
+        Checked ONLY before a tier starts: ``deadline_hit`` is True iff at least
+        one tier was skipped because the deadline had passed (remaining tiers get
+        zero-value traces, keeping the kept<=candidates and candidates==sum(kept)
+        identities). Completing all four tiers is NOT a hit even when the total
+        wall time exceeds the budget (that is index-build/cold-start cost, not a
+        timeout). ``corpus_missing`` is always computed normally and has no
+        linkage to ``deadline_hit``. The deadline never interrupts a tier already
+        running.
 
         Empty-tier semantics (frozen): a tier uses its budget; whatever it does
         not spend rolls over to the next tier when ``carry_over`` is true (the
@@ -667,6 +736,9 @@ class LedgerStore:
         if len(budgets) != 4:
             raise ValueError("budgets must have four entries: session, project, profile, global")
         started = time.perf_counter()
+        deadline = resolve_deadline_ms(deadline_ms)
+        deadline_at = (started + deadline / 1000.0) if deadline > 0 else None
+        deadline_hit = False
         kinds = [kind] if isinstance(kind, str) else (list(kind) if kind else None)
         tiers: list[tuple[str, list[str] | None]] = [
             ("session", [normalize_tag(f"session:{session_id}")] if session_id else None),
@@ -692,6 +764,27 @@ class LedgerStore:
         leftover = 0
         for (name, scope_tags), base_budget in zip(tiers, budgets, strict=True):
             tier_started = time.perf_counter()
+            if deadline_at is not None and tier_started >= deadline_at:
+                # Deadline hit before this tier starts: zero-value trace, unspent
+                # budget still passes on under carry_over (same rollover rule as
+                # an empty tier), so every reconciliation identity keeps holding.
+                deadline_hit = True
+                effective = int(base_budget) + leftover
+                if carry_over:
+                    leftover = effective
+                traces.append(
+                    TierTrace(
+                        tier=name,
+                        budget=int(base_budget),
+                        effective_budget=effective,
+                        searched=0,
+                        candidates=0,
+                        kept=0,
+                        dropped_duplicate=0,
+                        duration_ms=0.0,
+                    )
+                )
+                continue
             if name != "global" and scope_tags is None:
                 # Tier has no scope value for this caller: budget passes on.
                 effective = int(base_budget) + leftover
@@ -763,6 +856,7 @@ class LedgerStore:
             tiers=traces,
             corpus_missing=self.corpus_missing(query),
             duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
+            deadline_hit=deadline_hit,
         )
 
     # -- injection ledger ---------------------------------------------------

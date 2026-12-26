@@ -183,7 +183,11 @@ def expanded_query_terms(index: b4a_tok.BM25, query: str) -> list[str]:
 
 
 def coverage_fields(
-    index: b4a_tok.BM25, doc_id: str, query: str
+    index: b4a_tok.BM25,
+    doc_id: str,
+    query: str,
+    *,
+    q_terms: Sequence[str] | None = None,
 ) -> tuple[float, tuple[str, ...]]:
     """Diagnostic idf-weighted coverage of the query by one document.
 
@@ -191,9 +195,16 @@ def coverage_fields(
     1.0`` iff ``missing_terms == ()`` for a non-empty corpus), and terms are the
     scorer's expanded vocabulary (fuzzy hits count). Only reported, never scored
     by default.
+
+    ``q_terms`` (keyword-only): the caller already computed
+    ``expanded_query_terms(index, query)`` for this same ``index`` and reuses it
+    across candidates — cost is O(candidates x query terms) otherwise, because
+    every call re-tokenises and fuzzy-expands the whole query. Passing ``None``
+    keeps the old per-call computation (bit-for-bit identical result).
     """
     pos = index._order.get(doc_id)
-    q_terms = expanded_query_terms(index, query)
+    if q_terms is None:
+        q_terms = expanded_query_terms(index, query)
     if not q_terms:
         return 0.0, ()
     if pos is None:

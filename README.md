@@ -68,7 +68,7 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
 
 独立文件 `ledger_obs.db`（与主库同目录，WAL），**四层**：
 
-1. **事件层 `recall_event`**：每次 prefetch 一行——`query_hash/query_trim(≤200字)/query_len/query_lines`、`count/candidates/skipped_ledger`、`coverage_min/max`、`outcome(ok|empty|error)`、`duration_ms/search_ms/search_source(search|cache)`、`origin(live|replay|fixture)`、有界 JSON `tiers_json`（四层漏斗：`budget/effective_budget/carry_in/searched/candidates/kept/dropped_duplicate/dropped_low_coverage/budget_cut/duration_ms/matched_ids`）与 `items_json`（≤30 条：id/ver/tier/score/coverage/missing），外加 `corpus_missing_json`（全库 df=0 的 query 词）与 `missed_json`（未被注入候选的缺词）。
+1. **事件层 `recall_event`**：每次 prefetch 一行——`query_hash/query_trim(≤200字)/query_len/query_lines`、`count/candidates/skipped_ledger`、`coverage_min/max`、`outcome(ok|empty|error)`、`duration_ms/search_ms/search_source(search|cache)`、`origin(live|replay|fixture)`、有界 JSON `tiers_json`（四层漏斗：`budget/effective_budget/carry_in/searched/candidates/kept/dropped_duplicate/dropped_low_coverage/budget_cut/duration_ms/matched_ids`）与 `items_json`（≤30 条：id/ver/tier/score/coverage/missing），外加 `corpus_missing_json`（全库 df=0 的 query 词）与 `missed_json`（未被注入候选的缺词）。增量列描述“实际送去检索的 query”与截止时间：`query_used_trim/query_used_len/query_used_flags`（`last_user`/`code_block`/`truncated` 逗号串）与 `deadline_hit(0|1)`；`query_*` 五列仍描述宿主传进来的**原始** query（`why-query` 回放与跨版本对比不断）。
 2. **代理信号层 `observe_ref`**：`lexical_reuse`（下一轮文本命中上一次注入批 ≥2 个罕见词）与 `searched_again`（刚注入又去搜）。**仅作代理信号（`ref(proxy)`）**，只用于候选清单，**不自动删除/修改任何记忆**。
 3. **派生汇总 `obs_daily` / `obs_memory_day`**（保留 180 天）：按天固定桶直方图（耗时分位 `*_est`、覆盖度、注入条数）、四层漏斗、丢弃原因、top 缺失词/query、模板 query 计数、代理信号计数、`rollup_seq` 幂等序号。
 4. **热分析报告**：`core.obs.cli` 的 4 个问题模板 + 1 个运维子命令（见 §4）。
@@ -85,6 +85,7 @@ core/                    # 纯库：无 Hermes 导入、无网络、无模型
   taxonomy.py            # kind 白名单 + 标签门控 + content_hash
   store.py               # LedgerStore：SQLite WAL、BM25 检索、四级检索、注入账本、统计
   retrieval.py           # 分词选择（jieba / bigram）+ BM25 打分
+  query_clean.py         # prefetch 入口 query 清洗（纯函数：取末轮 user / 去代码块 / ≤800 截断）
   lifecycle.py           # supersede / delete / restore / decay / prune / duplicates
   models.py              # Memory / Evidence / TierTrace / TieredResult
   _score_hygiene.py      # 可选 facade 卫生层（coverage boost，默认关）
@@ -133,6 +134,7 @@ memory:
 | `LEDGER_FINAL_LIMIT` | `10` | 单次召回最多注入条数 |
 | `LEDGER_PER_TIER_LIMIT` | `8` | 每层候选上限 |
 | `LEDGER_MIN_COVERAGE` | `0`（关） | 每层准入门槛（0~1）；非法值回退默认并写 `memory_stats.config_warning` |
+| `LEDGER_SEARCH_DEADLINE_MS` | `4000` | `tiered_search` 内部截止时间（ms；`0` 关闭）；非法值回退默认并写 `memory_stats.config_warning` |
 | `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤；`0` 关闭 |
 | `LEDGER_HYGIENE` | `1` | 卫生层总开关（`0` 关闭 coverage boost） |
 | `HERMES_MEMORY_OBS` | `1` | 观测总开关；`0` 时不建库、不读配置外文件（no-op 壳） |
@@ -246,6 +248,9 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 会话轮换（压缩后新 session）：`on_session_switch(reason="compression")` 只把 active 的注入台账行搬到新 session（`recall_event.session_id` 不跟着搬，已释放行留在旧 session 作历史）；因此全窗口 join 对账只在同一 `session_id` 内成立，跨轮换的会话按 `memory_id` 对。轮换后迁移来的行按上述折叠语义结算，允许重新注入。
 - carrier 对账观测入口只有 `memory_stats["carrier"]`：`alive_n/carried_n/gone_n/unbound_n/carried_unknown_n/released_n` 是进程/会话内累计，随会话轮换或进程重启归零；`ledger_active_n` 是主库实时在册数。它不进 obs CLI（`health`/`advice` 读 sidecar 的 14 天窗口，口径不含主库台账状态）。
 - `injection_ledger` 的 `carrier_line`/`released_at` 是增量列；旧库首次打开时惰性 `ALTER`，旧行 `released_at IS NULL`（active）、`carrier_line` NULL（无字节可判，按 gone 计 `carried_unknown_n`）。已在加 CHECK 之前迁移过的旧 sidecar 的 `channel` 列没有 CHECK 约束，非法值靠写入侧保证。
+- prefetch 入口清洗（`core/query_clean.py`，纯函数、确定性、幂等）只在 `adapter/provider.py` 的 `queue_prefetch`/`prefetch` 生效：换行归一 → 去围栏代码块（`code_block`，只有代码时回退不删）→ 多角色 transcript 取末轮 user 块（`last_user`，只识别围栏外的角色头）→ 空白整理 → 超 800 字取头 400 + 尾 399 带词边界回退（`truncated`）；单遍结果不是不动点（截断接缝新造出角色头 / 外围空白剥掉后露出 4 空格缩进的角色头）时循环至固定点（上限 16 轮，flags 跨轮累积），保证 `clean(clean(x).text).text == clean(x).text`。`core` 的 `search/tiered_search` 与 `memory_search` 工具**不做隐式清洗**（金标对原始输入逐位一致）。判断清洗是否生效看 `query_used_len` 分布与 `query_used_flags`；R3 仍按 raw 的 `query_len/query_lines` 判定，**不改 Q4 规则 v1**。清洗后的 used query 同时是 prefetch 缓存键、`hit_window` 取词与 `last_recall.query` 的来源。
+- 内部截止时间（`tiered_search(deadline_ms=…)`，默认 4000ms）只在**每层开始前**检查：`deadline_hit=1` 的唯一条件是“某一层开始前已超时、因而跳过该层（至少一层未执行）”，此时剩余层补零值 `TierTrace`（`kept<=candidates`、`candidates==sum(kept)` 恒等式保持）。四层全部跑完即使总耗时超过预算也不算命中（那是首次建索引的 `cold_start` 成本，归冷启动问题）。截止时间不中断已在运行的层（不保证单层上界），`corpus_missing` 与 `deadline_hit` 无联动、总是正常计算返回。`outcome` 定义不变（异常→`error`、无注入→`empty`、否则 `ok`）；`deadline_hit` 落增量列（旧行 `0` = 未观察），`memory_search` 显式工具调用不设截止时间。第一版只进 raw 事件列，不进 `obs_daily`、`health` 文本输出与 Q4 规则。
+- 维护约定（索引缓存）：`tx()` 提交**不再**兜底清空 BM25 索引/作用域缓存（`claim_injections`/`record_injections`/release/`set_watermark` 等台账写每轮多次提交，清缓存会让下一次检索重付全量建索引）；因此**凡是修改 `memories` 表且影响检索文本/标签/一致性（supersede、delete、restore、access_count/weight 等）的写路径必须显式调用 `mark_dirty()`**，新增写路径漏调 = 静默使用陈旧索引。`store.add`/`batch`/rollback 与 `core/lifecycle.py` 各写路径已覆盖（守卫：`test_memory_writes_still_invalidate_index`）。
 - 主库 `ledger.db` 与 `ledger_obs.db` 都是 `journal_mode=WAL` + `synchronous=NORMAL`：断电最多丢最近一批提交、不损一致性；台账侧后果是同一条记忆可能重复注入一次，下一轮自愈。
 
 **旧观测库（`ledger_obs.db`）的兼容承诺**（已有 sidecar 的人升级后按这几条兑现）：
@@ -256,6 +261,7 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 遇到未知的更高 `schema_version` 的 sidecar：只读降级（不写、不迁移）；缺必需列且不在白名单：明确报 `stale obs schema: missing …; delete <path>`，不静默丢事件。
 - 加列迁移只补列、不改已有行：旧行的取值与统计口径保持不变。
 - 投递段两列 `delivered_at TEXT`（NULL = 未投递/未观察）、`channel TEXT NOT NULL DEFAULT 'recall'` 同属增量列；`obs_meta.delivery_epoch_id` 在首次建库或升级后首次打开时写一次（旧行 `id <= epoch` 视为投递状态未观察），之后不再刷新。
+- 清洗与截止时间四列 `query_used_trim TEXT NOT NULL DEFAULT ''`、`query_used_len INTEGER NOT NULL DEFAULT 0`、`query_used_flags TEXT NOT NULL DEFAULT ''`、`deadline_hit INTEGER NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1）；旧行读作 `''/0/''/0`（等价于 `query_trim`/`query_len`、未观察），旧 CLI 按列名读取不受新列影响。
 
 ---
 
