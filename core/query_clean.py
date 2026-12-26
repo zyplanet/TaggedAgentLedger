@@ -12,10 +12,22 @@ deterministic word-boundary backoff. Flags: ``last_user``, ``code_block``,
 
 Invariant: ``_last_user_block`` only ever sees fence-free text — code fences are
 opaque and a role-looking line inside a fenced block must never count as a role
-header. Stripping fences first also makes the composition idempotent: C (fence
-strip, with the keep-if-empty fallback) is idempotent, U (last user block)
-produces a block with no role header inside, and C is a fixed point on
-fence-free text, so U∘C is idempotent; truncation only cuts.
+header.
+
+Fixed point: a single rule pass (C strip fences -> U last-user block -> W
+whitespace tidy -> T truncate) is the fixed point for ordinary inputs, but not
+for every adversarial one — truncation's head/tail seam inserts ``\n`` and can
+push a mid-line ``User:`` / fence marker to a line start, and W's outer strip
+can expose a role header that was indented past the ``^\\s{0,3}`` pattern.
+``clean_prefetch_query`` therefore runs the pass until the text no longer
+changes. Termination is structural, not a magic iteration cap: every rule
+either leaves the text untouched or makes it strictly shorter (C drops lines, U
+keeps a stripped suffix after a header, W only strips/collapses, T only fires
+above the limit and returns <= 800 chars), with newline normalisation the one
+length-neutral step that settles after one pass — so ``len(text)`` decreases
+monotonically after that and the loop is bounded by the input length. ``flags``
+accumulate across passes and describe what happened relative to the raw input;
+a second ``clean`` of the result is always a no-op with empty flags.
 """
 
 from __future__ import annotations
@@ -188,12 +200,12 @@ def _clean_once(text: str, flags: set[str]) -> str:
 def clean_prefetch_query(raw: str | None) -> CleanedQuery:
     """Clean one raw prefetch query (deterministic, idempotent).
 
-    Runs the frozen rule pass until the text is a fixed point (bounded). One
-    pass is a fixed point for all normal inputs; the extra iterations only
-    matter for adversarial text where truncation's seam or outer-whitespace
-    stripping exposes a line that the next pass would treat as a role header or
-    fence marker — the required ``clean(clean(x).text).text == clean(x).text``
-    property then still holds. ``flags`` accumulates across passes.
+    Runs the rule pass until the text is a fixed point. One pass already is a
+    fixed point for ordinary inputs; the loop covers adversarial text where
+    truncation's seam or outer-whitespace stripping exposes a new line-initial
+    role header or fence marker (see module docstring for the termination
+    argument and the ``flags`` contract). The loop only exits on
+    ``nxt == text``, so the returned text is always its own fixed point.
     """
     raw_text = raw or ""
     raw_len = len(raw_text)
@@ -201,7 +213,7 @@ def clean_prefetch_query(raw: str | None) -> CleanedQuery:
         return CleanedQuery(text="", raw_len=raw_len, used_len=0, flags=())
     flags: set[str] = set()
     text = raw_text
-    for _ in range(16):
+    while True:
         nxt = _clean_once(text, flags)
         if nxt == text:
             break

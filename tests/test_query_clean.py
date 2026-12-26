@@ -253,6 +253,31 @@ def test_outer_whitespace_strip_exposed_header_converges():
     assert clean_prefetch_query(first.text).text == first.text
 
 
+def test_truncation_seam_exposes_user_header_converges():
+    # seam "\n" puts a mid-line "User:" at a line start; next pass sees
+    # User: + Assistant: as a transcript and keeps the last user block
+    prefix = "a" * 500 + " User:" + "y" * 60 + "\nAssistant: z\n"
+    raw = prefix + "b" * (900 - len(prefix))
+    first = clean_prefetch_query(raw)
+    assert first.text == "y" * 60
+    assert first.flags == (FLAG_LAST_USER, FLAG_TRUNCATED)
+    assert first.used_len == 60 <= MAX_PREFETCH_QUERY_CHARS
+    assert clean_prefetch_query(first.text).text == first.text
+    assert clean_prefetch_query(first.text).flags == ()
+
+
+def test_truncation_seam_exposes_fence_marker_converges():
+    # seam "\n" puts a mid-line ``` opener at a line start; next pass strips
+    # from there to EOF (unclosed fence)
+    raw = "a" * 500 + " ```" + "y" * 60 + "\nAssistant: z\n" + "b" * 322
+    assert len(raw) == 900
+    first = clean_prefetch_query(raw)
+    assert first.text == "a" * 400
+    assert first.flags == (FLAG_CODE_BLOCK, FLAG_TRUNCATED)
+    assert first.used_len == 400 <= MAX_PREFETCH_QUERY_CHARS
+    assert clean_prefetch_query(first.text).text == first.text
+
+
 def test_flag_order_is_frozen():
     raw = (
         "User: 旧问题\nAssistant: 回答\n"
