@@ -271,12 +271,17 @@ def test_index_build_time_is_not_charged_to_deadline(store, monkeypatch):
 
 def test_build_ms_recorded_on_cold_tiered_search(store):
     _seed(store)
+    # #3b/P2: the cold build runs on the background prewarm worker, so the
+    # request path reports build_ms == 0 and the wait lands in prepare_ms
     res = store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
     assert res.deadline_hit is False
-    assert res.build_ms > 0.0
+    assert res.build_ms == 0.0
+    assert res.phase["prepare_ms"] > 0.0
+    assert store._index is not None
     # warm call: no index work
     res2 = store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
     assert res2.build_ms == 0.0
+    assert res2.phase["sync"] == "clean"
 
 
 # -- P0-3: background prewarm ------------------------------------------------
@@ -641,6 +646,7 @@ def test_prewarm_pauses_gc_only_for_the_build_and_restores(store, monkeypatch):
         raise RuntimeError("build boom")
 
     store.mark_dirty()
+    monkeypatch.setattr(store, "_delta_incremental", lambda _rows: False)
     monkeypatch.setattr(_retrieval, "build_index", boom)
     collect_calls.clear()
     with pytest.raises(RuntimeError):
