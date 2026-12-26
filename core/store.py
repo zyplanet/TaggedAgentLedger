@@ -1048,9 +1048,10 @@ class LedgerStore:
         with the connection lock released between chunks (was one 127-212ms
         hold over 4k rows) and the snapshot is validated against
         ``data_version``/``_write_gen`` before install; (2) GC is paused only
-        for this build (``collect -> disable -> ... -> finally enable + collect``)
-        so gen2 collections never stall the gateway; ``gc.freeze()`` is never
-        used (it would pin existing cycles into the permanent generation).
+        for this build (``collect -> disable -> ... -> finally enable``, no
+        explicit post-install collect) so gen2 collections never stall the
+        gateway; ``gc.freeze()`` is never used (it would pin existing cycles
+        into the permanent generation).
         """
         with self._search_lock:
             with self._conn_lock:
@@ -1176,10 +1177,13 @@ class LedgerStore:
                     self._scope_cache[key] = idx
                 return True
         finally:
-            # restore GC only for the scope of this build; even on exception
+            # restore GC only for the scope of this build; even on exception.
+            # No explicit full gc.collect() here (designer ruling): it ran on
+            # the install boundary and showed up as a 150-270ms gen2 pause in
+            # the first-search tail; gen0 collections resume naturally once GC
+            # is re-enabled. gc.freeze() is never used.
             if gc_was_enabled:
                 gc.enable()
-            gc.collect()
 
     def _index_for(
         self,
