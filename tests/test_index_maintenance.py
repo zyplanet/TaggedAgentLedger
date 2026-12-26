@@ -615,12 +615,23 @@ def test_prewarm_pauses_gc_only_for_the_build_and_restores(store, monkeypatch):
         seen_enabled.append(_gc.isenabled())
         return orig_build(*a, **kw)
 
+    collect_calls: list[object] = []
+    real_collect = _gc.collect
+
+    def spy_collect(*a, **kw):
+        collect_calls.append(a[0] if a else None)
+        return real_collect(*a, **kw)
+
+    monkeypatch.setattr(_gc, "collect", spy_collect)
     monkeypatch.setattr(_retrieval, "build_index", spy_build)
     assert _gc.isenabled()
     assert store._prewarm_once([]) is True
     assert seen_enabled and not any(seen_enabled), "GC must be disabled during build"
     assert _gc.isenabled(), "GC must be re-enabled after the build"
-    assert not hasattr(_gc, "freeze") or True  # freeze() is never called (see below)
+    # only the pre-build full collect; no explicit post-install collect (designer
+    # ruling: the boundary collect was a 150-270ms gen2 pause in the wait tail)
+    assert collect_calls == [None], f"unexpected post-build gc.collect calls: {collect_calls!r}"
+    # gc.freeze() is never called (would pin existing cycles permanently)
 
     # exception path still restores GC
     store2_calls = {"n": 0}
@@ -631,10 +642,12 @@ def test_prewarm_pauses_gc_only_for_the_build_and_restores(store, monkeypatch):
 
     store.mark_dirty()
     monkeypatch.setattr(_retrieval, "build_index", boom)
+    collect_calls.clear()
     with pytest.raises(RuntimeError):
         store._prewarm_once([])
     assert store2_calls["n"] == 1
     assert _gc.isenabled(), "GC must be restored on exception"
+    assert collect_calls == [None]  # pre-build collect only; no post-exception collect
 
     # if GC was disabled by the caller it stays disabled (state is restored, not forced on)
     monkeypatch.setattr(_retrieval, "build_index", orig_build)
