@@ -46,11 +46,14 @@ from core.paths import resolve_db_path
 from core.query_clean import MAX_TOOL_QUERY_CHARS, clean_prefetch_query, truncate_text
 from core.store import (
     DEFAULT_SEARCH_DEADLINE_MS,
+    DEFAULT_WARM_WAIT_MS,
     ENV_SEARCH_DEADLINE_MS,
+    ENV_WARM_WAIT_MS,
     LedgerStore,
     budget_cap,
     parse_deadline_ms,
     parse_search_deadline,
+    parse_warm_wait_ms,
 )
 from core.taxonomy import TaxonomyError, build_tags, content_hash, normalize_tag
 
@@ -238,7 +241,7 @@ def parse_tool_deadline(raw: Any) -> tuple[float, str | None]:
 
 
 def _load_search_config() -> tuple[
-    tuple[int, int, int, int], int, int, float, float, float, str | None
+    tuple[int, int, int, int], int, int, float, float, float, float, str | None
 ]:
     """Tier budgets / limits / coverage admission / deadline from env.
 
@@ -271,7 +274,8 @@ def _load_search_config() -> tuple[
     tool_deadline_ms, tool_warning = parse_tool_deadline(
         os.environ.get(ENV_TOOL_DEADLINE, "")
     )
-    warnings = [w for w in (warning, deadline_warning, tool_warning) if w]
+    warm_wait_ms, warm_warning = parse_warm_wait_ms(os.environ.get(ENV_WARM_WAIT_MS, ""))
+    warnings = [w for w in (warning, deadline_warning, tool_warning, warm_warning) if w]
     cap = budget_cap(budgets, (True, True, True, True), True)
     if cap > final_limit:
         warnings.append(
@@ -279,8 +283,8 @@ def _load_search_config() -> tuple[
             f" recall will fail until LEDGER_TIER_BUDGETS / LEDGER_FINAL_LIMIT are fixed"
         )
     return budgets, final_limit, per_tier, min_coverage, deadline_ms, tool_deadline_ms, (
-        "; ".join(warnings) if warnings else None
-    )
+        warm_wait_ms
+    ), ("; ".join(warnings) if warnings else None)
 
 
 class LedgerProvider(MemoryProvider):
@@ -311,6 +315,7 @@ class LedgerProvider(MemoryProvider):
         self._min_coverage = DEFAULT_MIN_COVERAGE
         self._deadline_ms = DEFAULT_SEARCH_DEADLINE_MS
         self._tool_deadline_ms = DEFAULT_TOOL_DEADLINE_MS
+        self._warm_wait_ms = DEFAULT_WARM_WAIT_MS
         self._config_warning: str | None = None
         self._prefetch_cache: dict[str, tuple[str, TieredResult]] = {}
         # Recall batches whose carrier message row is not known yet: sid -> FIFO list
@@ -414,6 +419,7 @@ class LedgerProvider(MemoryProvider):
                 self._min_coverage,
                 self._deadline_ms,
                 self._tool_deadline_ms,
+                self._warm_wait_ms,
                 self._config_warning,
             ) = _load_search_config()
             self._prefetch_cache = {}
@@ -551,6 +557,7 @@ class LedgerProvider(MemoryProvider):
             final_limit=self._final_limit,
             min_coverage=self._min_coverage,
             deadline_ms=self._deadline_ms,
+            warm_wait_ms=self._warm_wait_ms,
         )
         try:
             result.cold_start = cold  # E30-2 diagnostic: first search builds the index
@@ -1503,6 +1510,7 @@ class LedgerProvider(MemoryProvider):
                 final_limit=limit,
                 min_coverage=self._min_coverage,
                 deadline_ms=self._tool_deadline_ms,
+                warm_wait_ms=self._tool_deadline_ms,
             )
             evidence = list(result.evidence)
             # B01: user tags are an ADDITIONAL (OR-among-themselves) filter on top
@@ -1543,6 +1551,7 @@ class LedgerProvider(MemoryProvider):
             limit=fetch,
             include_superseded=include_superseded,
             deadline_ms=self._tool_deadline_ms,
+            warm_wait_ms=self._tool_deadline_ms,
         )
         evidence = list(res.evidence)
         if user_tags:

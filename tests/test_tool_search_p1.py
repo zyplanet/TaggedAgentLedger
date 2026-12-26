@@ -250,3 +250,105 @@ def test_add_not_blocked_by_long_search(store, monkeypatch):
     monkeypatch.setattr(idx, "search", orig_search)
     res = store.search("并发写入", limit=30)
     assert len(res.evidence) == 20
+
+
+# -- P2 item 2/3: independent warm-wait budget, background full rebuild -----
+
+
+def _prov():
+    pytest.importorskip("agent.memory_provider")
+    from adapter.provider import LedgerProvider
+
+    p = LedgerProvider()
+    p.initialize(
+        "s1",
+        hermes_home="C:/scratch/profiles/dev",
+        platform="cli",
+        agent_context="primary",
+        agent_workspace="hermes",
+        cwd="C:/work/alpha",
+        resumed=False,
+        message_count=0,
+    )
+    return p
+
+
+def test_provider_warm_wait_timeout_degrades_with_cold_start(tmp_path, db_path, monkeypatch):
+    import adapter.provider  # noqa: F401
+    from core.store import LedgerStore
+    from core.obs.store import ObsStore
+
+    monkeypatch.setenv("LEDGER_WARM_WAIT_MS", "200")
+
+    def slow(self, scopes):
+        time.sleep(0.4)
+        return True  # simulates a prewarm that never finishes in budget
+
+    monkeypatch.setattr(LedgerStore, "_prewarm_once", slow)
+    p = _prov()
+    try:
+        assert p._warm_wait_ms == 200.0
+        t0 = time.perf_counter()
+        p.prefetch("部署脚本 日志 超时报警", session_id="s1")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 1500.0  # bounded by the 200ms warm wait, not 4s/7s
+        obs = ObsStore(tmp_path / "ledger_obs.db")
+        try:
+            ev = obs.all_events()[-1]
+            assert ev.deadline_hit == 1
+            assert ev.cold_start == 1
+            assert ev.build_ms == 0.0
+            by_tier = {t["tier"]: t for t in ev.tiers}
+            assert by_tier["global"]["kept"] == 0
+            assert all(t["kept"] == 0 and t["searched"] == 0 for t in ev.tiers)
+        finally:
+            obs.close()
+        p._store.wait_warm(timeout=3)
+    finally:
+        p.shutdown()
+
+
+def test_warm_wait_env_invalid_falls_back_with_warning(db_path, monkeypatch):
+    monkeypatch.setenv("LEDGER_WARM_WAIT_MS", "abc")
+    p = _prov()
+    try:
+        assert p._warm_wait_ms == 7000.0
+        stats = json.loads(p.handle_tool_call("memory_stats", {}))
+        assert "invalid LEDGER_WARM_WAIT_MS" in (stats.get("config_warning") or "")
+    finally:
+        p.shutdown()
+
+
+def test_provider_delete_then_prefetch_rebuilds_in_background(tmp_path, monkeypatch):
+    from core import lifecycle
+    from core.obs.store import ObsStore
+
+    p = _prov()
+    try:
+        store = p._store
+        assert store is not None
+        for i in range(4):
+            store.add(kind="fact", tags=["project:alpha"], text=f"部署脚本 日志 超时报警 {i}")
+        store.wait_warm(timeout=10)
+        first = p.prefetch("部署脚本 日志 超时报警", session_id="s1")
+        assert "ledger recall" in first
+        victim = store.search("部署脚本", limit=1).evidence[0].memory_id
+        assert lifecycle.delete(store, victim)
+        t0 = time.perf_counter()
+        text = p.prefetch("部署脚本 日志 超时报警", session_id="s2")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert "ledger recall" in text
+        assert elapsed_ms < 5000.0
+        obs = ObsStore(tmp_path / "ledger_obs.db")
+        try:
+            ev = obs.all_events()[-1]
+            assert ev.deadline_hit == 0
+            assert ev.build_ms < 50.0  # full rebuild charged to the worker, not the request
+            assert ev.duration_ms < 5000.0
+        finally:
+            obs.close()
+        assert all(
+            e.memory_id != victim for e in store.search("部署脚本", limit=10).evidence
+        )
+    finally:
+        p.shutdown()

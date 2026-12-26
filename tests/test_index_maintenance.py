@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import random
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -301,6 +302,7 @@ def test_prewarm_builds_in_background_and_first_search_has_zero_build_ms(store, 
 
 def test_prewarm_timeout_returns_degraded_result_without_sync_build(store, monkeypatch):
     _seed(store)
+    real = store._prewarm_once
 
     def slow_prewarm(scopes):
         time.sleep(0.3)
@@ -308,9 +310,13 @@ def test_prewarm_timeout_returns_degraded_result_without_sync_build(store, monke
 
     monkeypatch.setattr(store, "_prewarm_once", slow_prewarm)
     store.start_prewarm()
+    t0 = time.perf_counter()
     res = store.tiered_search(
-        "部署脚本 日志 超时报警", session_id="s1", project="p1", profile="dev", deadline_ms=30
+        "部署脚本 日志 超时报警", session_id="s1", project="p1", profile="dev",
+        deadline_ms=4000, warm_wait_ms=30,
     )
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert elapsed_ms < 1000.0  # bounded by warm_wait_ms, not by 4s deadline
     assert res.deadline_hit is True
     assert res.evidence == []
     assert res.corpus_missing == ()
@@ -319,10 +325,116 @@ def test_prewarm_timeout_returns_degraded_result_without_sync_build(store, monke
         ("session", 0, 0, 0), ("project", 0, 0, 0), ("profile", 0, 0, 0), ("global", 0, 0, 0)
     ]
     assert store.wait_warm(timeout=5)  # worker finishes and clears the flag
-    # a later normal call builds synchronously and succeeds
+    monkeypatch.setattr(store, "_prewarm_once", real)
+    # next call: the full rebuild now runs on the background worker and succeeds
     res2 = store.tiered_search("部署脚本 日志 超时报警", session_id="s1", project="p1", profile="dev")
     assert res2.deadline_hit is False
     assert res2.evidence
+    assert res2.build_ms < 50.0  # full rebuild ran on the background worker
+
+
+def test_warm_wait_budget_independent_of_deadline(store, monkeypatch):
+    _seed(store)
+    real = store._prewarm_once
+
+    def slow_prewarm(scopes):
+        time.sleep(0.25)
+        return real(scopes)
+
+    monkeypatch.setattr(store, "_prewarm_once", slow_prewarm)
+    store.start_prewarm(
+        scopes=[(["session:s1"], None), (["project:p1"], None), (["profile:dev"], None)]
+    )
+    t0 = time.perf_counter()
+    res = store.tiered_search(
+        "部署脚本 日志 超时报警", session_id="s1", project="p1", profile="dev",
+        deadline_ms=50,  # far below the 0.25s wait
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed >= 0.25
+    # the wait is not charged to the 50ms search deadline: indexes are ready
+    # when the clock starts, so all four tiers run and nothing is cut
+    assert res.deadline_hit is False
+    assert all(t.searched > 0 for t in res.tiers)
+    assert sum(t.kept for t in res.tiers) == len(res.evidence) > 0
+    assert res.build_ms == 0.0
+
+
+def test_prewarm_wait_does_not_block_concurrent_adds(store, monkeypatch):
+    _seed(store)
+    real = store._prewarm_once
+
+    def slow_prewarm(scopes):
+        time.sleep(0.4)
+        return real(scopes)
+
+    monkeypatch.setattr(store, "_prewarm_once", slow_prewarm)
+    store.start_prewarm(scopes=[(["project:p1"], None)])
+    search_out: list = []
+    search_err: list = []
+
+    def waiter():
+        try:
+            search_out.append(
+                store.tiered_search(
+                    "部署脚本 日志 超时报警", session_id="s1", project="p1", profile="dev"
+                )
+            )
+        except BaseException as exc:  # pragma: no cover
+            search_err.append(exc)
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    time.sleep(0.02)  # let the search thread enter the warm wait
+    latencies: list[float] = []
+    for i in range(20):
+        t0 = time.perf_counter()
+        store.add(kind="fact", tags=["project:p1"], text=f"等待期写入 第 {i} 条")
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+    t.join(timeout=10)
+    assert not search_err, search_err
+    assert len(search_out) == 1
+    lat_sorted = sorted(latencies)
+    median = lat_sorted[len(lat_sorted) // 2]
+    p95 = lat_sorted[int(len(lat_sorted) * 0.95) - 1]
+    assert median <= 5.0
+    assert p95 <= 50.0
+    assert max(latencies) <= 250.0
+    assert search_out[0].deadline_hit is False
+    assert search_out[0].evidence
+
+
+def test_delete_rebuild_runs_on_background_prewarm_thread(store, monkeypatch):
+    _seed(store)
+    q = "部署脚本 日志 超时报警"
+    first = store.tiered_search(q, session_id="s1", project="p1", profile="dev")
+    victim = first.evidence[0].memory_id
+    assert lifecycle.delete(store, victim)
+
+    prewarm_threads: list[str] = []
+    rebuild_threads: list[str] = []
+    real_prewarm = store._prewarm_once
+    real_full = store._full_rebuild
+
+    def spy_prewarm(scopes):
+        prewarm_threads.append(threading.current_thread().name)
+        return real_prewarm(scopes)
+
+    def spy_full(*a, **kw):
+        rebuild_threads.append(threading.current_thread().name)
+        return real_full(*a, **kw)
+
+    monkeypatch.setattr(store, "_prewarm_once", spy_prewarm)
+    monkeypatch.setattr(store, "_full_rebuild", spy_full)
+    res = store.tiered_search(q, session_id="s1", project="p1", profile="dev")
+    assert res.deadline_hit is False
+    assert res.evidence
+    assert all(e.memory_id != victim for e in res.evidence)
+    # P2: the full rebuild runs on the chunked background worker, never on the
+    # request thread; the request path reports ~0 build_ms
+    assert prewarm_threads == ["ledger-index-prewarm"]
+    assert "MainThread" not in rebuild_threads
+    assert res.build_ms < 50.0
 
 
 @pytest.fixture

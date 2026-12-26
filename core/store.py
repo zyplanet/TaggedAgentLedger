@@ -63,6 +63,12 @@ _BUSY_TIMEOUT_MS = 5000
 # config_warning, same precedent as LEDGER_MIN_COVERAGE).
 DEFAULT_SEARCH_DEADLINE_MS = 4000.0
 ENV_SEARCH_DEADLINE_MS = "LEDGER_SEARCH_DEADLINE_MS"
+# P2 (designer ruling): the first-search wait for a background prewarm / full
+# rebuild is its OWN budget — waiting for someone else's work is not search
+# work and must not be charged to deadline_ms. 7000ms stays inside the host's
+# 8s join. <= 0 waits indefinitely.
+DEFAULT_WARM_WAIT_MS = 7000.0
+ENV_WARM_WAIT_MS = "LEDGER_WARM_WAIT_MS"
 
 
 def parse_deadline_ms(
@@ -87,6 +93,22 @@ def parse_search_deadline(raw: Any) -> tuple[float, str | None]:
     return parse_deadline_ms(
         raw, default=DEFAULT_SEARCH_DEADLINE_MS, env_name=ENV_SEARCH_DEADLINE_MS
     )
+
+
+def parse_warm_wait_ms(raw: Any) -> tuple[float, str | None]:
+    """Parse ``LEDGER_WARM_WAIT_MS``: unset -> default, bad -> default + warning."""
+    return parse_deadline_ms(raw, default=DEFAULT_WARM_WAIT_MS, env_name=ENV_WARM_WAIT_MS)
+
+
+def resolve_warm_wait_ms(warm_wait_ms: float | None) -> float:
+    """Effective prewarm wait budget (<= 0 = wait indefinitely)."""
+    if warm_wait_ms is not None:
+        return float(warm_wait_ms)
+    raw = os.environ.get(ENV_WARM_WAIT_MS, "")
+    if raw.strip():
+        value, _warning = parse_warm_wait_ms(raw)
+        return value
+    return DEFAULT_WARM_WAIT_MS
 
 
 def resolve_deadline_ms(deadline_ms: float | None) -> float:
@@ -341,6 +363,9 @@ class LedgerStore:
         self._warming = False
         self._warm_done: threading.Event | None = None
         self._warm_thread: threading.Thread | None = None
+        # re-entrancy marker: >0 while this thread holds ``_search_lock`` via
+        # ``_search_section`` (nested search/prepare calls skip waiting)
+        self._tls = threading.local()
 
     # -- connection / transactions ------------------------------------------
 
@@ -516,7 +541,7 @@ class LedgerStore:
 
     # -- index maintenance (P0-1/P0-2/P0-3) --------------------------------
 
-    PREWARM_CHUNK = 32  # docs per GIL yield in the prewarm thread
+    PREWARM_CHUNK = 16  # docs per GIL yield in the prewarm thread
 
     def _meta_rows(self) -> list[sqlite3.Row]:
         return self.conn.execute(
@@ -543,6 +568,99 @@ class LedgerStore:
         ms = self._sync_index()
         if build_sink is not None:
             build_sink.append(ms)
+
+    @contextmanager
+    def _search_section(self) -> Iterator[None]:
+        """Hold ``_search_lock`` and mark the thread as inside the search path."""
+        depth = getattr(self._tls, "search_depth", 0)
+        self._tls.search_depth = depth + 1
+        try:
+            with self._search_lock:
+                yield
+        finally:
+            self._tls.search_depth = depth
+
+    def _classify(self, new_order, new_meta, old_meta, old_order) -> dict:
+        """Classify the delta between the snapshot and the current DB rows."""
+        added = [i for i in new_order if i not in old_meta]
+        removed = [i for i in old_order if i not in new_meta]
+        changed = [i for i in new_order if i in old_meta and new_meta[i] != old_meta[i]]
+        surviving_new = [i for i in new_order if i in old_meta]
+        old_surviving = [i for i in old_order if i in new_meta]
+        order_ok = surviving_new == old_surviving and (
+            not added or new_order[-len(added) :] == added
+        )
+        stale_unbranched = [
+            i for i in new_order
+            if i not in changed and i in old_meta and new_meta[i][5] != self._branch
+        ]
+        branch_switch = (
+            any(old_meta[i][5] != self._branch for i in old_meta)
+            or any(i in old_meta and new_meta[i][5] != old_meta[i][5] for i in changed)
+            or bool(stale_unbranched)
+        )
+        return {
+            "added": added,
+            "removed": removed,
+            "changed": changed,
+            "order_ok": order_ok,
+            "branch_switch": branch_switch,
+        }
+
+    def _plan_sync(self) -> str:
+        """Peek what the next sync would do: 'clean' | 'incremental' | 'full'.
+
+        Read-only: refreshes nothing and takes only the connection lock.
+        """
+        with self._conn_lock:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if self._index is not None and not self._dirty and dv == self._data_version:
+                return "clean"
+            if self._index is None or self._snapshot is None:
+                return "full"
+            meta_rows = self._meta_rows()
+        new_order = [r["id"] for r in meta_rows]
+        new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
+        info = self._classify(new_order, new_meta, self._snapshot, self._row_order)
+        if info["branch_switch"] or info["removed"] or not info["order_ok"]:
+            return "full"
+        return "incremental"
+
+    def prepare(self, warm_wait_ms: float | None = None) -> bool:
+        """Make sure no full rebuild is needed before taking the search lock.
+
+        P2: a full rebuild (first load, physical delete, token-branch switch)
+        always runs on the background single-flight prewarm worker (chunked,
+        GIL-yielding); the request thread only waits here — outside both locks
+        — up to the warm-wait budget and otherwise returns False so callers
+        can degrade. Incremental deltas and a clean cache return True at once.
+        """
+        if getattr(self._tls, "search_depth", 0) > 0:
+            return True  # already inside the search section (nested call)
+        budget_ms = resolve_warm_wait_ms(warm_wait_ms)
+        wait_s = (budget_ms / 1000.0) if budget_ms > 0 else None
+        deadline = None if wait_s is None else time.perf_counter() + wait_s
+        while True:
+            plan = self._plan_sync()
+            if plan != "full":
+                # incremental deltas are applied synchronously in ms; if a
+                # prewarm is still running from initialize, wait for it first
+                # so the request gets the warm index with build_ms=0
+                if self._warming and self._warm_done is not None and not self._warm_done.is_set():
+                    remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
+                    if remaining is not None and remaining <= 0.0:
+                        return False
+                    if not self.wait_warm(timeout=remaining):
+                        return False
+                    continue
+                return True
+            if not self._warming:
+                self.start_prewarm()
+            remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
+            if remaining is not None and remaining <= 0.0:
+                return False
+            if not self.wait_warm(timeout=remaining):
+                return False
 
     def _sync_index(self) -> float:
         """Diff SQLite against the in-memory snapshot; returns build ms.
@@ -575,11 +693,15 @@ class LedgerStore:
         return out
 
     def _persist_tokens(self, items: list[tuple[str, list[str]]]) -> None:
-        with self.tx() as conn:
-            conn.executemany(
-                "UPDATE memories SET tokens = ?, token_branch = ? WHERE id = ?",
-                [(" ".join(toks), self._branch, mid) for mid, toks in items],
-            )
+        # chunked so a bulk re-tokenise never holds the connection lock / GIL
+        # for one long transaction
+        rows = [(" ".join(toks), self._branch, mid) for mid, toks in items]
+        for k in range(0, len(rows), 400):
+            with self.tx() as conn:
+                conn.executemany(
+                    "UPDATE memories SET tokens = ?, token_branch = ? WHERE id = ?",
+                    rows[k : k + 400],
+                )
 
     def _load_tokens(self, branch: str | None = None) -> dict[str, list[str]]:
         """Stored tokens, only for rows written under the active branch (A17).
@@ -644,32 +766,18 @@ class LedgerStore:
         if self._index is None or old_meta is None:
             self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
             return
-        added = [i for i in new_order if i not in old_meta]
-        removed = [i for i in old_order if i not in new_meta]
-        changed = [i for i in new_order if i in old_meta and new_meta[i] != old_meta[i]]
+        info = self._classify(new_order, new_meta, old_meta, old_order)
+        added = info["added"]
+        removed = info["removed"]
+        changed = info["changed"]
+        order_ok = info["order_ok"]
         if not added and not removed and not changed:
             # ledger/watermark writes or a rolled-back tx touched the dirty
             # flag only: the memories snapshot is unchanged.
             self._data_version = dv
             self._dirty = False
             return
-        surviving_new = [i for i in new_order if i in old_meta]
-        old_surviving = [i for i in old_order if i in new_meta]
-        order_ok = surviving_new == old_surviving and (
-            not added or new_order[-len(added) :] == added
-        )
-        # token-branch switch: a row indexed under another branch, or a changed
-        # row whose branch moved, needs re-tokenising -> conservative rebuild
-        stale_unbranched = [
-            i for i in new_order
-            if i not in changed and i in old_meta and new_meta[i][5] != self._branch
-        ]
-        branch_switch = any(
-            old_meta[i][5] != self._branch for i in old_meta
-        ) or any(
-            i in old_meta and new_meta[i][5] != old_meta[i][5] for i in changed
-        ) or bool(stale_unbranched)
-        if branch_switch:
+        if info["branch_switch"]:
             self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
             return
         if removed or not order_ok:
@@ -921,6 +1029,24 @@ class LedgerStore:
                 gen = self._write_gen
                 meta_rows = self._meta_rows()
                 rows = self._select_rows()
+                # P2: rebuild every scope that currently has a cached index too,
+                # so a full rebuild never leaves the request thread to redo one
+                cached_keys = [k for k in self._scope_cache if k != (None, None)]
+        all_scope_keys: list[tuple] = []
+        seen_keys: set[tuple] = set()
+        for tags, kinds in list(scopes):
+            norm_tags = (
+                tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
+            )
+            kind_key = tuple(sorted(kinds)) if kinds is not None else None
+            key = (norm_tags, kind_key)
+            if key != (None, None) and key not in seen_keys:
+                seen_keys.add(key)
+                all_scope_keys.append(key)
+        for key in cached_keys:
+            if key not in seen_keys:
+                seen_keys.add(key)
+                all_scope_keys.append(key)
         new_order = [r["id"] for r in meta_rows]
         new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
 
@@ -928,7 +1054,7 @@ class LedgerStore:
         index_fn, _ = retrieval.tokenizers(self._force_branch)
         tokens: dict[str, list[str]] = {}
         recomputed: list[tuple[str, list[str]]] = []
-        for mem in rows:
+        for n, mem in enumerate(rows):
             meta = new_meta[mem.id]
             if meta[4] and meta[5] == self._branch:
                 tokens[mem.id] = meta[4].split()
@@ -939,6 +1065,8 @@ class LedgerStore:
                 new_meta[mem.id] = (
                     meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
                 )
+                if (n + 1) % 64 == 0:
+                    time.sleep(0)  # keep the gateway liveness heartbeat alive
         if recomputed:
             self._persist_tokens(recomputed)
         rows_map = {m.id: m for m in rows}
@@ -954,14 +1082,7 @@ class LedgerStore:
 
         index = _build(list(new_order))
         built: dict[tuple, object] = {}
-        for tags, kinds in scopes:
-            norm_tags = (
-                tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
-            )
-            kind_key = tuple(sorted(kinds)) if kinds is not None else None
-            key = (norm_tags, kind_key)
-            if key == (None, None) or key in built:
-                continue
+        for key in all_scope_keys:
             members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
             built[key] = _build(members)
 
@@ -975,6 +1096,19 @@ class LedgerStore:
                 return False  # DB moved while building: drop and retry
             if already:
                 return True  # someone else already synced
+            old_meta = self._snapshot
+            old_order = self._row_order
+            if old_meta is None:
+                self._scope_cache.clear()
+            else:
+                info = self._classify(new_order, new_meta, old_meta, old_order)
+                if info["branch_switch"] or not info["order_ok"]:
+                    self._scope_cache.clear()
+                else:
+                    self._update_scope_caches(
+                        info["added"], info["changed"], info["removed"],
+                        old_meta, new_meta, tokens,
+                    )
             self._rows = rows_map
             self._tokens = tokens
             self._index = index
@@ -1042,7 +1176,6 @@ class LedgerStore:
             return False
         return True
 
-    @_search_locked
     def search(
         self,
         query: str,
@@ -1052,13 +1185,38 @@ class LedgerStore:
         limit: int = 10,
         include_superseded: bool = False,
         deadline_ms: float = 0,
+        warm_wait_ms: float | None = None,
     ) -> SearchResult:
         """Single-scope search over the rows matching ``tags``/``kinds``.
 
         ``tags`` is OR over tokens (B4A semantics): a row matches when it carries
         at least one of the given labels. Scope is a candidate-set filter, never
-        a score.
+        a score. A full index rebuild (first load / delete / branch switch) is
+        delegated to the background prewarm; if it misses the warm-wait budget
+        this returns an empty result with ``deadline_hit=True``.
         """
+        if not self.prepare(warm_wait_ms):
+            return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
+        with self._search_section():
+            return self._search_run(
+                query,
+                tags=tags,
+                kinds=kinds,
+                limit=limit,
+                include_superseded=include_superseded,
+                deadline_ms=deadline_ms,
+            )
+
+    def _search_run(
+        self,
+        query: str,
+        *,
+        tags: Sequence[str] | None = None,
+        kinds: Sequence[str] | None = None,
+        limit: int = 10,
+        include_superseded: bool = False,
+        deadline_ms: float = 0,
+    ) -> SearchResult:
         if limit < 1:
             raise ValueError(f"limit must be at least 1, got {limit}")
         if kinds is not None and isinstance(kinds, str):
@@ -1205,6 +1363,7 @@ class LedgerStore:
         carry_over: bool = True,
         min_coverage: float = 0.0,
         deadline_ms: float | None = None,
+        warm_wait_ms: float | None = None,
     ) -> TieredResult:
         """Four-tier search: session → project → profile → global.
 
@@ -1264,12 +1423,12 @@ class LedgerStore:
                 f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
                 f" lower LEDGER_TIER_BUDGETS or raise LEDGER_FINAL_LIMIT"
             )
-        # P0-3: wait for the background prewarm (bounded by the deadline bank).
-        warm_ok = self.wait_warm(timeout=(deadline / 1000.0) if deadline > 0 else None)
-        if not warm_ok and self._index is None:
-            # Prewarm still building when the budget elapsed (jieba branch):
-            # return the degraded result instead of starting a competing
-            # synchronous full build in the request thread.
+        # P0-3/P2: wait for the background prewarm / full rebuild with its OWN
+        # budget (WARM_WAIT_MS), outside both locks, BEFORE the search section
+        # and before the deadline clock exists. If the budget elapses (jieba
+        # branch) return the degraded result instead of starting a competing
+        # synchronous full build in the request thread.
+        if not self.prepare(warm_wait_ms):
             return TieredResult(
                 query=query,
                 evidence=[],
@@ -1279,7 +1438,7 @@ class LedgerStore:
                 deadline_hit=True,
                 build_ms=0.0,
             )
-        with self._search_lock:
+        with self._search_section():
             return self._tiered_search_run(
                 query,
                 tiers=tiers,
