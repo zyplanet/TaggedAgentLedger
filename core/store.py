@@ -558,21 +558,41 @@ class LedgerStore:
     SNAPSHOT_CHUNK = 400  # rows per connection-lock hold in the prewarm snapshot
 
     def _meta_rows(self) -> list[sqlite3.Row]:
+        """Row metadata WITHOUT the tokens blob, in rowid order (P1-cheap).
+
+        ``tokens`` is the bulk column (12MB+ at 5k rows); it is only fetched
+        for the ids that actually changed (``_fetch_tokens``).
+        """
         return self.conn.execute(
-            "SELECT id, kind, tags, tokens, token_branch, superseded_by, version"
+            "SELECT id, kind, tags, token_branch, superseded_by, version"
             " FROM memories ORDER BY rowid"
         ).fetchall()
 
     @staticmethod
     def _meta_key(row: sqlite3.Row) -> tuple:
+        # (kind, tags, superseded_by, version, token_branch); tokens excluded
         return (
             row["kind"],
             row["tags"],
             row["superseded_by"],
             int(row["version"]),
-            row["tokens"] or "",
             row["token_branch"] or "",
         )
+
+    def _fetch_tokens(self, ids: Sequence[str]) -> dict[str, tuple[str, str]]:
+        """(tokens, token_branch) for the given ids only — chunked, small."""
+        out: dict[str, tuple[str, str]] = {}
+        ids = [i for i in ids if i]
+        with self._conn_lock:
+            for k in range(0, len(ids), 400):
+                chunk = ids[k : k + 400]
+                ph = ",".join("?" for _ in chunk)
+                for row in self.conn.execute(
+                    f"SELECT id, tokens, token_branch FROM memories WHERE id IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    out[row["id"]] = (row["tokens"] or "", row["token_branch"] or "")
+        return out
 
     def _ensure_index(self, *, build_sink: list[float] | None = None) -> None:
         """Bring the in-memory index/caches in sync with SQLite.
@@ -606,11 +626,11 @@ class LedgerStore:
         )
         stale_unbranched = [
             i for i in new_order
-            if i not in changed and i in old_meta and new_meta[i][5] != self._branch
+            if i not in changed and i in old_meta and new_meta[i][4] != self._branch
         ]
         branch_switch = (
-            any(old_meta[i][5] != self._branch for i in old_meta)
-            or any(i in old_meta and new_meta[i][5] != old_meta[i][5] for i in changed)
+            any(old_meta[i][4] != self._branch for i in old_meta)
+            or any(i in old_meta and new_meta[i][4] != old_meta[i][4] for i in changed)
             or bool(stale_unbranched)
         )
         return {
@@ -624,7 +644,11 @@ class LedgerStore:
     def _plan_sync(self) -> str:
         """Peek what the next sync would do: 'clean' | 'incremental' | 'full'.
 
-        Read-only: refreshes nothing and takes only the connection lock.
+        P1-cheap: a single aggregate SQL probe (COUNT + wrong-branch rows,
+        ~7ms on 5k rows) instead of a full ``_meta_rows`` scan (~88ms with the
+        tokens blob); ``_sync_index`` then reads the light meta rows once.
+        A same-or-higher row count with no wrong-branch rows is at worst an
+        incremental delta (``_sync_index`` still verifies and can fall back).
         """
         with self._conn_lock:
             dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
@@ -632,11 +656,17 @@ class LedgerStore:
                 return "clean"
             if self._index is None or self._snapshot is None:
                 return "full"
-            meta_rows = self._meta_rows()
-        new_order = [r["id"] for r in meta_rows]
-        new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
-        info = self._classify(new_order, new_meta, self._snapshot, self._row_order)
-        if info["branch_switch"] or info["removed"] or not info["order_ok"]:
+            row = self.conn.execute(
+                "SELECT COUNT(*),"
+                " COALESCE(SUM(CASE WHEN token_branch IS NULL"
+                "   OR token_branch != ? THEN 1 ELSE 0 END), 0)"
+                " FROM memories",
+                (self._branch,),
+            ).fetchone()
+        count, bad_branch = int(row[0]), int(row[1])
+        if count < len(self._row_order) or bad_branch:
+            return "full"
+        if any(m[4] != self._branch for m in self._snapshot.values()):
             return "full"
         return "incremental"
 
@@ -804,13 +834,15 @@ class LedgerStore:
         # ---- incremental path: no removals, append-only order --------------
         touched_ids = list(dict.fromkeys([*added, *changed]))
         fetched = self._fetch_rows(touched_ids) if touched_ids else {}
+        stored_tokens = self._fetch_tokens(touched_ids) if touched_ids else {}
         index_fn, _ = retrieval.tokenizers(self._force_branch)
         tokens_map: dict[str, list[str]] = {}
         recomputed: list[tuple[str, list[str]]] = []
         for i in touched_ids:
             meta = new_meta[i]
-            if meta[4] and meta[5] == self._branch:
-                tokens_map[i] = meta[4].split()
+            tok_str, tok_branch = stored_tokens.get(i, ("", ""))
+            if tok_str and tok_branch == self._branch:
+                tokens_map[i] = tok_str.split()
             else:
                 mem = fetched.get(i)
                 if mem is None:
@@ -819,12 +851,16 @@ class LedgerStore:
                 toks = index_fn(mem.index_text or mem.text)
                 tokens_map[i] = toks
                 recomputed.append((i, toks))
-                new_meta[i] = (
-                    meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
-                )
+                new_meta[i] = (meta[0], meta[1], meta[2], meta[3], self._branch)
         if recomputed:
             self._persist_tokens(recomputed)
 
+        # token-changed set: compare against the live token cache BEFORE it is
+        # mutated (snapshot no longer carries the tokens blob)
+        token_changed = {
+            i for i in touched_ids
+            if i in added or tokens_map[i] != self._tokens.get(i)
+        }
         index = self._index
         ok = index is not None
         if ok:
@@ -837,20 +873,19 @@ class LedgerStore:
         if ok:
             for i in changed:
                 self._rows[i] = fetched[i]
-                if new_meta[i][4] != old_meta[i][4]:
-                    self._tokens[i] = tokens_map[i]
+                self._tokens[i] = tokens_map[i]
+                if i in token_changed:
                     if not index.set_document(i, tokens_map[i]):
                         ok = False
                         break
-                else:
-                    # tags/kind/superseded/version only: BM25 content unchanged,
-                    # but keep the token cache current if it was recomputed
-                    self._tokens[i] = tokens_map[i]
         if not ok:
             self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
             return
 
-        self._update_scope_caches(added, changed, [], old_meta, new_meta, tokens_map)
+        self._update_scope_caches(
+            added, changed, [], old_meta, new_meta, tokens_map,
+            token_changed=token_changed,
+        )
         self._row_order = new_order
         self._snapshot = new_meta
         self._data_version = dv
@@ -864,9 +899,14 @@ class LedgerStore:
         old_meta: dict[str, tuple],
         new_meta: dict[str, tuple],
         tokens_map: dict[str, list[str]],
+        token_changed: set[str] | None = None,
     ) -> None:
         """Incrementally update cached scope indexes; drop the ones that need
-        a removal or an out-of-order append (they rebuild lazily on next use)."""
+        a removal or an out-of-order append (they rebuild lazily on next use).
+
+        ``token_changed``: ids whose BM25 tokens actually changed; ``None``
+        means "every changed id may have changed tokens" (safe conservative
+        default, used on the full-rebuild/delete path)."""
         for key in list(self._scope_cache):
             idx = self._scope_cache[key]
             tags_key, kinds_key = key
@@ -904,7 +944,7 @@ class LedgerStore:
                     continue
                 toks = tokens_map.get(cid)
                 if old_in:
-                    if old_meta[cid][4] != new_meta[cid][4]:
+                    if token_changed is None or cid in token_changed:
                         if toks is None or not idx.set_document(cid, toks):
                             ok = False
                             break
@@ -933,6 +973,7 @@ class LedgerStore:
         with self._conn_lock:
             rows = self._select_rows()
         rows_map = {m.id: m for m in rows}
+        stored_tokens = self._fetch_tokens(new_order)
         index_fn, _ = retrieval.tokenizers(self._force_branch)
         tokens: dict[str, list[str]] = {}
         prepared: list[tuple[str, list[str]]] = []
@@ -942,15 +983,14 @@ class LedgerStore:
             if mem is None:
                 continue
             meta = new_meta.get(mid)
-            if meta is not None and meta[4] and meta[5] == self._branch:
-                toks = meta[4].split()
+            tok_str, tok_branch = stored_tokens.get(mid, ("", ""))
+            if tok_str and tok_branch == self._branch:
+                toks = tok_str.split()
             else:
                 toks = index_fn(mem.index_text or mem.text)
                 recomputed.append((mid, toks))
                 if meta is not None:
-                    new_meta[mid] = (
-                        meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
-                    )
+                    new_meta[mid] = (meta[0], meta[1], meta[2], meta[3], self._branch)
             tokens[mid] = toks
             prepared.append((mid, toks))
         if recomputed:
@@ -1104,21 +1144,24 @@ class LedgerStore:
             new_meta = {r["id"]: self._meta_key(r) for r in snapshot_rows}
 
             # tokenising is CPU heavy: done outside locks, yielding the GIL
+            tokens_by_id = {
+                r["id"]: (r["tokens"] or "", r["token_branch"] or "")
+                for r in snapshot_rows
+            }
             index_fn, _ = retrieval.tokenizers(self._force_branch)
             tokens: dict[str, list[str]] = {}
             recomputed: list[tuple[str, list[str]]] = []
             last_yield = time.perf_counter()
             for n, mem in enumerate(rows):
                 meta = new_meta[mem.id]
-                if meta[4] and meta[5] == self._branch:
-                    tokens[mem.id] = meta[4].split()
+                tok_str, tok_branch = tokens_by_id.get(mem.id, ("", ""))
+                if tok_str and tok_branch == self._branch:
+                    tokens[mem.id] = tok_str.split()
                 else:
                     toks = index_fn(mem.index_text or mem.text)
                     tokens[mem.id] = toks
                     recomputed.append((mem.id, toks))
-                    new_meta[mem.id] = (
-                        meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
-                    )
+                    new_meta[mem.id] = (meta[0], meta[1], meta[2], meta[3], self._branch)
                     if (n + 1) % 8 == 0 or time.perf_counter() - last_yield >= self.YIELD_INTERVAL_S:
                         _yield_gil()
                         last_yield = time.perf_counter()
