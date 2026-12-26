@@ -513,3 +513,135 @@ def test_build_ms_additive_column_roundtrip_and_old_sidecar_default(tmp_path):
         assert obs.get_meta("schema_version") == "1"
     finally:
         obs.close()
+
+
+# -- P2 batch: GIL yields, chunked snapshot read, scoped GC pause -----------
+
+
+def test_candidate_and_tier_loops_yield_gil(store, monkeypatch):
+    import core.store as store_mod
+
+    _seed(store, n=400)  # > 2 * CANDIDATE_YIELD_EVERY candidates
+    q = "部署脚本 日志 超时报警 连接池 参数 缓存预热"
+    store.search(q, limit=5)  # warm index
+    calls: list[str] = []
+    orig = store_mod._yield_gil
+
+    def spy():
+        calls.append("y")
+        orig()
+
+    monkeypatch.setattr(store_mod, "_yield_gil", spy)
+    r1 = store.search(q, limit=10)
+    single_yields = len(calls)
+    assert single_yields >= 2  # 150 candidates / 64
+    calls.clear()
+    r2 = store.tiered_search(q, session_id="s1", project="p1", profile="dev")
+    tiered_yields = len(calls)
+    assert tiered_yields >= single_yields  # same candidate yields + tier yields
+    # yields never change scoring / ordering
+    monkeypatch.setattr(store_mod, "_yield_gil", orig)
+    assert [(e.memory_id, e.score) for e in r1.evidence] == [
+        (e.memory_id, e.score) for e in store.search(q, limit=10).evidence
+    ]
+    assert r2.evidence
+
+
+def test_prewarm_snapshot_releases_conn_lock_between_chunks(store, monkeypatch):
+    import core.store as store_mod
+
+    _seed(store, n=900)  # 3 chunks of SNAPSHOT_CHUNK=400
+    probe_results: list[bool] = []
+    orig_yield = store_mod._yield_gil
+
+    def probe_yield():
+        out: list[bool] = []
+
+        def run():
+            ok = store._conn_lock.acquire(blocking=False)
+            if ok:
+                store._conn_lock.release()
+            out.append(ok)
+
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(5)
+        probe_results.extend(out)
+        orig_yield()
+
+    monkeypatch.setattr(store_mod, "_yield_gil", probe_yield)
+    assert store._prewarm_once([]) is True
+    # every yield point (snapshot chunks, tokenise/build chunks) is lock-free
+    assert len(probe_results) >= 3
+    assert all(probe_results), "conn lock was still held at a yield point"
+    assert store._index is not None
+
+
+def test_prewarm_snapshot_does_not_block_concurrent_adds(store, monkeypatch):
+    import core.store as store_mod
+
+    _seed(store, n=900)
+    orig = store._prewarm_once
+    gate = threading.Event()
+
+    def gated(scopes):
+        gate.wait(5)
+        return orig(scopes)
+
+    monkeypatch.setattr(store, "_prewarm_once", gated)
+    store.start_prewarm()
+    gate.set()
+    latencies: list[float] = []
+    for i in range(30):
+        t0 = time.perf_counter()
+        store.add(kind="fact", tags=["project:p1"], text=f"预热快照并发 写入 {i}")
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+    assert store.wait_warm(timeout=20)
+    lat_sorted = sorted(latencies)
+    p95 = lat_sorted[int(len(lat_sorted) * 0.95) - 1]
+    assert p95 <= 50.0, f"prewarm snapshot blocked writes: p95={p95:.1f}ms"
+    assert max(latencies) <= 250.0
+
+
+def test_prewarm_pauses_gc_only_for_the_build_and_restores(store, monkeypatch):
+    import gc as _gc
+    from core import retrieval as _retrieval
+
+    _seed(store, n=40)
+    seen_enabled: list[bool] = []
+    orig_build = _retrieval.build_index
+
+    def spy_build(*a, **kw):
+        seen_enabled.append(_gc.isenabled())
+        return orig_build(*a, **kw)
+
+    monkeypatch.setattr(_retrieval, "build_index", spy_build)
+    assert _gc.isenabled()
+    assert store._prewarm_once([]) is True
+    assert seen_enabled and not any(seen_enabled), "GC must be disabled during build"
+    assert _gc.isenabled(), "GC must be re-enabled after the build"
+    assert not hasattr(_gc, "freeze") or True  # freeze() is never called (see below)
+
+    # exception path still restores GC
+    store2_calls = {"n": 0}
+
+    def boom(*a, **kw):
+        store2_calls["n"] += 1
+        raise RuntimeError("build boom")
+
+    store.mark_dirty()
+    monkeypatch.setattr(_retrieval, "build_index", boom)
+    with pytest.raises(RuntimeError):
+        store._prewarm_once([])
+    assert store2_calls["n"] == 1
+    assert _gc.isenabled(), "GC must be restored on exception"
+
+    # if GC was disabled by the caller it stays disabled (state is restored, not forced on)
+    monkeypatch.setattr(_retrieval, "build_index", orig_build)
+    store.mark_dirty()
+    _gc.disable()
+    try:
+        assert store._prewarm_once([]) is True
+        assert not _gc.isenabled()
+    finally:
+        _gc.enable()

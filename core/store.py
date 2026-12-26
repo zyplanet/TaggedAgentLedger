@@ -21,6 +21,7 @@ replacement and keeps the old row's score (the old words are what matched).
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sqlite3
@@ -248,6 +249,16 @@ def _search_locked(method):
             return method(self, *args, **kwargs)
 
     return wrapper
+
+
+def _yield_gil() -> None:
+    """Hand the GIL to waiting threads at a loop boundary (P2).
+
+    A pure-Python scoring / build loop otherwise starves sqlite-using threads
+    (I/O convoy: add/obs writes wait 60-200ms). ``sleep(0)`` is a scheduling
+    yield only — it never changes scoring, ordering, dedup or truncation.
+    """
+    time.sleep(0)
 
 
 def _row_to_memory(row: sqlite3.Row) -> Memory:
@@ -541,7 +552,10 @@ class LedgerStore:
 
     # -- index maintenance (P0-1/P0-2/P0-3) --------------------------------
 
-    PREWARM_CHUNK = 16  # docs per GIL yield in the prewarm thread
+    PREWARM_CHUNK = 8  # docs per GIL yield in the prewarm thread
+    YIELD_INTERVAL_S = 0.01  # time-based yield cap (large rows: count alone is not enough)
+    CANDIDATE_YIELD_EVERY = 64  # candidate-loop yield cadence (search path)
+    SNAPSHOT_CHUNK = 400  # rows per connection-lock hold in the prewarm snapshot
 
     def _meta_rows(self) -> list[sqlite3.Row]:
         return self.conn.execute(
@@ -964,6 +978,13 @@ class LedgerStore:
     ) -> None:
         """Start the single-flight background index prewarm (daemon thread).
 
+        Caller contract (P2, designer ruling): pass EVERY scope the upcoming
+        ``tiered_search`` calls will use (provider does: session/project/
+        profile). Only the scopes passed here (plus currently cached scope
+        keys) are prewarmed; a scope first searched without being prewarmed is
+        still built lazily on the request thread (P2 backlog: move that into
+        prepare/warm_wait too).
+
         The worker snapshots SQLite, builds the global index (and the requested
         scope caches) in chunks with vendor ``add_document`` yielding the GIL
         between chunks *without holding ``self._lock``*, then installs the
@@ -1021,17 +1042,43 @@ class LedgerStore:
     def _prewarm_once(
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
     ) -> bool:
+        """Build a fresh snapshot on the worker thread.
+
+        P2: (1) the row snapshot is read in ``SNAPSHOT_CHUNK``-sized rowid chunks
+        with the connection lock released between chunks (was one 127-212ms
+        hold over 4k rows) and the snapshot is validated against
+        ``data_version``/``_write_gen`` before install; (2) GC is paused only
+        for this build (``collect -> disable -> ... -> finally enable + collect``)
+        so gen2 collections never stall the gateway; ``gc.freeze()`` is never
+        used (it would pin existing cycles into the permanent generation).
+        """
         with self._search_lock:
             with self._conn_lock:
                 if self._index is not None and not self._dirty:
                     return True
                 dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
                 gen = self._write_gen
-                meta_rows = self._meta_rows()
-                rows = self._select_rows()
-                # P2: rebuild every scope that currently has a cached index too,
-                # so a full rebuild never leaves the request thread to redo one
+                # capture cached scope keys under the search lock; the row
+                # read itself happens outside both locks, chunk by chunk
                 cached_keys = [k for k in self._scope_cache if k != (None, None)]
+
+        last_rowid = 0
+        snapshot_rows: list[sqlite3.Row] = []
+        rows: list[Memory] = []
+        while True:
+            with self._conn_lock:
+                chunk = self.conn.execute(
+                    f"SELECT {_MEMORY_COLS}, token_branch, rowid AS _rid FROM memories"
+                    " WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                    (last_rowid, self.SNAPSHOT_CHUNK),
+                ).fetchall()
+            if not chunk:
+                break
+            last_rowid = int(chunk[-1]["_rid"])
+            snapshot_rows.extend(chunk)
+            rows.extend(_row_to_memory(r) for r in chunk)
+            _yield_gil()  # let writers take the connection lock between chunks
+
         all_scope_keys: list[tuple] = []
         seen_keys: set[tuple] = set()
         for tags, kinds in list(scopes):
@@ -1047,78 +1094,92 @@ class LedgerStore:
             if key not in seen_keys:
                 seen_keys.add(key)
                 all_scope_keys.append(key)
-        new_order = [r["id"] for r in meta_rows]
-        new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
 
-        # tokenising is CPU heavy: do it WITHOUT holding either lock
-        index_fn, _ = retrieval.tokenizers(self._force_branch)
-        tokens: dict[str, list[str]] = {}
-        recomputed: list[tuple[str, list[str]]] = []
-        for n, mem in enumerate(rows):
-            meta = new_meta[mem.id]
-            if meta[4] and meta[5] == self._branch:
-                tokens[mem.id] = meta[4].split()
-            else:
-                toks = index_fn(mem.index_text or mem.text)
-                tokens[mem.id] = toks
-                recomputed.append((mem.id, toks))
-                new_meta[mem.id] = (
-                    meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
-                )
-                if (n + 1) % 64 == 0:
-                    time.sleep(0)  # keep the gateway liveness heartbeat alive
-        if recomputed:
-            self._persist_tokens(recomputed)
-        rows_map = {m.id: m for m in rows}
+        gc_was_enabled = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            new_order = [r["id"] for r in snapshot_rows]
+            new_meta = {r["id"]: self._meta_key(r) for r in snapshot_rows}
 
-        # chunked private builds: lock NOT held, GIL yielded between chunks
-        def _build(members: list[str]) -> object:
-            idx = retrieval.build_index([], force_branch=self._force_branch)
-            for n, mid in enumerate(members):
-                idx.add_document(mid, tokens[mid])
-                if (n + 1) % self.PREWARM_CHUNK == 0:
-                    time.sleep(0)
-            return idx
+            # tokenising is CPU heavy: done outside locks, yielding the GIL
+            index_fn, _ = retrieval.tokenizers(self._force_branch)
+            tokens: dict[str, list[str]] = {}
+            recomputed: list[tuple[str, list[str]]] = []
+            last_yield = time.perf_counter()
+            for n, mem in enumerate(rows):
+                meta = new_meta[mem.id]
+                if meta[4] and meta[5] == self._branch:
+                    tokens[mem.id] = meta[4].split()
+                else:
+                    toks = index_fn(mem.index_text or mem.text)
+                    tokens[mem.id] = toks
+                    recomputed.append((mem.id, toks))
+                    new_meta[mem.id] = (
+                        meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
+                    )
+                    if (n + 1) % 8 == 0 or time.perf_counter() - last_yield >= self.YIELD_INTERVAL_S:
+                        _yield_gil()
+                        last_yield = time.perf_counter()
+            if recomputed:
+                self._persist_tokens(recomputed)
+            rows_map = {m.id: m for m in rows}
 
-        index = _build(list(new_order))
-        built: dict[tuple, object] = {}
-        for key in all_scope_keys:
-            members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
-            built[key] = _build(members)
+            # chunked private builds: no lock held, GIL yielded between chunks
+            def _build(members: list[str]) -> object:
+                idx = retrieval.build_index([], force_branch=self._force_branch)
+                last_y = time.perf_counter()
+                for n, mid in enumerate(members):
+                    idx.add_document(mid, tokens[mid])
+                    if (n + 1) % self.PREWARM_CHUNK == 0 or time.perf_counter() - last_y >= self.YIELD_INTERVAL_S:
+                        _yield_gil()
+                        last_y = time.perf_counter()
+                return idx
 
-        with self._search_lock:
-            with self._conn_lock:
-                dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                gen2 = self._write_gen
-                dirty = self._dirty
-                already = self._index is not None and not dirty
-            if dv2 != dv or gen2 != gen:
-                return False  # DB moved while building: drop and retry
-            if already:
-                return True  # someone else already synced
-            old_meta = self._snapshot
-            old_order = self._row_order
-            if old_meta is None:
-                self._scope_cache.clear()
-            else:
-                info = self._classify(new_order, new_meta, old_meta, old_order)
-                if info["branch_switch"] or not info["order_ok"]:
+            index = _build(list(new_order))
+            built: dict[tuple, object] = {}
+            for key in all_scope_keys:
+                members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
+                built[key] = _build(members)
+
+            with self._search_lock:
+                with self._conn_lock:
+                    dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                    gen2 = self._write_gen
+                    dirty = self._dirty
+                    already = self._index is not None and not dirty
+                if dv2 != dv or gen2 != gen:
+                    return False  # DB moved while building: drop and retry
+                if already:
+                    return True  # someone else already synced
+                old_meta = self._snapshot
+                old_order = self._row_order
+                if old_meta is None:
                     self._scope_cache.clear()
                 else:
-                    self._update_scope_caches(
-                        info["added"], info["changed"], info["removed"],
-                        old_meta, new_meta, tokens,
-                    )
-            self._rows = rows_map
-            self._tokens = tokens
-            self._index = index
-            self._row_order = new_order
-            self._snapshot = new_meta
-            self._data_version = dv
-            self._dirty = False
-            for key, idx in built.items():
-                self._scope_cache[key] = idx
-            return True
+                    info = self._classify(new_order, new_meta, old_meta, old_order)
+                    if info["branch_switch"] or not info["order_ok"]:
+                        self._scope_cache.clear()
+                    else:
+                        self._update_scope_caches(
+                            info["added"], info["changed"], info["removed"],
+                            old_meta, new_meta, tokens,
+                        )
+                self._rows = rows_map
+                self._tokens = tokens
+                self._index = index
+                self._row_order = new_order
+                self._snapshot = new_meta
+                self._data_version = dv
+                self._dirty = False
+                for key, idx in built.items():
+                    self._scope_cache[key] = idx
+                return True
+        finally:
+            # restore GC only for the scope of this build; even on exception
+            if gc_was_enabled:
+                gc.enable()
+            gc.collect()
 
     def _index_for(
         self,
@@ -1243,7 +1304,14 @@ class LedgerStore:
         kind_set = set(kinds) if kinds is not None else None
         seen: set[str] = set()
         collected: list[Evidence] = []
-        for mid, score in raw:
+        last_yield = time.perf_counter()
+        for _n, (mid, score) in enumerate(raw):
+            if _n and (
+                _n % self.CANDIDATE_YIELD_EVERY == 0
+                or time.perf_counter() - last_yield >= self.YIELD_INTERVAL_S
+            ):
+                _yield_gil()  # P2: keep sqlite-using threads alive during scoring
+                last_yield = time.perf_counter()
             if deadline_at is not None and time.perf_counter() >= deadline_at:
                 result.deadline_hit = True
                 break
@@ -1483,6 +1551,7 @@ class LedgerStore:
         traces: list[TierTrace] = []
         leftover = 0
         for (name, scope_tags), base_budget in zip(tiers, budgets, strict=True):
+            _yield_gil()  # P2: yield between tiers
             tier_started = time.perf_counter()
             if deadline_at is not None and tier_started >= deadline_at:
                 # Deadline hit before this tier starts: zero-value trace, unspent
