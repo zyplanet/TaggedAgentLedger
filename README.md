@@ -244,6 +244,7 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 事件级 `candidates` 是 admit 前口径（各层 `kept` 之和），`tiers_json[].candidates` 是各层 search 在 `limit` 内的原始命中数——同名不同含义；`tiers_json[].budget_cut` 在 admit 循环内计数。
 - 折叠重组（C2）：`on_pre_compress` 只产 carry text（`## ledger carry (pre-compression)`，最多 20 条已锚定 active 行，模板 `{carrier_line} (ledger:{memory_id} v{version})`），不再重注入、不清台账；失效与可重注入资格在折叠后下一次 `sync_turn(messages=…)`（transcript 里必须带 `_compressed_summary` 消息）结算：carrier 已从存活 transcript 消失的条目标 `released_at`（行保留、可重注入）并计 `carried_n`/`gone_n`，unbound 行只在非摘要消息里按 `carrier_line` 补绑（多条命中取最新），找不到则释放。已释放行不再计入“本 session 已注入”。
 - 会话轮换（压缩后新 session）：`on_session_switch(reason="compression")` 只把 active 的注入台账行搬到新 session（`recall_event.session_id` 不跟着搬，已释放行留在旧 session 作历史）；因此全窗口 join 对账只在同一 `session_id` 内成立，跨轮换的会话按 `memory_id` 对。轮换后迁移来的行按上述折叠语义结算，允许重新注入。
+- carrier 对账观测入口只有 `memory_stats["carrier"]`：`alive_n/carried_n/gone_n/unbound_n/carried_unknown_n/released_n` 是进程/会话内累计，随会话轮换或进程重启归零；`ledger_active_n` 是主库实时在册数。它不进 obs CLI（`health`/`advice` 读 sidecar 的 14 天窗口，口径不含主库台账状态）。
 - `injection_ledger` 的 `carrier_line`/`released_at` 是增量列；旧库首次打开时惰性 `ALTER`，旧行 `released_at IS NULL`（active）、`carrier_line` NULL（无字节可判，按 gone 计 `carried_unknown_n`）。已在加 CHECK 之前迁移过的旧 sidecar 的 `channel` 列没有 CHECK 约束，非法值靠写入侧保证。
 - 主库 `ledger.db` 与 `ledger_obs.db` 都是 `journal_mode=WAL` + `synchronous=NORMAL`：断电最多丢最近一批提交、不损一致性；台账侧后果是同一条记忆可能重复注入一次，下一轮自愈。
 
