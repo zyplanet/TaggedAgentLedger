@@ -381,6 +381,9 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         state: ServiceState = self.server.state  # type: ignore[attr-defined]
         state.enter_request()
         try:
+            if self.path.split("?", 1)[0].startswith("/v2"):
+                self._error(400, "unsupported_version", "server speaks protocol v1; /v2 is not supported")
+                return
             if self.path.split("?", 1)[0].rstrip("/") == "/v1/health":
                 self._send(200, {"id": "", "ok": True, "result": state.health_payload()})
                 return
@@ -401,6 +404,9 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             return
         state: ServiceState = self.server.state  # type: ignore[attr-defined]
         path = self.path.split("?", 1)[0]
+        if path.startswith("/v2"):
+            self._error(400, "unsupported_version", "server speaks protocol v1; /v2 is not supported")
+            return
         if not path.startswith("/v1/"):
             self._error(404, "unknown_method", f"unknown path {path!r}")
             return
