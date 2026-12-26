@@ -42,12 +42,19 @@ WORD_BACKOFF_CHARS = 40
 # memory_search tool query limit (separate from the prefetch constant above;
 # the tool only truncates, it never strips role headers or code blocks).
 MAX_TOOL_QUERY_CHARS = 2000
+# V1 entry guard: the raw prefetch query is capped BEFORE any regex/clean work
+# (64KB chars; keep the tail -- the last user turn lives at the end).
+MAX_RAW_QUERY_CHARS = 65536
 
 FLAG_LAST_USER = "last_user"
 FLAG_CODE_BLOCK = "code_block"
 FLAG_TRUNCATED = "truncated"
-# Frozen order of query_used_flags values.
-QUERY_USED_FLAG_ORDER = (FLAG_LAST_USER, FLAG_CODE_BLOCK, FLAG_TRUNCATED)
+FLAG_RAW_TRUNCATED = "raw_truncated"
+# Frozen order of query_used_flags values (raw_truncated appended last so the
+# existing three keep their relative order).
+QUERY_USED_FLAG_ORDER = (
+    FLAG_LAST_USER, FLAG_CODE_BLOCK, FLAG_TRUNCATED, FLAG_RAW_TRUNCATED,
+)
 
 _ROLE_HEADER = re.compile(
     r"^\s{0,3}(?:#{1,6}\s*)?(?:\[)?"
@@ -232,6 +239,11 @@ def clean_prefetch_query(raw: str | None) -> CleanedQuery:
     if not raw_text.strip():
         return CleanedQuery(text="", raw_len=raw_len, used_len=0, flags=())
     flags: set[str] = set()
+    if raw_len > MAX_RAW_QUERY_CHARS:
+        # V1: bound the raw input before the regex/clean passes; the tail is
+        # kept because the last user turn sits at the end of a transcript.
+        raw_text = raw_text[-MAX_RAW_QUERY_CHARS:]
+        flags.add(FLAG_RAW_TRUNCATED)
     text = raw_text
     while True:
         nxt = _clean_once(text, flags)
@@ -246,9 +258,11 @@ __all__ = [
     "CleanedQuery",
     "FLAG_CODE_BLOCK",
     "FLAG_LAST_USER",
+    "FLAG_RAW_TRUNCATED",
     "FLAG_TRUNCATED",
     "HEAD_CHARS",
     "MAX_PREFETCH_QUERY_CHARS",
+    "MAX_RAW_QUERY_CHARS",
     "MAX_TOOL_QUERY_CHARS",
     "QUERY_USED_FLAG_ORDER",
     "TAIL_CHARS",

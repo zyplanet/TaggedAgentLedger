@@ -270,6 +270,8 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 遇到未知的更高 `schema_version` 的 sidecar：只读降级（不写、不迁移）；缺必需列且不在白名单：明确报 `stale obs schema: missing …; delete <path>`，不静默丢事件。
 - 加列迁移只补列、不改已有行：旧行的取值与统计口径保持不变。
 - 投递段两列 `delivered_at TEXT`（NULL = 未投递/未观察）、`channel TEXT NOT NULL DEFAULT 'recall'` 同属增量列；`obs_meta.delivery_epoch_id` 在首次建库或升级后首次打开时写一次（旧行 `id <= epoch` 视为投递状态未观察），之后不再刷新。
+- 入口校验（V1 批次，2026-12-27）：prefetch/queue_prefetch 原始 query 超 `MAX_RAW_QUERY_CHARS=65536` 先截尾并置 `query_used_flags` 末位 `raw_truncated`（不改前三 flag 相对顺序）；`memory_search` 工具参数：args JSON ≤256KB（超限返回 error 字符串）、`tags` ≤64×128 字、`kind` ≤32、id ≤128；`memory_add` tags 同上限；`sync_turn` 改为截断+warning（user/assistant 各 ≤100k、`messages` 取最后 200 条且 ≤200k 字、turn 文本 ≤100k，不再整条丢弃）；`on_memory_write` content/previous ≤100k 截断+warning；`memory_duplicates` 结果分组 ≤200 并返回 `count/returned/truncated`；`memory_decay` `factor∈(0,1]`/`floor∈[0,1)`/`max_fraction∈(0,1]` 越界回退/clamp + `config_warning`；`anchor_carrier` ids ≤1000 且每 id ≤128、carrier ≤128；`_scope_cache` 加 LRU（`MAX_SCOPE_CACHE=16`，最旧淘汰）。
+- obs 归因列 `phase_json TEXT NOT NULL DEFAULT ''`（additive，schema_version 仍 1）：冻结 6 键 `prepare_ms/lock_wait_ms/tiers_ms/other_ms/sync(clean|incremental|full)/dirty(none|local|external|both)`，`other_ms=duration_ms−build_ms−prepare_ms−lock_wait_ms−tiers_ms`；`tiers_json` 单行 ≤8KB（超限从尾部裁 `matched_ids`）。
 - 清洗与截止时间四列 `query_used_trim TEXT NOT NULL DEFAULT ''`、`query_used_len INTEGER NOT NULL DEFAULT 0`、`query_used_flags TEXT NOT NULL DEFAULT ''`、`deadline_hit INTEGER NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1）；旧行读作 `''/0/''/0`（等价于 `query_trim`/`query_len`、未观察），旧 CLI 按列名读取不受新列影响。
 - 索引构建耗时列 `build_ms REAL NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1），旧行读作 `0`（未记录）。
 

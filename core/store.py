@@ -362,6 +362,7 @@ class LedgerStore:
         self._scope_cache: dict[
             tuple[tuple[str, ...] | None, tuple[str, ...] | None], object
         ] = {}
+        self._scope_cache_order: list[tuple] = []  # LRU: oldest first
         self._data_version: int | None = None
         self._dirty = True
         # P0-2: in-memory row snapshot (id -> (kind, tags, superseded_by,
@@ -370,6 +371,14 @@ class LedgerStore:
         self._snapshot: dict[str, tuple] | None = None
         self._row_order: list[str] = []
         self._write_gen = 0
+        # P1-cheap / phase attribution: write-generation seen at the last sync
+        # and what the last sync did (clean | incremental | full) for the
+        # origin of the dirt (none | local | external | both).
+        self._synced_gen = 0
+        self._last_sync_kind = "clean"
+        self._last_dirty_kind = "none"
+        # V1: requested prewarm scope keys (union across start_prewarm calls)
+        self._warm_scope_keys: set[tuple] = set()
         # P0-3: background single-flight prewarm state.
         self._warming = False
         self._warm_done: threading.Event | None = None
@@ -554,6 +563,7 @@ class LedgerStore:
 
     PREWARM_CHUNK = 8  # docs per GIL yield in the prewarm thread
     YIELD_INTERVAL_S = 0.01  # time-based yield cap (large rows: count alone is not enough)
+    MAX_SCOPE_CACHE = 16  # V1: LRU cap on cached scope BM25 indexes
     CANDIDATE_YIELD_EVERY = 64  # candidate-loop yield cadence (search path)
     SNAPSHOT_CHUNK = 400  # rows per connection-lock hold in the prewarm snapshot
 
@@ -613,6 +623,38 @@ class LedgerStore:
                 yield
         finally:
             self._tls.search_depth = depth
+
+    def _cache_scope(self, key: tuple, index) -> None:
+        """Insert/replace a scope index under the LRU cap (oldest evicted)."""
+        if key in self._scope_cache:
+            self._scope_cache[key] = index
+            if key in self._scope_cache_order:
+                self._scope_cache_order.remove(key)
+            self._scope_cache_order.append(key)
+            return
+        while len(self._scope_cache) >= self.MAX_SCOPE_CACHE:
+            oldest = (
+                self._scope_cache_order.pop(0)
+                if self._scope_cache_order
+                else next(iter(self._scope_cache))
+            )
+            self._scope_cache.pop(oldest, None)
+        self._scope_cache[key] = index
+        self._scope_cache_order.append(key)
+
+    def _touch_scope(self, key: tuple) -> None:
+        if key in self._scope_cache_order:
+            self._scope_cache_order.remove(key)
+            self._scope_cache_order.append(key)
+
+    def _drop_scope(self, key: tuple) -> None:
+        self._scope_cache.pop(key, None)
+        if key in self._scope_cache_order:
+            self._scope_cache_order.remove(key)
+
+    def _clear_scopes(self) -> None:
+        self._scope_cache.clear()
+        self._scope_cache_order.clear()
 
     def _classify(self, new_order, new_meta, old_meta, old_order) -> dict:
         """Classify the delta between the snapshot and the current DB rows."""
@@ -717,6 +759,9 @@ class LedgerStore:
             with self._conn_lock:
                 dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
                 if self._index is not None and not self._dirty and dv == self._data_version:
+                    # leave _last_sync_kind/_last_dirty_kind as the last real
+                    # sync outcome so a multi-tier call still reports why it
+                    # had to sync on the first tier
                     return 0.0
                 t0 = time.perf_counter()
                 meta_rows = self._meta_rows()
@@ -807,6 +852,14 @@ class LedgerStore:
         new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
         old_meta = self._snapshot
         old_order = self._row_order
+        local_dirty = self._write_gen != self._synced_gen
+        external_dirty = self._data_version is not None and dv != self._data_version
+        self._last_dirty_kind = (
+            "both" if local_dirty and external_dirty
+            else "local" if local_dirty
+            else "external" if external_dirty
+            else "none"
+        )
         if self._index is None or old_meta is None:
             self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
             return
@@ -820,6 +873,8 @@ class LedgerStore:
             # flag only: the memories snapshot is unchanged.
             self._data_version = dv
             self._dirty = False
+            self._last_sync_kind = "clean"
+            self._synced_gen = self._write_gen
             return
         if info["branch_switch"]:
             self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
@@ -890,6 +945,8 @@ class LedgerStore:
         self._snapshot = new_meta
         self._data_version = dv
         self._dirty = False
+        self._last_sync_kind = "incremental"
+        self._synced_gen = self._write_gen
 
     def _update_scope_caches(
         self,
@@ -924,7 +981,7 @@ class LedgerStore:
                         drop = True
                         break
             if drop:
-                del self._scope_cache[key]
+                self._drop_scope(key)
                 continue
             ok = True
             for aid in added:
@@ -935,7 +992,7 @@ class LedgerStore:
                     ok = False
                     break
             if not ok:
-                del self._scope_cache[key]
+                self._drop_scope(key)
                 continue
             for cid in changed:
                 old_in = self._meta_in_scope(old_meta[cid], tags_key, kinds_key)
@@ -956,7 +1013,7 @@ class LedgerStore:
                         ok = False
                         break
             if not ok:
-                del self._scope_cache[key]
+                self._drop_scope(key)
 
     def _full_rebuild(
         self,
@@ -1002,8 +1059,10 @@ class LedgerStore:
         self._snapshot = new_meta
         self._data_version = dv
         self._dirty = False
+        self._last_sync_kind = "full"
+        self._synced_gen = self._write_gen
         if clear_scopes:
-            self._scope_cache.clear()
+            self._clear_scopes()
         elif scope_ops is not None:
             added, changed, removed, old_meta, _old2 = scope_ops
             self._update_scope_caches(
@@ -1199,11 +1258,11 @@ class LedgerStore:
                 old_meta = self._snapshot
                 old_order = self._row_order
                 if old_meta is None:
-                    self._scope_cache.clear()
+                    self._clear_scopes()
                 else:
                     info = self._classify(new_order, new_meta, old_meta, old_order)
                     if info["branch_switch"] or not info["order_ok"]:
-                        self._scope_cache.clear()
+                        self._clear_scopes()
                     else:
                         self._update_scope_caches(
                             info["added"], info["changed"], info["removed"],
@@ -1216,8 +1275,9 @@ class LedgerStore:
                 self._snapshot = new_meta
                 self._data_version = dv
                 self._dirty = False
+                self._synced_gen = self._write_gen
                 for key, idx in built.items():
-                    self._scope_cache[key] = idx
+                    self._cache_scope(key, idx)
                 return True
         finally:
             # restore GC only for the scope of this build; even on exception.
@@ -1247,6 +1307,7 @@ class LedgerStore:
         with self._search_lock:
             cached = self._scope_cache.get(key)
             if cached is not None:
+                self._touch_scope(key)
                 return cached
             t0 = time.perf_counter()
             tag_set = set(norm_tags) if norm_tags is not None else None
@@ -1267,7 +1328,7 @@ class LedgerStore:
                     self._tokens[mid] = toks
                 prepared.append((mid, toks))
             index = retrieval.build_index(prepared, force_branch=self._force_branch)
-            self._scope_cache[key] = index
+            self._cache_scope(key, index)
             if build_sink is not None:
                 build_sink.append((time.perf_counter() - t0) * 1000.0)
             return index
@@ -1543,18 +1604,30 @@ class LedgerStore:
         # and before the deadline clock exists. If the budget elapses (jieba
         # branch) return the degraded result instead of starting a competing
         # synchronous full build in the request thread.
+        prep_started = time.perf_counter()
         if not self.prepare(warm_wait_ms):
+            prepare_ms = round((time.perf_counter() - prep_started) * 1000.0, 3)
+            duration = round((time.perf_counter() - started) * 1000.0, 3)
             return TieredResult(
                 query=query,
                 evidence=[],
                 tiers=self._zero_tier_traces(tiers, budgets, carry_over),
                 corpus_missing=(),
-                duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                duration_ms=duration,
                 deadline_hit=True,
                 build_ms=0.0,
+                phase={
+                    "prepare_ms": prepare_ms,
+                    "lock_wait_ms": 0.0,
+                    "tiers_ms": 0.0,
+                    "other_ms": round(max(0.0, duration - prepare_ms), 3),
+                    "sync": "clean",
+                    "dirty": "none",
+                },
             )
+        prepare_ms = round((time.perf_counter() - prep_started) * 1000.0, 3)
         with self._search_section():
-            return self._tiered_search_run(
+            result = self._tiered_search_run(
                 query,
                 tiers=tiers,
                 budgets=budgets,
@@ -1566,6 +1639,31 @@ class LedgerStore:
                 min_coverage=min_coverage,
                 started=started,
             )
+        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=0.0)
+
+    def _finish_phase(self, res: TieredResult, *, prepare_ms: float, lock_wait_ms: float) -> TieredResult:
+        """Attach the frozen phase attribution (phase_json keys)."""
+        pm = round(float(prepare_ms), 3)
+        lm = round(float(lock_wait_ms), 3)
+        tiers_ms = round(sum(float(t.duration_ms or 0.0) for t in res.tiers), 3)
+        sync = self._last_sync_kind if res.build_ms > 0 else "clean"
+        dirty = self._last_dirty_kind if res.build_ms > 0 else "none"
+        if sync not in ("clean", "incremental", "full"):
+            sync = "clean"
+        if dirty not in ("none", "local", "external", "both"):
+            dirty = "none"
+        other = round(
+            max(0.0, float(res.duration_ms) - float(res.build_ms) - pm - lm - tiers_ms), 3
+        )
+        res.phase = {
+            "prepare_ms": pm,
+            "lock_wait_ms": lm,
+            "tiers_ms": tiers_ms,
+            "other_ms": other,
+            "sync": sync,
+            "dirty": dirty,
+        }
+        return res
 
     def _tiered_search_run(
         self,
