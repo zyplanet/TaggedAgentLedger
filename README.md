@@ -240,6 +240,8 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - `why-memory` / `why-query` 逐事件回放只在 raw 窗口（14 天）内可用；更早只能看 `obs_daily` 汇总。
 - `query_terms` 只作粗量纲（去重 token 数，未做 fuzzy 展开），不与 coverage 分母比较。
 - 极少数情况下 WAL 自动 checkpoint 会让单次观测写入偶发到几十毫秒（在锁外、可接受）；报告不承诺 p99。
+- 事件层的 `channel` 目前恒为 `'recall'`：记忆工具（`memory_search`）的主动查询暂不产生 `recall_event` 行，rollup 只统计 `channel='recall'`。
+- 事件级 `candidates` 是 admit 前口径（各层 `kept` 之和），`tiers_json[].candidates` 是各层 search 在 `limit` 内的原始命中数——同名不同含义；`tiers_json[].budget_cut` 在 admit 循环内计数。
 
 **旧观测库（`ledger_obs.db`）的兼容承诺**（已有 sidecar 的人升级后按这几条兑现）：
 
@@ -248,6 +250,7 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 结构变更分两类：**增量列**（可空或常量 `DEFAULT`）必须登记在 `core/obs/store.py` 的 `ADDITIVE_COLUMNS` 白名单，打开旧库时幂等 `ALTER TABLE ADD COLUMN` 补齐，`schema_version` 不变（仍为 1）；改名 / 改类型 / 改约束 / 删列 / 改语义属**语义变更**，必须升 `schema_version`。
 - 遇到未知的更高 `schema_version` 的 sidecar：只读降级（不写、不迁移）；缺必需列且不在白名单：明确报 `stale obs schema: missing …; delete <path>`，不静默丢事件。
 - 加列迁移只补列、不改已有行：旧行的取值与统计口径保持不变。
+- 投递段两列 `delivered_at TEXT`（NULL = 未投递/未观察）、`channel TEXT NOT NULL DEFAULT 'recall'` 同属增量列；`obs_meta.delivery_epoch_id` 在首次建库或升级后首次打开时写一次（旧行 `id <= epoch` 视为投递状态未观察），之后不再刷新。
 
 ---
 
