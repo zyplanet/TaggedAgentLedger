@@ -1510,7 +1510,8 @@ class LedgerStore:
             kinds = [kinds]
         if tags is not None and isinstance(tags, str):
             tags = [tags]
-        index = self._index_for(tags, kinds)
+        build_sink: list[float] = []
+        index = self._index_for(tags, kinds, build_sink=build_sink)
         # P1-1: the single-scope deadline starts after the index is ready and
         # is checked inside the candidate loop; 0/negative disables it.
         deadline_at = (
@@ -1518,6 +1519,7 @@ class LedgerStore:
         )
         searched = len(index)
         result = SearchResult(query=query, evidence=[], searched=searched)
+        result.build_ms = round(sum(build_sink), 3)
         if not searched:
             return result
         raw = index.search(query, top_k=searched)

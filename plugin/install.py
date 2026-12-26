@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-COPY_DIRS = ("core", "adapter", "vendor")
+COPY_DIRS = ("core", "adapter", "vendor", "service")
 COPY_FILES = ("NOTICE", "README.md")
 
 

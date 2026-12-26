@@ -65,6 +65,9 @@ class SearchResult:
     # P1-1: True when the single-scope deadline cut the candidate loop short
     # (partial results are returned; ``deadline_ms <= 0`` never sets it).
     deadline_hit: bool = False
+    # Additive (designer 2026-12-27): synchronous index build ms in this call
+    # (same meaning as TieredResult.build_ms; 0.0 when the index was ready).
+    build_ms: float = 0.0
 
 
 @dataclass(slots=True)

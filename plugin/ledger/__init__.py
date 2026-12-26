@@ -18,11 +18,12 @@ shadowed by it).
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 # Top-level modules this plugin puts on sys.path / imports from its own tree.
-OWNED_TOP_LEVEL = ("core", "adapter", "brain4agent")
+OWNED_TOP_LEVEL = ("core", "adapter", "brain4agent", "service")
 
 
 def _find_root() -> Path:
@@ -107,6 +108,8 @@ def _package_dir(name: str, root: Path) -> Path:
         return Path("core")
     if name == "adapter":
         return Path("adapter")
+    if name == "service":
+        return Path("service")
     return Path("vendor") / "brain4agent"
 
 
@@ -121,8 +124,16 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from adapter.provider import LedgerProvider  # noqa: E402
+from adapter.service_provider import ServiceLedgerProvider  # noqa: E402
+
+
+def _transport() -> str:
+    return (os.environ.get("LEDGER_TRANSPORT", "inproc") or "inproc").strip().lower()
 
 
 def register(ctx) -> None:
-    """Loader entry point: hand the manager one fresh ``MemoryProvider`` instance."""
-    ctx.register_memory_provider(LedgerProvider())
+    """Loader entry point: one fresh provider; ``LEDGER_TRANSPORT=service`` picks the thin client."""
+    if _transport() == "service":
+        ctx.register_memory_provider(ServiceLedgerProvider())
+    else:
+        ctx.register_memory_provider(LedgerProvider())
