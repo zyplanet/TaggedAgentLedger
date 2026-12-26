@@ -114,9 +114,10 @@ def test_host_chain_anchors_carrier_from_row_id(tmp_path):
         assert out.returncode == 0, f"stdout:\n{out.stdout}\nstderr:\n{out.stderr}"
         payload = json.loads(out.stdout.strip().splitlines()[-1])
         assert payload["carrier"] == "77"
-        assert payload["alive_no_reinject"] is True
-        assert payload["lost_reinjected"] is True
-        assert payload["second_pass_quiet"] is True
+        assert payload["carry_has_mysql"] is True
+        assert payload["released_by_compaction"] is True
+        assert payload["reconcile_idempotent"] is True
+        assert payload["reinjected_after_release"] is True
         assert payload["anchor_rate"] == 1.0, payload["anchor"]
         assert _real_ledger_marker_count("主库使用 MySQL 8，端口 3306，主从延迟上限 2 秒") == before_marker_rows
     finally:

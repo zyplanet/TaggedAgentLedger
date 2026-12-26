@@ -42,7 +42,7 @@ from core.obs.api import ObsRecorder
 from core.obs.model import build_event as _build_obs_event
 from core.paths import backup_paths as _backup_paths
 from core.paths import resolve_db_path
-from core.store import LedgerStore
+from core.store import LedgerStore, budget_cap
 from core.taxonomy import TaxonomyError, build_tags, content_hash, normalize_tag
 
 PROVIDER_LABEL = "ledger"
@@ -54,6 +54,8 @@ MAX_ITEM_CHARS = 200  # D2: display snippet window; stored text/index tokens are
 DEFAULT_MIN_COVERAGE = 0.0  # D1 admission OFF by default (ruling 32); env can turn it on
 ENV_MIN_COVERAGE = "LEDGER_MIN_COVERAGE"
 MAX_PENDING_BATCHES = 8  # FIFO of unanchored recall batches per session
+# C2: at most this many active rows go into the compaction carry text.
+CARRY_MAX_LINES = 20
 ANCHOR_REF_BYTES = 4  # ref=<8 hex chars> in the recall header line
 MAX_MISSING_TERMS = 10
 LEDGER_RETENTION_DAYS = 7
@@ -243,6 +245,13 @@ def _load_search_config() -> tuple[tuple[int, int, int, int], int, int, float, s
     except ValueError:
         per_tier = DEFAULT_PER_TIER_LIMIT
     min_coverage, warning = parse_min_coverage(os.environ.get(ENV_MIN_COVERAGE, ""))
+    if warning is None:
+        cap = budget_cap(budgets, (True, True, True, True), True)
+        if cap > final_limit:
+            warning = (
+                f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
+                f" recall will fail until LEDGER_TIER_BUDGETS / LEDGER_FINAL_LIMIT are fixed"
+            )
     return budgets, final_limit, per_tier, min_coverage, warning
 
 
@@ -284,6 +293,15 @@ class LedgerProvider(MemoryProvider):
             "anchored_batches": 0,
             "rows": 0,
             "anchored_rows": 0,
+        }
+        # C2 reconcile counters (reset with the anchor stats on initialize).
+        self._reconcile_stats: dict[str, int] = {
+            "alive_n": 0,
+            "carried_n": 0,
+            "gone_n": 0,
+            "unbound_n": 0,
+            "carried_unknown_n": 0,
+            "released_n": 0,
         }
         self._memory_write_warning = ""
         self._last_recall: dict[str, Any] | None = None
@@ -369,6 +387,7 @@ class LedgerProvider(MemoryProvider):
             self._prefetch_cache = {}
             self._pending_anchor = {}
             self._anchor_stats = {"batches": 0, "anchored_batches": 0, "rows": 0, "anchored_rows": 0}
+            self._reconcile_stats = {"alive_n": 0, "carried_n": 0, "gone_n": 0, "unbound_n": 0, "carried_unknown_n": 0, "released_n": 0}
             self._last_recall = None
             self._obs_df = {}
             self._obs_df_rows = 0
@@ -398,6 +417,7 @@ class LedgerProvider(MemoryProvider):
             self._prefetch_cache = {}
             self._pending_anchor = {}
             self._anchor_stats = {"batches": 0, "anchored_batches": 0, "rows": 0, "anchored_rows": 0}
+            self._reconcile_stats = {"alive_n": 0, "carried_n": 0, "gone_n": 0, "unbound_n": 0, "carried_unknown_n": 0, "released_n": 0}
             self._last_recall = None
             self._obs_df = {}
             self._obs_df_rows = 0
@@ -410,9 +430,12 @@ class LedgerProvider(MemoryProvider):
         self, new_session_id: str, *, parent_session_id: str = "", reset: bool = False,
         rewound: bool = False, reason: str = "", **kwargs: Any,
     ) -> None:
-        """Rebind per-session state. D8: a compression rotation (``reason="compression"``)
-        also moves the old session's injection-ledger rows to the new session, so the
-        new session does not re-inject everything that was already delivered."""
+        """Rebind per-session state. A compression rotation (``reason="compression"``)
+        moves the old session's *active* injection-ledger rows to the new session
+        (released rows stay behind as history). D13: the move is not a promise of
+        "no re-injection" -- migrated rows have no carrier and are settled on the
+        new transcript's next reconciliation (carrier_line found -> re-bound, not
+        found -> released -> claimable again, so re-injection is allowed)."""
         with self._lock:
             old_sid = self._session_id
             target = new_session_id or ""
@@ -441,6 +464,7 @@ class LedgerProvider(MemoryProvider):
                 # B06: a reset discards every unanchored batch, not only the new sid's
                 self._pending_anchor.clear()
                 self._anchor_stats = {"batches": 0, "anchored_batches": 0, "rows": 0, "anchored_rows": 0}
+                self._reconcile_stats = {"alive_n": 0, "carried_n": 0, "gone_n": 0, "unbound_n": 0, "carried_unknown_n": 0, "released_n": 0}
                 self._last_recall = None
             self._prefetch_cache = {}
 
@@ -530,19 +554,14 @@ class LedgerProvider(MemoryProvider):
             # P1-2: claim atomically (filter + record in one transaction) so two
             # concurrent prefetches of the same session can never both deliver a row.
             claimed = store.claim_injections(
-                sid, [(ev.memory_id, ev.version) for ev in result.evidence]
+                sid,
+                [(ev.memory_id, ev.version) for ev in result.evidence],
+                carrier_lines=line_for,
             )
             by_id = {ev.memory_id: ev for ev in result.evidence}
             selected = [by_id[mid] for mid, _ver, _carrier in claimed if mid in by_id]
             ref = secrets.token_hex(ANCHOR_REF_BYTES)
             text = self._assemble(selected, line_for, result, sid, ref) if selected else ""
-            if selected:
-                with self._lock:
-                    queue = self._pending_anchor.setdefault(sid, [])
-                    queue.append({"ref": ref, "ids": [(ev.memory_id, ev.version) for ev in selected]})
-                    del queue[:-MAX_PENDING_BATCHES]  # keep the newest batches
-                    self._anchor_stats["batches"] += 1
-                    self._anchor_stats["rows"] += len(selected)
         except Exception as exc:  # recall must never break a turn
             err = f"{type(exc).__name__}: {exc}"
             self._remember_recall(sid, query, [], None, error=err)
@@ -552,9 +571,24 @@ class LedgerProvider(MemoryProvider):
         # + claim + assemble); ledger/status bookkeeping is not recall latency.
         elapsed_ms = (_time.perf_counter() - started) * 1000.0
         self._remember_recall(sid, query, selected, result)
-        self._record_obs(
+        row_id = self._record_obs(
             sid, query, selected, result, started, elapsed_ms=elapsed_ms, cached=cached
         )
+        if selected:
+            # The anchor batch carries the obs row id so the delivery segment
+            # (C3) can be stamped when the host actually binds the carrier.
+            with self._lock:
+                queue = self._pending_anchor.setdefault(sid, [])
+                queue.append(
+                    {
+                        "ref": ref,
+                        "ids": [(ev.memory_id, ev.version) for ev in selected],
+                        "event_id": row_id,
+                    }
+                )
+                del queue[:-MAX_PENDING_BATCHES]  # keep the newest batches
+                self._anchor_stats["batches"] += 1
+                self._anchor_stats["rows"] += len(selected)
         return text
 
     def _init_obs(self) -> None:
@@ -592,15 +626,17 @@ class LedgerProvider(MemoryProvider):
         error: str = "",
         cached: bool = False,
         elapsed_ms: float | None = None,
-    ) -> None:
+    ) -> int | None:
         """Write one obs recall event; runs outside ``self._lock`` (design §2.2).
 
         Event is fully built before the write so a builder fault is one
         suppressed counter increment, never a partial row or a raised call.
+        Returns the inserted row id (None when obs is off or the write failed)
+        so the delivery segment can stamp ``delivered_at`` on the same row.
         """
         obs = self._obs
         if obs is None or not obs.enabled:
-            return
+            return None
         try:
             observed = elapsed_ms if elapsed_ms is not None else (_time.perf_counter() - started) * 1000.0
             timings = {
@@ -642,6 +678,8 @@ class LedgerProvider(MemoryProvider):
                     pass
         except Exception as exc:  # fail-open, surfaced through memory_stats.obs
             obs.note_suppressed(f"{type(exc).__name__}: {exc}")
+            return None
+        return row_id
 
     def _observe_turn(self, sid: str, text: str) -> None:
         """lexical_reuse proxy on sync_turn with a bounded df refresh (E4)."""
@@ -705,7 +743,9 @@ class LedgerProvider(MemoryProvider):
                     }
                     for ev in selected
                 ],
-                "candidates": len(result.evidence) if result is not None else 0,
+                "candidates": (
+                    sum(int(t.kept) for t in result.tiers) if result is not None else 0
+                ),
                 "skipped_injected": (
                     (len(result.evidence) - len(selected)) if result is not None else 0
                 ),
@@ -843,6 +883,16 @@ class LedgerProvider(MemoryProvider):
                     )
                 except Exception:
                     continue
+                # C3 deliver segment: the host has stamped the carrier row, so
+                # this recall event's delivery fact can be stamped once (no-op
+                # if the obs row was trimmed by retention).
+                ev_id = entry.get("event_id")
+                obs = self._obs
+                if ev_id is not None and obs is not None:
+                    try:
+                        obs.record_delivery(int(ev_id))
+                    except Exception:
+                        pass
                 used.add(idx)
                 bound += n
                 with self._lock:
@@ -910,6 +960,9 @@ class LedgerProvider(MemoryProvider):
             sid = session_id or self._session_id
             if messages:
                 self._anchor_from_messages(sid, messages)
+                # C2: reconcile only when the transcript carries a compression
+                # summary (the gate itself checks that and is a no-op otherwise).
+                self._reconcile_after_compression(sid, messages)
             text = _turn_text(user_content, assistant_content)
             if not text.strip():
                 return
@@ -1025,65 +1078,125 @@ class LedgerProvider(MemoryProvider):
         return "global"
 
     def on_pre_compress(self, messages: list[dict[str, Any]]) -> str:
-        """Carrier reconciliation: re-inject what the compaction dropped.
+        """Produce the carry text for a compaction (C2): carry-only, no re-injection.
 
-        A ledger row's ``carrier_message_id`` is alive when that id is still among
-        the messages being compressed; rows anchored to a message that is gone are
-        re-injected once. Rows not yet anchored (no carrier id) are left alone.
-
-        Concurrency (audit #4): clearing the stale carrier is a compare-and-set
-        (``clear_carrier_if``), and a superseding replacement is claimed through
-        ``claim_injections`` — two concurrent prefetches/compactions can no
-        longer both deliver the same replacement or overwrite its carrier.
-
-        A lost row that has since been superseded resolves through the store's
-        single resolved exit (``resolve_current``) and re-injects the CURRENT
-        replacement, recorded under the replacement's id/version (ruling 13).
+        Runs ``_anchor_from_messages`` first (it writes carrier ids and the C3
+        ``delivered_at`` stamp -- that is its own job). Then every *active* ledger
+        row of this session that has a carrier, is not a still-pending anchor
+        batch, and carries a ``carrier_line`` becomes one line:
+        ``{carrier_line} (ledger:{memory_id} v{version})``. Ordering: newest
+        ``CARRY_MAX_LINES`` by ``seq`` descending (``injected_at`` is second
+        precision), printed in ascending ``seq``. Never claims, never releases,
+        never injects -- release and re-injection eligibility are settled by
+        ``_reconcile_after_compression`` on the next ``sync_turn(messages=...)``.
         """
         store = self._store
         if store is None or not self._session_id:
             return ""
         self._anchor_from_messages(self._session_id, messages)
-        alive: set[str] = set()
-        for msg in messages or []:
-            if not isinstance(msg, dict):
-                continue
-            if msg.get("_compressed_summary"):
-                continue
-            for key in ("id", "message_id", "rowid", "_row_id"):
-                value = msg.get(key)
-                if value is not None:
-                    alive.add(str(value))
-        rows = store.ledger_rows(self._session_id)
-        lost = [
+        try:
+            rows = store.ledger_rows(self._session_id)
+        except Exception:
+            return ""
+        # Anchored rows only (carrier set): an unbound row has no proof it ever
+        # reached the transcript, so it is not advertised in the carry text.
+        carry = [
             r
             for r in rows
-            if r.get("carrier_message_id") and str(r["carrier_message_id"]) not in alive
+            if r.get("carrier_message_id") is not None and r.get("carrier_line")
         ]
-        if not lost:
+        if not carry:
             return ""
-        lines = ["## ledger recall (restored after compression)"]
-        emitted: set[str] = set()
-        for row in lost:
-            old_id = str(row["memory_id"])
-            # CAS: only the caller that clears this stale carrier proceeds
-            if not store.clear_carrier_if(self._session_id, old_id, str(row["carrier_message_id"])):
-                continue
-            current = store.resolve_current(old_id)
-            if current is None or current.id in emitted:
-                continue  # graveyard / broken chain, or already covered this pass
-            if current.id != old_id:
-                if not store.claim_injections(self._session_id, [(current.id, current.version)]):
-                    continue  # replacement already delivered at this version
-            tier = self._tier_label(current)
+        carry = carry[-CARRY_MAX_LINES:]
+        lines = ["## ledger carry (pre-compression)"]
+        for r in carry:
             lines.append(
-                f"- [{tier}] ({current.kind}) {self._author_label(current, tier)}"
-                f"{hit_window(current.text, '')}"
+                f"{r['carrier_line']} (ledger:{r['memory_id']} v{int(r['content_version'])})"
             )
-            emitted.add(current.id)
-        if len(lines) == 1:
-            return ""
         return "\n".join(lines)
+
+    def _reconcile_after_compression(self, sid: str, messages: Any) -> None:
+        """Settle ledger states against a post-compaction transcript (C2).
+
+        Gate: only runs when ``messages`` carries at least one ``_compressed_summary``
+        row (no folding evidence -> no ledger change). Release-only: the one write
+        besides ``release_injection`` is the unbound branch re-binding a carrier
+        when its ``carrier_line`` is literally found in a surviving non-summary
+        message. Idempotent: released rows are filtered out by ``ledger_rows()``,
+        alive rows are not counted, counters move only on a successful CAS release.
+        Never raises into ``sync_turn``.
+        """
+        if not sid or not messages:
+            return
+        store = self._store
+        if store is None:
+            return
+        try:
+            msgs = [m for m in messages if isinstance(m, dict)]
+            if not any(m.get("_compressed_summary") for m in msgs):
+                return
+            summary_text = "\n".join(
+                message_text(m) for m in msgs if m.get("_compressed_summary")
+            )
+            alive_ids: set[str] = set()
+            live_texts: list[tuple[str | None, str]] = []
+            for m in msgs:
+                if m.get("_compressed_summary"):
+                    continue
+                rid = message_row_id(m)
+                if rid is not None:
+                    alive_ids.add(str(rid))
+                txt = message_text(m)
+                if txt:
+                    live_texts.append((rid, txt))
+            pending_ids: set[str] = set()
+            with self._lock:
+                for entry in self._pending_anchor.get(sid) or []:
+                    pending_ids.update(str(mid) for mid, _ver in entry.get("ids") or [])
+            stats = self._reconcile_stats
+            for row in store.ledger_rows(sid):
+                mid = str(row.get("memory_id") or "")
+                if not mid:
+                    continue
+                carrier = row.get("carrier_message_id")
+                carrier_s = str(carrier) if carrier is not None else None
+                cline = str(row.get("carrier_line") or "")
+                if carrier_s is not None:
+                    if carrier_s in alive_ids:
+                        stats["alive_n"] += 1
+                        continue
+                    if cline and cline in summary_text:
+                        if store.release_injection(sid, mid, carrier_s):
+                            stats["carried_n"] += 1
+                            stats["released_n"] += 1
+                        continue
+                    if not cline:
+                        stats["carried_unknown_n"] += 1
+                    if store.release_injection(sid, mid, carrier_s):
+                        stats["gone_n"] += 1
+                        stats["released_n"] += 1
+                    continue
+                # unbound: claimed but never anchored; a still-pending batch is
+                # waiting for its turn and must not be released.
+                if mid in pending_ids:
+                    continue
+                hit_rid: str | None = None
+                if cline:
+                    for rid, txt in live_texts:
+                        if rid is not None and cline in txt:
+                            hit_rid = rid  # later message = newer row id
+                if hit_rid is not None:
+                    # re-bind only; event_id is unknown here (the batch may be
+                    # gone) so no delivered_at is fabricated.
+                    store.record_injections(
+                        sid, [(mid, int(row.get("content_version") or 0), hit_rid)]
+                    )
+                    continue
+                if store.release_injection(sid, mid, None):
+                    stats["unbound_n"] += 1
+                    stats["released_n"] += 1
+        except Exception:
+            pass
 
     # -- tools ---------------------------------------------------------------
 
@@ -1238,6 +1351,13 @@ class LedgerProvider(MemoryProvider):
         if tool_name == "memory_stats":
             stats = store.stats()
             stats["anchor"] = self._anchor_snapshot()
+            with self._lock:
+                carrier = dict(self._reconcile_stats)
+            try:
+                carrier.update(store.carrier_stats(self._session_id or None))
+            except Exception:
+                pass
+            stats["carrier"] = carrier
             with self._lock:
                 stats["min_coverage"] = self._min_coverage
                 stats["config_warning"] = self._config_warning

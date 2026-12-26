@@ -84,10 +84,15 @@ def test_on_pre_compress_carry_uses_the_same_snippet_window(tmp_path, monkeypatc
     mem = st.add(kind="fact", tags=["project:alpha"], text=long_text)
     p.prefetch("压缩前要记住的口径", session_id="s1")
     p.anchor_carrier([mem.id], "car-1")
-    restored = p.on_pre_compress([{"role": "user", "content": "别的", "_row_id": 9}])
-    assert "压缩前要记住的口径" in restored
-    item_lines = [ln for ln in restored.splitlines() if ln.startswith("- ")]
-    assert item_lines and len(item_lines[0]) <= 200 + 20
+    carry = p.on_pre_compress([{"role": "user", "content": "别的", "_row_id": 9}])
+    # C2: carry text only (no re-injection); carrier_line is the rendered line
+    # truncated to 200 chars plus the `(ledger:<id> v<ver>)` suffix.
+    assert carry.startswith("## ledger carry (pre-compression)")
+    assert "压缩前要记住的口径" in carry
+    item_lines = [ln for ln in carry.splitlines() if ln.startswith("- ")]
+    assert item_lines
+    prefix = item_lines[0].rsplit(" (ledger:", 1)[0]
+    assert len(prefix) <= 200 and item_lines[0].endswith(f"(ledger:{mem.id} v1)")
     p.shutdown()
 
 

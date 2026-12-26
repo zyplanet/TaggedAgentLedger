@@ -55,7 +55,10 @@ DDL = (
       corpus_missing_json TEXT NOT NULL DEFAULT '[]',
       missed_json    TEXT    NOT NULL DEFAULT '[]',
       cold_start     INTEGER NOT NULL DEFAULT 0,
-      origin         TEXT    NOT NULL DEFAULT 'live'
+      origin         TEXT    NOT NULL DEFAULT 'live',
+      delivered_at   TEXT,
+      channel        TEXT    NOT NULL DEFAULT 'recall'
+                     CHECK(channel IN ('recall','tool'))
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rq_day  ON recall_event(day)",
@@ -139,7 +142,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "query_len", "query_terms", "query_lines", "count", "candidates", "skipped_ledger",
         "coverage_min", "coverage_max", "outcome", "error", "duration_ms", "search_ms",
         "search_source", "tiers_json", "items_json", "corpus_missing_json", "missed_json",
-        "cold_start", "origin",
+        "cold_start", "origin", "delivered_at", "channel",
     ),
     "observe_ref": (
         "id", "ts", "day", "session_id", "memory_id", "event_id", "signal", "overlap_n",
@@ -163,7 +166,11 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
 # added rather than rejected as a stale schema. Anything NOT listed here still
 # fails loudly via REQUIRED_COLUMNS / StaleSchemaError.
 ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
-    "recall_event": (("cold_start", "cold_start INTEGER NOT NULL DEFAULT 0"),),
+    "recall_event": (
+        ("cold_start", "cold_start INTEGER NOT NULL DEFAULT 0"),
+        ("delivered_at", "delivered_at TEXT"),
+        ("channel", "channel TEXT NOT NULL DEFAULT 'recall' CHECK(channel IN ('recall','tool'))"),
+    ),
     "obs_daily": (
         ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),
         ("cold_max_ms", "cold_max_ms REAL NOT NULL DEFAULT 0"),
@@ -376,6 +383,15 @@ class ObsStore:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        # C3 delivery epoch: MAX(id) at the moment the columns exist. Fresh
+        # sidecar -> 0 (empty table); upgraded sidecar -> the last pre-upgrade
+        # row, so rows with id <= epoch and delivered_at NULL read as
+        # "unobserved" while later warm-only rows read as "pending". Written
+        # once (INSERT OR IGNORE), never refreshed on later opens.
+        conn.execute(
+            "INSERT OR IGNORE INTO obs_meta(key, value) VALUES ('delivery_epoch_id',"
+            " CAST(COALESCE((SELECT MAX(id) FROM recall_event), 0) AS TEXT))"
+        )
 
     def _migrate_additive(self, conn: sqlite3.Connection) -> None:
         """Idempotently add post-deployment columns (E30-4 migration path)."""
@@ -487,6 +503,27 @@ class ObsStore:
             ),
         )
         return int(cur.lastrowid)
+
+    @_locked
+    def record_delivery(self, event_id: int, *, at: datetime | None = None) -> bool:
+        """C3 deliver segment: stamp ``delivered_at`` on one recall_event row.
+
+        Idempotent (a second call is a no-op: ``AND delivered_at IS NULL``) and a
+        silent no-op when the row was already trimmed by retention (0 rows
+        matched, nothing resurrected). Returns True only when this call stamped
+        the row.
+        """
+        conn = self._connect()
+        if conn is None:
+            raise sqlite3.OperationalError(self._open_error or "obs store unavailable")
+        if self._read_only:
+            raise sqlite3.OperationalError("obs schema is newer than this build")
+        now = at or self._now()
+        cur = conn.execute(
+            "UPDATE recall_event SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL",
+            (_utc_ms(now), int(event_id)),
+        )
+        return int(cur.rowcount or 0) == 1
 
     # -- meta / introspection ----------------------------------------------
 
@@ -709,7 +746,11 @@ class ObsStore:
 
     @_locked
     def raw_events_between(
-        self, day_from: str, day_to: str, origins: tuple[str, ...] | None = None
+        self,
+        day_from: str,
+        day_to: str,
+        origins: tuple[str, ...] | None = None,
+        channel: str | None = None,
     ) -> list[model.RecallEvent]:
         conn = self._connect()
         if conn is None:
@@ -719,6 +760,9 @@ class ObsStore:
         if origins:
             sql += " AND origin IN (" + ",".join("?" for _ in origins) + ")"
             args.extend(origins)
+        if channel is not None:
+            sql += " AND channel = ?"
+            args.append(channel)
         sql += " ORDER BY id"
         return [model.row_to_event(r) for r in conn.execute(sql, args).fetchall()]
 

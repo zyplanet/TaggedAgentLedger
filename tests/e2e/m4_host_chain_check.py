@@ -83,24 +83,58 @@ def main() -> int:
     assert anchor["pending_batches"] == 0, anchor
     anchor_rate = anchor["anchored_rows"] / anchor["rows"]
 
+    # C2: on_pre_compress is carry-only (no re-injection); carrier alive -> carry text
     alive = mm.on_pre_compress([user_msg, {"role": "assistant", "content": "30ms", "_row_id": 78}])
-    assert alive == "", alive[:200]
+    assert alive.startswith("## ledger carry (pre-compression)"), alive[:200]
+    assert "MySQL" in alive, alive[:200]
+    conn = sqlite3.connect(str(db))
+    still_active = conn.execute(
+        "SELECT released_at FROM injection_ledger WHERE session_id = ?", (sid,)
+    ).fetchall()
+    conn.close()
+    assert still_active and all(r[0] is None for r in still_active), still_active
 
-    compressed = mm.on_pre_compress(
-        [{"role": "user", "content": "后来的别的问题", "_row_id": 90}]
-    )
-    assert "MySQL" in compressed, compressed[:200]
+    def _carrier_stats() -> dict:
+        s = json.loads(provider.handle_tool_call("memory_stats", {}, hermes_home=home))
+        return s["carrier"]
 
-    again = mm.on_pre_compress([{"role": "user", "content": "后来的别的问题", "_row_id": 90}])
-    assert again == "", again[:200]
+    # host compacts: the carrier row is gone and the synced transcript carries the summary
+    summary = {"role": "user", "content": "摘要：上一轮对话已折叠", "_compressed_summary": True,
+               "_row_id": 90}
+    mm.sync_all("后来的别的问题", "好的", session_id=sid, messages=[summary])
+    assert mm.flush_pending(timeout=15) is True
+    cs1 = _carrier_stats()
+    assert cs1["released_n"] == 1 and cs1["gone_n"] == 1, cs1
+    conn = sqlite3.connect(str(db))
+    active_rows = conn.execute(
+        "SELECT COUNT(*) FROM injection_ledger WHERE session_id = ? AND released_at IS NULL",
+        (sid,),
+    ).fetchone()[0]
+    released_rows = conn.execute(
+        "SELECT COUNT(*) FROM injection_ledger WHERE session_id = ? AND released_at IS NOT NULL",
+        (sid,),
+    ).fetchone()[0]
+    conn.close()
+    assert active_rows == 0 and released_rows == 1, (active_rows, released_rows)
+
+    # same summary again (it stays on the transcript) -> idempotent, nothing re-released
+    mm.sync_all("再问一个问题", "好的", session_id=sid, messages=[summary])
+    assert mm.flush_pending(timeout=15) is True
+    cs2 = _carrier_stats()
+    assert cs2["released_n"] == cs1["released_n"] == 1, (cs1, cs2)
+
+    # released row no longer blocks a claim -> the next prefetch re-injects it
+    again = mm.prefetch_all(query, session_id=sid)
+    reinjected = "MySQL" in again
 
     mm.shutdown_all()
     print(json.dumps({
         "carrier": carrier[0][0],
         "injected_count": provider.recall_status().count if provider.recall_status() else None,
-        "alive_no_reinject": alive == "",
-        "lost_reinjected": "MySQL" in compressed,
-        "second_pass_quiet": again == "",
+        "carry_has_mysql": "MySQL" in alive,
+        "released_by_compaction": cs1["released_n"] == 1,
+        "reconcile_idempotent": cs2["released_n"] == cs1["released_n"],
+        "reinjected_after_release": reinjected,
         "anchor_rate": anchor_rate,
         "anchor": anchor,
     }, ensure_ascii=False))

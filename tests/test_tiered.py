@@ -1,5 +1,7 @@
 """Four-tier search: per-tier gold, budget carry-over, cross-tier dedupe, order."""
 
+import pytest
+
 from core.store import LedgerStore
 
 
@@ -76,22 +78,43 @@ def test_cross_tier_dedupe_by_matched_id(store):
     assert res.tiers[1].dropped_duplicate == 1
 
 
-def test_final_limit_truncates_and_tier_order_is_priority(store):
+def test_final_limit_guard_rejects_overflow_and_default_config_fills_to_cap(store):
     for i in range(4):
         store.add(kind="fact", tags=["session:s1"], text=f"会话层 TPOT 预算 {i}")
     for i in range(4):
         store.add(kind="fact", tags=["project:alpha"], text=f"项目层 TPOT 预算 {i}")
+    for i in range(4):
+        store.add(kind="fact", tags=["profile:dev"], text=f"档案层 TPOT 预算 {i}")
+    for i in range(4):
+        store.add(kind="fact", tags=["topic:g"], text=f"全局层 TPOT 预算 {i}")
+    # Appendix A: a reachable budget sum above final_limit is refused, and the
+    # message carries both numbers (old contract: silent truncation).
+    with pytest.raises(ValueError) as ei:
+        store.tiered_search(
+            "TPOT 预算", session_id="s1", project="alpha", profile="dev",
+            budgets=(2, 3, 2, 3), final_limit=4,
+        )
+    assert "10" in str(ei.value) and "4" in str(ei.value)
+    # Default config (2,3,2,3) sums to 10 == final_limit: allowed, and with
+    # enough data the funnel fills exactly to the cap (never truncated).
     res = store.tiered_search(
-        "TPOT 预算",
-        session_id="s1",
-        project="alpha",
-        profile="dev",
-        budgets=(2, 3, 2, 3),
-        final_limit=4,
+        "TPOT 预算", session_id="s1", project="alpha", profile="dev",
+        budgets=(2, 3, 2, 3), final_limit=10,
     )
-    assert len(res.evidence) == 4
+    assert sum(t.kept for t in res.tiers) == len(res.evidence) == 10
     session_ids = {e.memory_id for e in store.search("TPOT 预算", tags=["session:s1"], limit=10).evidence}
-    assert [e.memory_id in session_ids for e in res.evidence] == [True, True, False, False]
+    assert [e.memory_id in session_ids for e in res.evidence[:2]] == [True, True]  # tier order first
+    # carry_over=True: an inactive tier still passes its budget on, so the cap
+    # is sum(budgets) (here 6+3+2+3=14 > final_limit=10 -> refused).
+    with pytest.raises(ValueError) as ei2:
+        store.tiered_search("TPOT 预算", session_id="s1", budgets=(6, 3, 2, 3), final_limit=10)
+    assert "14" in str(ei2.value) and "10" in str(ei2.value)
+    # carry_over=False: only active tiers' base budgets count — session 6 + global 3 = 9
+    # (the inactive project/profile bases 3+2 are ignored), so final_limit=9 is legal.
+    res2 = store.tiered_search(
+        "TPOT 预算", session_id="s1", budgets=(6, 3, 2, 3), final_limit=9, carry_over=False,
+    )
+    assert len(res2.evidence) == sum(t.kept for t in res2.tiers) == 7  # 4 session + 3 global
 
 
 def test_kind_filter_applies_in_every_tier(store):

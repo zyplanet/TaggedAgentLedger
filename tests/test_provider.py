@@ -329,20 +329,29 @@ def test_on_pre_compress_reinjects_only_unanchored_or_lost_carrier(provider):
     provider.prefetch("压缩前口径", session_id="s1")
     ids = list(store.ledger_versions("s1"))
     assert mem.id in ids
-    # carrier not anchored yet -> on_pre_compress leaves it alone (no guesswork)
-    assert provider.on_pre_compress([{"id": "msg-1"}]) == ""
-    # anchor to msg-9, which is being compressed away -> re-injected once
-    assert provider.anchor_carrier([mem.id], "msg-9") == 1
-    restored = provider.on_pre_compress([{"id": "msg-1"}])
-    assert "压缩前必须记住的口径" in restored and "restored after compression" in restored
-    # carrier still present -> nothing re-injected
-    provider.prefetch("压缩前口径", session_id="s1")
-    provider.anchor_carrier([mem.id], "msg-10")
-    assert provider.on_pre_compress([{"id": "msg-10", "role": "user"}]) == ""
-
+    # carrier not anchored yet -> on_pre_compress has no anchored row -> no carry text
+    assert provider.on_pre_compress([{"id": "msg-1", "_row_id": 1}]) == ""
+    # anchor to row 9 (being compressed away): carry text only, ledger untouched
+    assert provider.anchor_carrier([mem.id], "9") == 1
+    carry = provider.on_pre_compress([{"id": "msg-1", "_row_id": 1}])
+    assert carry.startswith("## ledger carry (pre-compression)")
+    assert "压缩前必须记住的口径" in carry and "restored after compression" not in carry
+    row = store.ledger_rows("s1")[0]
+    assert row["carrier_message_id"] == "9" and row["released_at"] is None
+    # carrier alive -> carry text again, still active, never re-injected
+    carry2 = provider.on_pre_compress([{"id": "9", "_row_id": 10, "role": "user"}])
+    assert carry2.startswith("## ledger carry") and store.ledger_rows("s1")[0]["released_at"] is None
+    # compaction with a summary (carrier gone, carrier_line absent) -> released
+    summary = {"role": "user", "content": "摘要", "_compressed_summary": True, "_row_id": 11}
+    provider.sync_turn("q", "a", session_id="s1", messages=[summary])
+    assert store.ledger_rows("s1") == []
+    assert provider._reconcile_stats["gone_n"] == 1 and provider._reconcile_stats["released_n"] == 1
+    # released row is claimable again: next prefetch re-injects it
+    assert "压缩前必须记住的口径" in provider.prefetch("压缩前口径", session_id="s1")
 
 def test_on_pre_compress_superseded_row_injects_current_replacement(provider):
-    """Ruling 13: lost carrier + superseded row -> inject the CURRENT replacement."""
+    """C2: hierarchy of lost rows is settled by reconcile; a superseded row is
+    released and the next prefetch claims the CURRENT replacement."""
     _init(provider)
     store = provider._store
     assert store is not None
@@ -350,18 +359,25 @@ def test_on_pre_compress_superseded_row_injects_current_replacement(provider):
 
     old = store.add(kind="fact", tags=["project:alpha"], text="主库使用 MySQL 8，端口 3306")
     provider.prefetch("主库 使用 端口", session_id="s1")
-    provider.anchor_carrier([old.id], "car-old")
+    provider.anchor_carrier([old.id], "7")
     new = store.add(kind="fact", tags=["project:alpha"], text="主库改用 PostgreSQL 16，端口 5432")
     lifecycle.supersede(store, old.id, new.id)
 
-    restored = provider.on_pre_compress([{"id": "unrelated"}])
-    assert "PostgreSQL" in restored and "MySQL" not in restored
-    # the replacement is now recorded under its own id/version -> next prefetch does not repeat
+    # on_pre_compress is carry-only: no injection, ledger untouched
+    carry = provider.on_pre_compress([{"id": "unrelated", "_row_id": 8}])
+    assert carry.startswith("## ledger carry (pre-compression)")
+    assert "PostgreSQL" not in carry and "MySQL" in carry
+    assert store.ledger_rows("s1")[0]["released_at"] is None
+    # reconcile (summary in the synced transcript) releases the lost old row
+    summary = {"role": "user", "content": "摘要", "_compressed_summary": True, "_row_id": 9}
+    provider.sync_turn("主库 使用 端口", "好", session_id="s1", messages=[summary])
+    assert store.ledger_rows("s1") == []
+    # the replacement resolves through resolve_current and is claimed on prefetch
+    text = provider.prefetch("主库 使用 端口", session_id="s1")
+    assert "PostgreSQL" in text and "MySQL" not in text
     assert store.ledger_versions("s1").get(new.id) == store.get(new.id).version
+    # second prefetch must not repeat the replacement
     assert provider.prefetch("主库 使用 端口", session_id="s1") == ""
-    # second compression pass must not re-inject the replacement either
-    assert provider.on_pre_compress([{"id": "unrelated"}]) == ""
-
 
 def test_ruling_14_old_carrier_never_suppresses_the_replacement(provider):
     """An alive old carrier proves the OLD text is visible, not the replacement."""
@@ -375,8 +391,10 @@ def test_ruling_14_old_carrier_never_suppresses_the_replacement(provider):
     provider.anchor_carrier([old.id], "car-alive")
     new = store.add(kind="fact", tags=["project:alpha"], text="主库改用 PostgreSQL 16，端口 5432")
     lifecycle.supersede(store, old.id, new.id)
-    # carrier alive -> no compression re-injection (nothing was dropped)
-    assert provider.on_pre_compress([{"id": "car-alive"}]) == ""
+    # carrier alive -> carry text only (no re-injection, ledger untouched)
+    carry = provider.on_pre_compress([{"id": "car-alive"}])
+    assert carry.startswith("## ledger carry (pre-compression)")
+    assert store.ledger_rows("s1")[0]["released_at"] is None
     # but the next prefetch must still deliver the replacement (new id/version = unseen)
     text = provider.prefetch("主库 使用 端口", session_id="s1")
     assert "PostgreSQL" in text and "MySQL" not in text

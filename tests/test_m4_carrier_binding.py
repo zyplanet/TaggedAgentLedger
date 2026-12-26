@@ -48,7 +48,7 @@ def test_message_helpers():
     assert message_row_id({}) is None
 
 
-def test_sync_turn_messages_bind_carrier_and_compression_reuses_it(provider):
+def test_sync_turn_messages_bind_carrier_and_compression_uses_carry_text(provider):
     _init(provider)
     store = provider._store
     assert store is not None
@@ -65,15 +65,31 @@ def test_sync_turn_messages_bind_carrier_and_compression_reuses_it(provider):
     provider.sync_turn("TPOT 延迟上限", "30ms", session_id="s1", messages=[user_msg])
     row = store.ledger_rows("s1")[0]
     assert row["memory_id"] == mem.id and row["carrier_message_id"] == "42"
+    assert row["carrier_line"] and row["carrier_line"].startswith("- ")
     assert provider._pending_anchor == {}
 
-    # carrier alive -> no re-injection
-    assert provider.on_pre_compress([user_msg, {"role": "assistant", "content": "30ms", "_row_id": 43}]) == ""
-    # carrier gone -> re-inject once
-    restored = provider.on_pre_compress([{"role": "assistant", "content": "30ms", "_row_id": 99}])
-    assert "TPOT 延迟上限 30ms" in restored
-    assert provider.on_pre_compress([{"role": "assistant", "content": "30ms", "_row_id": 99}]) == ""
+    # carrier alive -> carry text (no re-injection, ledger untouched)
+    carry = provider.on_pre_compress(
+        [user_msg, {"role": "assistant", "content": "30ms", "_row_id": 43}]
+    )
+    assert carry.startswith("## ledger carry (pre-compression)")
+    assert row["carrier_line"] in carry and f"(ledger:{mem.id} v1)" in carry
+    assert store.ledger_rows("s1")[0]["carrier_message_id"] == "42"
 
+    # carrier gone after compaction -> reconciled on the next sync_turn carrying
+    # the compression summary: released (row kept, released_at set), claimable again
+    summary = {"role": "user", "content": "摘要：之前对话已折叠", "_compressed_summary": True,
+               "_row_id": 90}
+    provider.sync_turn("继续", "好", session_id="s1", messages=[summary])
+    assert store.ledger_rows("s1") == []  # out of the active set
+    rel = store.ledger_rows("s1", include_released=True)
+    assert len(rel) == 1 and rel[0]["released_at"] is not None
+    assert rel[0]["carrier_message_id"] is None  # release clears the carrier
+    assert provider._reconcile_stats["gone_n"] == 1
+    assert provider._reconcile_stats["released_n"] == 1
+    # released row no longer blocks a claim -> next prefetch re-injects
+    assert "TPOT 延迟上限 30ms" in provider.prefetch("TPOT 延迟上限", session_id="s1")
+    assert store.ledger_rows("s1")[0]["released_at"] is None  # active again
 
 def test_on_pre_compress_transcript_anchors_pending_then_checks_visibility(provider):
     _init(provider)
@@ -82,12 +98,20 @@ def test_on_pre_compress_transcript_anchors_pending_then_checks_visibility(provi
     mem, text = _seed_and_inject(provider)
     user_msg = {"role": "user", "content": "q", "api_content": f"{text}\n\nq", "_row_id": 77}
     # sync_turn was not called with messages; the compression transcript carries it
-    assert provider.on_pre_compress([user_msg]) == ""  # anchored and alive -> nothing to redo
+    carry = provider.on_pre_compress([user_msg])  # anchored and alive -> carry text only
     row = store.ledger_rows("s1")[0]
     assert row["carrier_message_id"] == "77"
-    # and a later transcript without that row re-injects
-    assert "TPOT 延迟上限 30ms" in provider.on_pre_compress([{"role": "user", "_row_id": 78}])
-
+    assert carry.startswith("## ledger carry (pre-compression)")
+    assert row["carrier_line"] in carry
+    # a later transcript without that row: on_pre_compress still never injects or releases
+    carry2 = provider.on_pre_compress([{"role": "user", "_row_id": 78, "content": "别的"}])
+    assert carry2.startswith("## ledger carry") and "ledger recall" not in carry2
+    assert store.ledger_rows("s1")[0]["carrier_message_id"] == "77"
+    # the reconcile settles it once the host syncs with the compression summary
+    summary = {"role": "user", "content": "摘要", "_compressed_summary": True, "_row_id": 79}
+    provider.sync_turn("q", "a", session_id="s1", messages=[summary])
+    assert store.ledger_rows("s1") == []
+    assert "TPOT 延迟上限 30ms" in provider.prefetch("TPOT 延迟上限", session_id="s1")
 
 def test_marker_without_row_id_stays_unanchored(provider):
     _init(provider)
@@ -126,19 +150,25 @@ def test_compressed_summary_message_does_not_keep_carrier_alive(provider):
     _init(provider)
     store = provider._store
     assert store is not None
-    _seed_and_inject(provider)
+    mem, _text = _seed_and_inject(provider)
     carrier = {"role": "user", "content": "q", "api_content": "q", "_row_id": 42}
     provider.anchor_carrier([], "42")  # no-op helper check
     ids = list(store.ledger_versions("s1"))
     provider.anchor_carrier(ids, "42")
-    assert store.ledger_rows("s1")[0]["carrier_message_id"] == "42"
-    # same row id but marked compressed -> counts as gone
-    compressed = dict(carrier, _compressed_summary=True)
-    assert "TPOT 延迟上限 30ms" in provider.on_pre_compress([compressed])
-
-
-# -- one-shot batch ref: two batches in one session must never cross-anchor ---
-
+    row = store.ledger_rows("s1")[0]
+    assert row["carrier_message_id"] == "42"
+    carrier_line = row["carrier_line"]
+    assert carrier_line
+    # same row id but marked compressed -> not alive; when its carrier_line is in
+    # the summary text it is classified "carried" and released (re-claimable)
+    summary = {"role": "user", "content": f"折叠摘要：\n{carrier_line}",
+               "_compressed_summary": True, "_row_id": 42}
+    provider.on_pre_compress([summary])
+    assert store.ledger_rows("s1")[0]["carrier_message_id"] == "42"  # untouched here
+    provider.sync_turn("q2", "a2", session_id="s1", messages=[summary])
+    assert store.ledger_rows("s1") == []
+    assert provider._reconcile_stats["carried_n"] == 1
+    assert provider._reconcile_stats["released_n"] == 1
 
 def _two_batches(provider: LedgerProvider):
     """Two injected batches of the same size in one session, distinct ids/text."""
@@ -180,7 +210,8 @@ def test_old_message_does_not_swallow_new_batch(provider):
                "api_content": f"{text2}\n\nRedis 缓存淘汰策略", "_row_id": 200}
 
     # only the OLD message is present: it binds batch 1, batch 2 stays pending
-    assert provider.on_pre_compress([msg_old]) == ""
+    carry = provider.on_pre_compress([msg_old])
+    assert carry.startswith("## ledger carry (pre-compression)")
     ledger = store.ledger_versions("s1")
     assert set(ledger) == {a1.id, a2.id, b1.id, b2.id}
     carriers = {r["memory_id"]: r["carrier_message_id"] for r in store.ledger_rows("s1")}
@@ -193,7 +224,6 @@ def test_old_message_does_not_swallow_new_batch(provider):
     carriers = {r["memory_id"]: r["carrier_message_id"] for r in store.ledger_rows("s1")}
     assert carriers[b1.id] == "200" and carriers[b2.id] == "200"
     assert carriers[a1.id] == "100" and carriers[a2.id] == "100"
-
 
 def test_both_batches_pending_bind_to_their_own_messages(provider):
     _init(provider)
