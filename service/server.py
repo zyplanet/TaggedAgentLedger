@@ -16,6 +16,8 @@ import logging
 import os
 import secrets
 import signal
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -32,6 +34,7 @@ IDEM_MAX = 1024
 WRITE_METHODS = frozenset(
     {"sync_turn", "tool.call", "anchor.carrier", "memory.write", "session.end"}
 )
+DRAIN_TIMEOUT_S = 5.0
 METHODS = frozenset(
     {
         "instance.initialize",
@@ -47,6 +50,7 @@ METHODS = frozenset(
         "turn.start",
         "tool.call",
         "tools.list",
+        "service.stop",
     }
 )
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -88,6 +92,49 @@ class ServiceState:
         self._idem: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._idem_order: list[tuple[str, str]] = []
         self.service_json = self.state_dir / "service.json"
+        self.httpd: Any = None
+        self.stop_event = threading.Event()
+        self._active = 0
+        self._active_cond = threading.Condition(self.lock)
+
+    def enter_request(self) -> None:
+        with self._active_cond:
+            self._active += 1
+
+    def leave_request(self) -> None:
+        with self._active_cond:
+            self._active = max(0, self._active - 1)
+            if self._active == 0:
+                self._active_cond.notify_all()
+
+    def wait_idle(self, timeout: float = DRAIN_TIMEOUT_S) -> bool:
+        """Drain in-flight requests (bounded); True when idle."""
+        end = time.monotonic() + max(0.0, timeout)
+        with self._active_cond:
+            while self._active > 0:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._active_cond.wait(remaining)
+            return True
+
+    def request_stop(self) -> None:
+        """Ask the serve loop to stop (drain in-flight, flush, unlink json)."""
+        if self.stop_event.is_set():
+            return
+        self.stop_event.set()
+        httpd = self.httpd
+
+        def _shutdown():
+            # give the service.stop response a moment to flush before closing
+            time.sleep(0.05)
+            if httpd is not None:
+                try:
+                    httpd.shutdown()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_shutdown, name="ledger-service-stop", daemon=True).start()
 
     def uptime(self) -> float:
         return round(time.monotonic() - self.started_mono, 3)
@@ -205,6 +252,9 @@ def _dispatch(state: ServiceState, method: str, instance: str, params: dict[str,
     if method == "tools.list":
         schemas = state.provider(instance).get_tool_schemas() if instance else []
         return {"schemas": schemas}
+    if method == "service.stop":
+        state.request_stop()
+        return {"ok": True, "stopping": True, "pid": state.pid}
 
     provider = state.provider(instance)
     if method == "prefetch":
@@ -329,12 +379,24 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         if not self._check_loopback():
             return
         state: ServiceState = self.server.state  # type: ignore[attr-defined]
-        if self.path.split("?", 1)[0].rstrip("/") == "/v1/health":
-            self._send(200, {"id": "", "ok": True, "result": state.health_payload()})
-            return
-        self._error(404, "unknown_method", f"unknown path {self.path!r}")
+        state.enter_request()
+        try:
+            if self.path.split("?", 1)[0].rstrip("/") == "/v1/health":
+                self._send(200, {"id": "", "ok": True, "result": state.health_payload()})
+                return
+            self._error(404, "unknown_method", f"unknown path {self.path!r}")
+        finally:
+            state.leave_request()
 
     def do_POST(self) -> None:  # noqa: N802
+        state: ServiceState = self.server.state  # type: ignore[attr-defined]
+        state.enter_request()
+        try:
+            self._do_post()
+        finally:
+            state.leave_request()
+
+    def _do_post(self) -> None:
         if not self._check_loopback():
             return
         state: ServiceState = self.server.state  # type: ignore[attr-defined]
@@ -425,6 +487,7 @@ def create_server(
             f"ledger service already running or port {want} unavailable: {exc}"
         ) from exc
     state.port = int(httpd.server_address[1])
+    state.httpd = httpd
     write_service_json(state)
     return httpd, state
 
@@ -441,6 +504,9 @@ def serve(httpd: LedgerHTTPServer, state: ServiceState) -> None:
     try:
         httpd.serve_forever(poll_interval=0.2)
     finally:
+        drained = state.wait_idle(DRAIN_TIMEOUT_S)
+        if not drained:
+            log.warning("ledger service drain timed out after %.1fs", DRAIN_TIMEOUT_S)
         httpd.server_close()
         state.close_all()
         try:
@@ -451,13 +517,186 @@ def serve(httpd: LedgerHTTPServer, state: ServiceState) -> None:
             pass
 
 
+def _pid_alive(pid: int) -> bool:
+    """True when a process with ``pid`` exists (Windows + POSIX, stdlib/ctypes)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+            )
+            if not handle:
+                return False
+            code = ctypes.c_ulong()
+            ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return int(code.value) == 259  # STILL_ACTIVE
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _read_service_json(path: Path) -> dict[str, Any] | None:
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+        return info if isinstance(info, dict) else None
+    except Exception:
+        return None
+
+
+def stop_service(state_dir: str | Path | None = None, *, timeout: float = 15.0) -> int:
+    """``python -m service --stop``: deterministic stop via POST /v1/service.stop.
+
+    A refused connection is resolved by checking the pid in ``service.json``:
+    only a dead pid lets us delete the stale file; a live pid with a refused
+    port is reported (never silently delete a live instance's file).
+    """
+    import http.client
+
+    root = _state_dir(state_dir)
+    sj = root / "service.json"
+    info = _read_service_json(sj)
+    if info is None:
+        print(f"ledger-service: no service.json at {sj}")
+        return 0
+    port = int(info.get("port") or 0)
+    token = str(info.get("token") or "")
+    pid = int(info.get("pid") or 0)
+    stopped = False
+    if port:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            body = json.dumps({"id": uuid.uuid4().hex, "instance": "", "params": {}}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/v1/service.stop",
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+            resp = conn.getresponse()
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
+            conn.close()
+            stopped = resp.status == 200 and bool(payload.get("ok"))
+            if not stopped:
+                print(f"ledger-service: stop rejected ({resp.status}): {payload}")
+                return 2
+        except Exception as exc:
+            log.debug("stop request failed: %s", exc)
+    if not stopped:
+        if _pid_alive(pid):
+            print(
+                f"ledger-service: pid {pid} is alive but port {port} refused the stop request; "
+                f"keeping {sj}"
+            )
+            return 2
+        try:
+            sj.unlink()
+            print(f"ledger-service: removed stale service.json (pid {pid} not running)")
+        except OSError:
+            pass
+        return 0
+    deadline = time.time() + max(1.0, timeout)
+    while time.time() < deadline:
+        if not sj.exists() and not _pid_alive(pid):
+            print(f"ledger-service: stopped pid {pid}")
+            return 0
+        time.sleep(0.05)
+    if sj.exists():
+        current = _read_service_json(sj)
+        if current and int(current.get("pid") or 0) == pid and not _pid_alive(pid):
+            try:
+                sj.unlink()
+            except OSError:
+                pass
+    if _pid_alive(pid):
+        print(f"ledger-service: pid {pid} still running after {timeout:.0f}s")
+        return 3
+    print(f"ledger-service: stopped pid {pid}")
+    return 0
+
+
+def _spawn_service(port: int, state_dir: Path) -> subprocess.Popen:
+    import subprocess
+
+    cmd = [sys.executable, "-m", "service", "run", "--port", str(port), "--state-dir", str(state_dir)]
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+        "cwd": os.getcwd(),
+        "env": os.environ.copy(),
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)  # noqa: S603
+
+
+def restart_service(state_dir: str | Path | None = None, *, port: int | None = None, timeout: float = 20.0) -> int:
+    """``python -m service restart``: stop (drain) -> spawn new process -> wait health."""
+    root = _state_dir(state_dir)
+    sj = root / "service.json"
+    old = _read_service_json(sj) or {}
+    old_pid = int(old.get("pid") or 0)
+    want_port = int(port if port is not None else old.get("port") or 0)
+    rc = stop_service(state_dir)
+    if rc != 0:
+        return rc
+    if old_pid and _pid_alive(old_pid):
+        deadline = time.time() + timeout
+        while time.time() < deadline and _pid_alive(old_pid):
+            time.sleep(0.1)
+        if _pid_alive(old_pid):
+            print(f"ledger-service: old pid {old_pid} did not exit in time")
+            return 3
+    proc = _spawn_service(want_port or 0, root)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        info = _read_service_json(sj)
+        if info and int(info.get("pid") or 0) == proc.pid and info.get("port"):
+            print(f"ledger-service: restarted pid {proc.pid} on 127.0.0.1:{info['port']}")
+            return 0
+        if proc.poll() is not None:
+            print(f"ledger-service: new process exited early with code {proc.returncode}")
+            return 4
+        time.sleep(0.05)
+    print("ledger-service: new process did not publish service.json in time")
+    return 4
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ledger-service", description="ledger loopback service (skeleton)")
-    parser.add_argument("action", nargs="?", default="run", choices=["run"])
+    parser.add_argument("action", nargs="?", default="run", choices=["run", "stop", "restart", "status"])
+    parser.add_argument("--stop", action="store_true", help="stop the running service (same as action=stop)")
     parser.add_argument("--port", type=int, default=None, help="loopback port (default 18765 / LEDGER_SERVICE_PORT; 0 = ephemeral)")
     parser.add_argument("--state-dir", default=None, help="directory for service.json (default HERMES_MEMORY_HOME / LOCALAPPDATA\\hermes-memory)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=os.environ.get("LEDGER_SERVICE_LOG_LEVEL", "INFO"))
+    action = "stop" if args.stop else args.action
+    if action == "stop":
+        return stop_service(args.state_dir)
+    if action == "restart":
+        return restart_service(args.state_dir, port=args.port)
+    if action == "status":
+        info = _read_service_json(_state_dir(args.state_dir) / "service.json")
+        if not info:
+            print("ledger-service: not running (no service.json)")
+            return 1
+        alive = _pid_alive(int(info.get("pid") or 0))
+        print(json.dumps({**info, "pid_alive": alive}, ensure_ascii=False))
+        return 0 if alive else 1
     httpd, state = create_server(port=args.port, state_dir=args.state_dir)
     print(f"ledger-service listening on 127.0.0.1:{state.port} pid={state.pid} service_json={state.service_json}", flush=True)
     serve(httpd, state)
