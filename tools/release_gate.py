@@ -11,7 +11,9 @@ Two profiles:
     - adversarial matrix: 22 inputs, no exception, no deadline_hit, used_len<=800,
       clean<=500ms, search<=3000ms, prewarm completes
     - warm 8k tiered p95 <= 3000ms
-    - 8k search with 20 concurrent adds: median<=5ms, max<=500ms (p95 recorded only)
+    - 8k search with 20 concurrent adds: hard = max<=500ms + _conn_lock wait p95<=150ms;
+      median / p95 are BENCH (the end-to-end median swings 0.4..70ms depending on how many
+      of the 20 adds land inside the non-interruptible vendor index.search call: ~0.75s @5.4k rows)
     - event-loop heartbeat max gap <= 1000ms
   BENCH (recorded; service/Rust work closes the TARGETs; --strict-2x makes the
   2x numbers exit-blocking too):
@@ -53,11 +55,13 @@ WARM_TIERED_8K_P95_MAX_MS = 3000.0
 ADD_MEDIAN_MAX_MS = 5.0
 ADD_MAX_MAX_MS = 500.0        # ruling: p95 recorded-only, max<=500 is the hard gate
 HEARTBEAT_MAX_MS = 1000.0     # scaled-down watchdog gate
+LOCK_WAIT_P95_MAX_MS = 150.0  # _conn_lock acquire wait p95 (1x 61ms, 2x 123ms measured)
 
 # ---- TARGETs (tracked; not exit-blocking unless --strict-2x) --------------
 TARGET_WARM_TIERED_8K_P95_MS = 1500.0     # service/Rust after
 TARGET_PREWARM_FRACTION_OF_WAIT = 0.7
 TARGET_SINGLE_VENDOR_CALL_MS = 30.0       # Rust gate
+TARGET_LOCK_WAIT_P95_MS = 50.0            # optimisation target
 V5_VENDOR_TRIGGER_MS = 300.0
 V5_HEARTBEAT_TRIGGER_MS = 500.0
 
@@ -246,8 +250,10 @@ def run(db_src, strict_2x=False):
           target_ok=c1["adds"]["median"] <= ADD_MEDIAN_MAX_MS)
     hard("concurrent_add_max_1x", c1["adds"]["max"] <= ADD_MAX_MAX_MS, f"{c1['adds']['max']} ms <= {ADD_MAX_MAX_MS}")
     hard("heartbeat_max_gap_1x", c1["heartbeat_max_gap_ms"] <= HEARTBEAT_MAX_MS, f"{c1['heartbeat_max_gap_ms']} ms <= {HEARTBEAT_MAX_MS}")
-    bench("bench:lock_wait_p95_1x", f"p95 {c1['lock_wait_ms']['p95']} max {c1['lock_wait_ms']['max']} ms",
-          target_ok=c1["lock_wait_ms"]["p95"] <= 50.0)
+    hard("lock_wait_p95_1x", c1["lock_wait_ms"]["p95"] <= LOCK_WAIT_P95_MAX_MS,
+         f"p95 {c1['lock_wait_ms']['p95']} ms <= {LOCK_WAIT_P95_MAX_MS} (max {c1['lock_wait_ms']['max']})")
+    bench("bench:lock_wait_p95_target", f"p95 {c1['lock_wait_ms']['p95']} ms (target <={TARGET_LOCK_WAIT_P95_MS})",
+          target_ok=c1["lock_wait_ms"]["p95"] <= TARGET_LOCK_WAIT_P95_MS)
     i1 = s._index
     t0 = time.perf_counter(); i1.search(q8k, top_k=len(i1)); v1 = round((time.perf_counter() - t0) * 1000, 1)
     res["info"]["single_vendor_call_1x_ms"] = v1

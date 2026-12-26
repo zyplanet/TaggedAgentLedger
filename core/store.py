@@ -624,6 +624,26 @@ class LedgerStore:
         finally:
             self._tls.search_depth = depth
 
+    @staticmethod
+    def _scope_key(tags: Sequence[str] | None, kinds: Sequence[str] | None) -> tuple:
+        norm_tags = (
+            tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
+        )
+        kind_key = tuple(sorted(kinds)) if kinds is not None else None
+        return (norm_tags, kind_key)
+
+    def _normalize_scope_keys(
+        self, scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]]
+    ) -> list[tuple]:
+        out: list[tuple] = []
+        seen: set[tuple] = set()
+        for tags, kinds in scopes or ():
+            key = self._scope_key(tags, kinds)
+            if key != (None, None) and key not in seen:
+                seen.add(key)
+                out.append(key)
+        return out
+
     def _cache_scope(self, key: tuple, index) -> None:
         """Insert/replace a scope index under the LRU cap (oldest evicted)."""
         if key in self._scope_cache:
@@ -712,27 +732,44 @@ class LedgerStore:
             return "full"
         return "incremental"
 
-    def prepare(self, warm_wait_ms: float | None = None) -> bool:
-        """Make sure no full rebuild is needed before taking the search lock.
+    def prepare(
+        self,
+        warm_wait_ms: float | None = None,
+        scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]] = (),
+    ) -> bool:
+        """Make sure the search can run without building any index in-request.
 
-        P2: a full rebuild (first load, physical delete, token-branch switch)
-        always runs on the background single-flight prewarm worker (chunked,
-        GIL-yielding); the request thread only waits here — outside both locks
-        — up to the warm-wait budget and otherwise returns False so callers
-        can degrade. Incremental deltas and a clean cache return True at once.
+        P2/#3b: a full rebuild (first load, physical delete, token-branch
+        switch) AND any missing scope BM25 (new tags/kinds combination) are
+        built by the background single-flight prewarm worker (chunked,
+        GIL-yielding); the request thread waits here — outside both locks — up
+        to the warm-wait budget and otherwise returns False so the caller
+        degrades (``deadline_hit=1``). Incremental deltas are ms-level and
+        applied in-request (``build_ms``), clean caches return at once.
         """
         if getattr(self._tls, "search_depth", 0) > 0:
             return True  # already inside the search section (nested call)
+        requested = self._normalize_scope_keys(scopes)
+        with self._search_lock:
+            if requested:
+                self._warm_scope_keys.update(requested)
         budget_ms = resolve_warm_wait_ms(warm_wait_ms)
         wait_s = (budget_ms / 1000.0) if budget_ms > 0 else None
         deadline = None if wait_s is None else time.perf_counter() + wait_s
         while True:
             plan = self._plan_sync()
             if plan != "full":
-                # incremental deltas are applied synchronously in ms; if a
-                # prewarm is still running from initialize, wait for it first
-                # so the request gets the warm index with build_ms=0
                 if self._warming and self._warm_done is not None and not self._warm_done.is_set():
+                    remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
+                    if remaining is not None and remaining <= 0.0:
+                        return False
+                    if not self.wait_warm(timeout=remaining):
+                        return False
+                    continue
+                missing = [k for k in requested if k not in self._scope_cache]
+                if missing:
+                    if not self._warming:
+                        self.start_prewarm(scopes)
                     remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
                     if remaining is not None and remaining <= 0.0:
                         return False
@@ -741,7 +778,7 @@ class LedgerStore:
                     continue
                 return True
             if not self._warming:
-                self.start_prewarm()
+                self.start_prewarm(scopes)
             remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
             if remaining is not None and remaining <= 0.0:
                 return False
@@ -1075,31 +1112,34 @@ class LedgerStore:
         self,
         scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]] = (),
     ) -> None:
-        """Start the single-flight background index prewarm (daemon thread).
+        """Start the background single-flight prewarm (global index + scopes).
 
-        Caller contract (P2, designer ruling): pass EVERY scope the upcoming
-        ``tiered_search`` calls will use (provider does: session/project/
-        profile). Only the scopes passed here (plus currently cached scope
-        keys) are prewarmed; a scope first searched without being prewarmed is
-        still built lazily on the request thread (P2 backlog: move that into
-        prepare/warm_wait too).
+        Scope requests are UNIONED across calls (idempotent): provider B's
+        initialize merges its session/project/profile scopes into a shared
+        store's prewarm instead of losing them. Any search path goes through
+        ``prepare`` which requests its scopes here and waits/degrade, so the
+        request thread never builds a scope BM25 synchronously (#3b).
 
         The worker snapshots SQLite, builds the global index (and the requested
         scope caches) in chunks with vendor ``add_document`` yielding the GIL
-        between chunks *without holding ``self._lock``*, then installs the
-        result atomically if the DB did not change meanwhile. Requests wait on
-        ``self._warm_done`` (``wait_warm``) instead of competing with it.
+        between chunks without holding a lock, then installs atomically if the
+        DB did not change meanwhile. Requests wait on ``self._warm_done``
+        (``wait_warm``) instead of competing with it.
         """
+        arg_keys = self._normalize_scope_keys(scopes)
         with self._search_lock:
+            self._warm_scope_keys.update(arg_keys)
             with self._conn_lock:
                 gen = self._write_gen
             if self._warming:
-                return
+                return  # the running worker picks the union up
             if self._index is not None and not self._dirty:
-                ev = threading.Event()
-                ev.set()
-                self._warm_done = ev
-                return
+                pending = [k for k in self._warm_scope_keys if k not in self._scope_cache]
+                if not pending:
+                    ev = threading.Event()
+                    ev.set()
+                    self._warm_done = ev
+                    return
             self._warming = True
             self._warm_done = threading.Event()
             self._warm_write_gen = gen
@@ -1127,9 +1167,14 @@ class LedgerStore:
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
     ) -> None:
         try:
-            for _attempt in range(3):
-                if self._prewarm_once(scopes):
+            for _attempt in range(4):
+                if not self._prewarm_once(scopes):
+                    continue
+                with self._search_lock:
+                    missing = [k for k in self._warm_scope_keys if k not in self._scope_cache]
+                if not missing:
                     break
+                scopes = []
         except Exception:
             pass
         finally:
@@ -1137,6 +1182,27 @@ class LedgerStore:
                 self._warming = False
                 if self._warm_done is not None:
                     self._warm_done.set()
+
+    def _delta_incremental(self, meta_rows) -> bool:
+        """True when snapshot -> meta_rows is an append/changed-only delta."""
+        old_meta = self._snapshot
+        if old_meta is None:
+            return False
+        new_order = [r["id"] for r in meta_rows]
+        new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
+        info = self._classify(new_order, new_meta, old_meta, self._row_order)
+        return not info["branch_switch"] and not info["removed"] and info["order_ok"]
+
+    def _build_scope_index(self, members: list[str], tokens_map) -> object:
+        """Chunked, GIL-yielding BM25 build over ``members`` (private object)."""
+        idx = retrieval.build_index([], force_branch=self._force_branch)
+        last_y = time.perf_counter()
+        for n, mid in enumerate(members):
+            idx.add_document(mid, tokens_map[mid])
+            if (n + 1) % self.PREWARM_CHUNK == 0 or time.perf_counter() - last_y >= self.YIELD_INTERVAL_S:
+                _yield_gil()
+                last_y = time.perf_counter()
+        return idx
 
     def _prewarm_once(
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
@@ -1152,15 +1218,70 @@ class LedgerStore:
         gateway; ``gc.freeze()`` is never used (it would pin existing cycles
         into the permanent generation).
         """
+        arg_keys = self._normalize_scope_keys(scopes)
         with self._search_lock:
+            self._warm_scope_keys.update(arg_keys)
             with self._conn_lock:
-                if self._index is not None and not self._dirty:
-                    return True
                 dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
                 gen = self._write_gen
-                # capture cached scope keys under the search lock; the row
-                # read itself happens outside both locks, chunk by chunk
-                cached_keys = [k for k in self._scope_cache if k != (None, None)]
+                idx = self._index
+                dirty = self._dirty
+                meta_rows = self._meta_rows() if (idx is not None and dirty) else None
+            if idx is not None and dirty and meta_rows is not None and self._delta_incremental(meta_rows):
+                # ms-level append/changed delta: apply it here on the worker
+                # (never in the request thread) so the clean fast path below
+                # can build any missing scopes without a full global rebuild
+                self._invalidate(meta_rows, dv)
+                idx = self._index
+                dirty = self._dirty
+            pending_scopes = [k for k in self._warm_scope_keys if k not in self._scope_cache]
+            cached_keys = [k for k in self._scope_cache if k != (None, None)]
+            if idx is not None and not dirty:
+                if not pending_scopes:
+                    return True
+                # #3b clean fast path: only missing scope BM25s need building —
+                # from the live in-memory snapshot (no DB re-read, no global
+                # rebuild), still chunked + GIL-yielding + GC-paused on this
+                # background worker thread.
+                order_snap = list(self._row_order)
+                meta_snap = self._snapshot or {}
+                tok_snap = dict(self._tokens)
+                gc_was_enabled = gc.isenabled()
+                gc.collect()
+                gc.disable()
+                try:
+                    built_pending: dict[tuple, object] = {}
+                    done = [k for k in pending_scopes]
+
+                    def _build_pending(keys: list[tuple]) -> None:
+                        for key in keys:
+                            members = [
+                                m for m in order_snap
+                                if self._meta_in_scope(meta_snap[m], *key)
+                            ]
+                            built_pending[key] = self._build_scope_index(members, tok_snap)
+
+                    _build_pending(done)
+                    while True:
+                        with self._search_lock:
+                            with self._conn_lock:
+                                dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                                gen2 = self._write_gen
+                                same = self._index is idx and not self._dirty
+                            if dv2 != dv or gen2 != gen or not same:
+                                return False
+                            for key, built_idx in built_pending.items():
+                                self._cache_scope(key, built_idx)
+                            more = [
+                                k for k in self._warm_scope_keys
+                                if k not in built_pending and k not in self._scope_cache
+                            ]
+                        if not more:
+                            return True
+                        _build_pending(more)
+                finally:
+                    if gc_was_enabled:
+                        gc.enable()
 
         last_rowid = 0
         snapshot_rows: list[sqlite3.Row] = []
@@ -1179,18 +1300,11 @@ class LedgerStore:
             rows.extend(_row_to_memory(r) for r in chunk)
             _yield_gil()  # let writers take the connection lock between chunks
 
+        with self._search_lock:
+            scope_union = list(self._warm_scope_keys)
         all_scope_keys: list[tuple] = []
         seen_keys: set[tuple] = set()
-        for tags, kinds in list(scopes):
-            norm_tags = (
-                tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
-            )
-            kind_key = tuple(sorted(kinds)) if kinds is not None else None
-            key = (norm_tags, kind_key)
-            if key != (None, None) and key not in seen_keys:
-                seen_keys.add(key)
-                all_scope_keys.append(key)
-        for key in cached_keys:
+        for key in [*scope_union, *cached_keys]:
             if key not in seen_keys:
                 seen_keys.add(key)
                 all_scope_keys.append(key)
@@ -1229,21 +1343,24 @@ class LedgerStore:
             rows_map = {m.id: m for m in rows}
 
             # chunked private builds: no lock held, GIL yielded between chunks
-            def _build(members: list[str]) -> object:
-                idx = retrieval.build_index([], force_branch=self._force_branch)
-                last_y = time.perf_counter()
-                for n, mid in enumerate(members):
-                    idx.add_document(mid, tokens[mid])
-                    if (n + 1) % self.PREWARM_CHUNK == 0 or time.perf_counter() - last_y >= self.YIELD_INTERVAL_S:
-                        _yield_gil()
-                        last_y = time.perf_counter()
-                return idx
-
-            index = _build(list(new_order))
+            index = self._build_scope_index(list(new_order), tokens)
             built: dict[tuple, object] = {}
             for key in all_scope_keys:
                 members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
-                built[key] = _build(members)
+                built[key] = self._build_scope_index(members, tokens)
+            # scopes requested while this build was running: build them from
+            # the same snapshot instead of dropping the request
+            while True:
+                with self._search_lock:
+                    more = [
+                        k for k in self._warm_scope_keys
+                        if k not in built and k not in self._scope_cache
+                    ]
+                if not more:
+                    break
+                for key in more:
+                    members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
+                    built[key] = self._build_scope_index(members, tokens)
 
             with self._search_lock:
                 with self._conn_lock:
@@ -1364,7 +1481,8 @@ class LedgerStore:
         delegated to the background prewarm; if it misses the warm-wait budget
         this returns an empty result with ``deadline_hit=True``.
         """
-        if not self.prepare(warm_wait_ms):
+        scope_arg = [] if (tags is None and kinds is None) else [(tags, kinds)]
+        if not self.prepare(warm_wait_ms, scopes=scope_arg):
             return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
         with self._search_section():
             return self._search_run(
@@ -1605,7 +1723,10 @@ class LedgerStore:
         # branch) return the degraded result instead of starting a competing
         # synchronous full build in the request thread.
         prep_started = time.perf_counter()
-        if not self.prepare(warm_wait_ms):
+        scope_args = [
+            (tags, kinds) for name, tags in tiers if name != "global" and tags is not None
+        ]
+        if not self.prepare(warm_wait_ms, scopes=scope_args):
             prepare_ms = round((time.perf_counter() - prep_started) * 1000.0, 3)
             duration = round((time.perf_counter() - started) * 1000.0, 3)
             return TieredResult(

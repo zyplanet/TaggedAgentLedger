@@ -222,9 +222,9 @@ def test_tool_input_caps():
         assert "error" in out and "256000" in out["error"]
         # tag count / length
         out = json.loads(p.handle_tool_call(
-            "memory_search", {"query": "x", "tags": [f"t{i}" for i in range(65)]}
+            "memory_search", {"query": "x", "tags": [f"t{i}" for i in range(1025)]}
         ))
-        assert "error" in out and "64" in out["error"]
+        assert "error" in out and "1024" in out["error"]
         out = json.loads(p.handle_tool_call(
             "memory_search", {"query": "x", "tags": ["y" * 200]}
         ))
@@ -270,5 +270,85 @@ def test_anchor_carrier_caps_ids_and_carrier(monkeypatch):
         p.anchor_carrier(ids, "c" * 300)
         assert len(captured["items"]) <= 1000
         assert all(len(c) <= 128 for _m, _v, c in captured["items"])
+    finally:
+        p.shutdown()
+
+
+# -- #3b: scope BM25 builds run on the background prewarm worker -------------
+
+
+def test_new_scope_built_on_background_thread_not_request(store, monkeypatch):
+    import core.store as store_mod
+
+    _seed(store, n=30)
+    store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
+    threads: list[str] = []
+    orig = store._build_scope_index
+
+    def spy(members, tokens_map):
+        threads.append(threading.current_thread().name)
+        return orig(members, tokens_map)
+
+    monkeypatch.setattr(store, "_build_scope_index", spy)
+    res = store.search("部署脚本 日志 超时", tags=["topic:t1"], limit=5)
+    assert res.evidence and res.deadline_hit is False
+    assert (("topic:t1",), None) in store._scope_cache
+    assert threads and all(t == "ledger-index-prewarm" for t in threads), threads
+
+
+def test_new_scope_budget_exceeded_degrades_then_builds_in_background(store, monkeypatch):
+    _seed(store, n=30)
+    store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
+    orig = store._build_scope_index
+
+    def slow(members, tokens_map):
+        threading.Event().wait(0.3)
+        return orig(members, tokens_map)
+
+    monkeypatch.setattr(store, "_build_scope_index", slow)
+    import time as _t
+
+    t0 = _t.perf_counter()
+    res = store.search("部署脚本 日志", tags=["topic:t1"], warm_wait_ms=30)
+    elapsed_ms = (_t.perf_counter() - t0) * 1000
+    assert elapsed_ms < 500
+    assert res.deadline_hit is True and res.evidence == []
+    # the worker keeps building; once it finishes the scope is cached and the
+    # next search succeeds without a request-thread build
+    assert store.wait_warm(timeout=5)
+    res2 = store.search("部署脚本 日志", tags=["topic:t1"], warm_wait_ms=30)
+    assert res2.deadline_hit is False
+    assert res2.evidence
+
+
+def test_tiered_scope_budget_exceeded_degrades_zero_traces(store, monkeypatch):
+    _seed(store, n=30)
+    store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
+    orig = store._build_scope_index
+
+    def slow(members, tokens_map):
+        threading.Event().wait(0.3)
+        return orig(members, tokens_map)
+
+    monkeypatch.setattr(store, "_build_scope_index", slow)
+    res = store.tiered_search(
+        "部署脚本 日志", session_id="s1", project="p1", profile="brandnew",
+        warm_wait_ms=30,
+    )
+    assert res.deadline_hit is True and res.evidence == []
+    assert all(t.searched == 0 and t.kept == 0 for t in res.tiers)
+    assert store.wait_warm(timeout=5)
+
+
+def test_tags_cap_relaxed_to_1024_and_tag_len_kept():
+    p = _make_provider()
+    try:
+        many = [f"tag{i}" for i in range(1024)]
+        out = json.loads(p.handle_tool_call("memory_search", {"query": "x", "tags": many}))
+        assert "error" not in out
+        out2 = json.loads(p.handle_tool_call(
+            "memory_search", {"query": "x", "tags": ["t"] * 1025}
+        ))
+        assert "error" in out2 and "1024" in out2["error"]
     finally:
         p.shutdown()
