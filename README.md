@@ -241,14 +241,6 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - `query_terms` 只作粗量纲（去重 token 数，未做 fuzzy 展开），不与 coverage 分母比较。
 - 极少数情况下 WAL 自动 checkpoint 会让单次观测写入偶发到几十毫秒（在锁外、可接受）；报告不承诺 p99。
 
-**旧观测库（`ledger_obs.db`）的兼容承诺**（已有 sidecar 的人升级后按这几条兑现）：
-
-- `cold_start`：进程内第一次检索（建索引那一次）标 `cold_start=1`，只进 `cold_start.n/max`，不进时延直方图与 R7；该列出现之前写入的旧行默认 `cold_start=0`，语义是“未知，按 warm 处理”，不追溯修正。
-- 时延直方图 `dur` 固定 17 桶，边界 `1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 60000, 120000`（ms），末桶开口（`p95_est` 取下沿并标 `p95_ms_open=true`）；`obs_daily` 一旦落库，桶边界不再改动（动它就要迁 180 天日汇总）。
-- 结构变更分两类：**增量列**（可空或常量 `DEFAULT`）必须登记在 `core/obs/store.py` 的 `ADDITIVE_COLUMNS` 白名单，打开旧库时幂等 `ALTER TABLE ADD COLUMN` 补齐，`schema_version` 不变（仍为 1）；改名 / 改类型 / 改约束 / 删列 / 改语义属**语义变更**，必须升 `schema_version`。
-- 遇到未知的更高 `schema_version` 的 sidecar：只读降级（不写、不迁移）；缺必需列且不在白名单：明确报 `stale obs schema: missing …; delete <path>`，不静默丢事件。
-- 加列迁移只补列、不改已有行：旧行的取值与统计口径保持不变。
-
 ---
 
 ## 8. 归属
