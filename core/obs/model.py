@@ -134,6 +134,14 @@ class RecallEvent:
     missed: list[str] = field(default_factory=list)
     cold_start: int = 0
     origin: str = "live"
+    # Incremental columns (additive, schema_version stays 1): what was actually
+    # sent to retrieval after prefetch-entry cleaning; '' / 0 = not recorded
+    # (old rows -> equivalent to query_trim / query_len).
+    query_used_trim: str = ""
+    query_used_len: int = 0
+    query_used_flags: str = ""
+    # 1 = tiered_search hit its internal deadline; 0 = not observed / not hit.
+    deadline_hit: int = 0
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -163,6 +171,10 @@ class RecallEvent:
             json.dumps(self.missed, ensure_ascii=False, separators=(",", ":")),
             int(self.cold_start or 0),
             self.origin,
+            self.query_used_trim,
+            int(self.query_used_len or 0),
+            self.query_used_flags,
+            int(self.deadline_hit or 0),
         )
 
 
@@ -172,7 +184,17 @@ ROW_COLUMNS = (
     "coverage_min", "coverage_max", "outcome", "error", "duration_ms",
     "search_ms", "search_source", "tiers_json", "items_json",
     "corpus_missing_json", "missed_json", "cold_start", "origin",
+    "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
 )
+
+
+def _safe_get(get: Any, key: str, default: Any) -> Any:
+    """Row lookup tolerant of a missing column (pre-migration dict fixtures)."""
+    try:
+        value = get(key)
+    except (IndexError, KeyError):
+        return default
+    return default if value is None else value
 
 
 def row_to_event(row: Any) -> RecallEvent:
@@ -205,6 +227,10 @@ def row_to_event(row: Any) -> RecallEvent:
         missed=list(_maybe_json(get("missed_json") or "[]")),
         cold_start=int(get("cold_start") or 0) if get("cold_start") is not None else 0,
         origin=get("origin") or "live",
+        query_used_trim=_safe_get(get, "query_used_trim", ""),
+        query_used_len=int(_safe_get(get, "query_used_len", 0)),
+        query_used_flags=_safe_get(get, "query_used_flags", ""),
+        deadline_hit=int(_safe_get(get, "deadline_hit", 0)),
     )
 
 
@@ -283,12 +309,21 @@ def build_event(
     profile: str = "",
     project: str = "",
     cold_start: bool = False,
+    used_query: str | None = None,
+    used_flags: Sequence[str] = (),
+    deadline_hit: bool = False,
 ) -> RecallEvent:
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
 
     ``selected`` is the list of Evidence actually injected; ``result`` is the
     TieredResult (None on the error path). ``timings`` keys:
     ``duration_ms`` (observed segment), ``search_ms``, ``source`` ('search'|'cache').
+
+    ``query_*`` always describe the RAW host query (``why-query`` replay and
+    cross-version comparison stay stable). ``used_query`` / ``used_flags``
+    describe the text actually sent to retrieval after prefetch-entry cleaning
+    (``None`` -> same as raw, so existing callers/tests are unchanged).
+    ``deadline_hit`` is True when the tiered search hit its internal deadline.
     """
     timings = timings or {}
     raw_query = query or ""
@@ -362,6 +397,12 @@ def build_event(
         missed=missed,
         cold_start=1 if cold_start else 0,
         origin=origin,
+        query_used_trim=norm_query(raw_query if used_query is None else used_query)[
+            :MAX_QUERY_TRIM
+        ],
+        query_used_len=len(raw_query if used_query is None else used_query),
+        query_used_flags=",".join(str(f) for f in (used_flags or ()) if str(f)),
+        deadline_hit=1 if deadline_hit else 0,
     )
 
 

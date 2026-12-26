@@ -28,6 +28,7 @@ import re
 import secrets
 import threading
 import time as _time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -42,7 +43,14 @@ from core.obs.api import ObsRecorder
 from core.obs.model import build_event as _build_obs_event
 from core.paths import backup_paths as _backup_paths
 from core.paths import resolve_db_path
-from core.store import LedgerStore, budget_cap
+from core.query_clean import clean_prefetch_query
+from core.store import (
+    DEFAULT_SEARCH_DEADLINE_MS,
+    ENV_SEARCH_DEADLINE_MS,
+    LedgerStore,
+    budget_cap,
+    parse_search_deadline,
+)
 from core.taxonomy import TaxonomyError, build_tags, content_hash, normalize_tag
 
 PROVIDER_LABEL = "ledger"
@@ -221,11 +229,15 @@ def parse_min_coverage(raw: Any) -> tuple[float, str | None]:
     return value, None
 
 
-def _load_search_config() -> tuple[tuple[int, int, int, int], int, int, float, str | None]:
-    """Tier budgets / limits / coverage admission from env (numbers live in config).
+def _load_search_config() -> tuple[
+    tuple[int, int, int, int], int, int, float, float, str | None
+]:
+    """Tier budgets / limits / coverage admission / deadline from env.
 
     ``LEDGER_TIER_BUDGETS=2,3,2,3`` · ``LEDGER_FINAL_LIMIT=10`` · ``LEDGER_PER_TIER_LIMIT=8``
     · ``LEDGER_MIN_COVERAGE=0`` (default 0 = admission off; >0 enables it)
+    · ``LEDGER_SEARCH_DEADLINE_MS=4000`` (internal tiered_search deadline;
+    bad value -> default + config_warning, 0 disables)
     """
     raw = os.environ.get("LEDGER_TIER_BUDGETS", "").strip()
     budgets = DEFAULT_BUDGETS
@@ -245,14 +257,19 @@ def _load_search_config() -> tuple[tuple[int, int, int, int], int, int, float, s
     except ValueError:
         per_tier = DEFAULT_PER_TIER_LIMIT
     min_coverage, warning = parse_min_coverage(os.environ.get(ENV_MIN_COVERAGE, ""))
-    if warning is None:
-        cap = budget_cap(budgets, (True, True, True, True), True)
-        if cap > final_limit:
-            warning = (
-                f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
-                f" recall will fail until LEDGER_TIER_BUDGETS / LEDGER_FINAL_LIMIT are fixed"
-            )
-    return budgets, final_limit, per_tier, min_coverage, warning
+    deadline_ms, deadline_warning = parse_search_deadline(
+        os.environ.get(ENV_SEARCH_DEADLINE_MS, "")
+    )
+    warnings = [w for w in (warning, deadline_warning) if w]
+    cap = budget_cap(budgets, (True, True, True, True), True)
+    if cap > final_limit:
+        warnings.append(
+            f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
+            f" recall will fail until LEDGER_TIER_BUDGETS / LEDGER_FINAL_LIMIT are fixed"
+        )
+    return budgets, final_limit, per_tier, min_coverage, deadline_ms, (
+        "; ".join(warnings) if warnings else None
+    )
 
 
 class LedgerProvider(MemoryProvider):
@@ -281,6 +298,7 @@ class LedgerProvider(MemoryProvider):
         self._final_limit = DEFAULT_FINAL_LIMIT
         self._per_tier_limit = DEFAULT_PER_TIER_LIMIT
         self._min_coverage = DEFAULT_MIN_COVERAGE
+        self._deadline_ms = DEFAULT_SEARCH_DEADLINE_MS
         self._config_warning: str | None = None
         self._prefetch_cache: dict[str, tuple[str, TieredResult]] = {}
         # Recall batches whose carrier message row is not known yet: sid -> FIFO list
@@ -382,6 +400,7 @@ class LedgerProvider(MemoryProvider):
                 self._final_limit,
                 self._per_tier_limit,
                 self._min_coverage,
+                self._deadline_ms,
                 self._config_warning,
             ) = _load_search_config()
             self._prefetch_cache = {}
@@ -496,6 +515,7 @@ class LedgerProvider(MemoryProvider):
             per_tier_limit=self._per_tier_limit,
             final_limit=self._final_limit,
             min_coverage=self._min_coverage,
+            deadline_ms=self._deadline_ms,
         )
         try:
             result.cold_start = cold  # E30-2 diagnostic: first search builds the index
@@ -504,21 +524,26 @@ class LedgerProvider(MemoryProvider):
         return result
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        """Background warm-up: runs the tiered search, prefetch() consumes it."""
-        if not query or not query.strip():
+        """Background warm-up: runs the tiered search, prefetch() consumes it.
+
+        P0-B: the query is cleaned here (same pure function as ``prefetch``) and
+        the used text is both the search input and the cache key.
+        """
+        used = clean_prefetch_query(query).text
+        if not used:
             return
         sid = session_id or self._session_id
         store = self._store
         if store is None:
             return
         try:
-            result = self._run_search(query, sid)
+            result = self._run_search(used, sid)
         except Exception:
             return
         with self._lock:
             if len(self._prefetch_cache) > 8:
                 self._prefetch_cache.clear()
-            self._prefetch_cache[sid] = (query, result)
+            self._prefetch_cache[sid] = (used, result)
 
     def _take_cached(self, query: str, session_id: str) -> TieredResult | None:
         with self._lock:
@@ -531,10 +556,13 @@ class LedgerProvider(MemoryProvider):
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         sid = session_id or self._session_id
         store = self._store
-        if store is None or not query or not query.strip():
+        cleaned = clean_prefetch_query(query)
+        used = cleaned.text
+        used_flags = cleaned.flags
+        if store is None or not used:
             # No search runs on this path, so it never becomes a recall_event
             # (keeps zero_hit_rate free of calls that never hit the pipeline).
-            self._remember_recall(sid, query, [], None)
+            self._remember_recall(sid, used, [], None)
             if self._obs is not None:
                 self._obs.skip_prefetch()
             return ""
@@ -543,14 +571,14 @@ class LedgerProvider(MemoryProvider):
         selected: list[Evidence] = []
         cached = False
         try:
-            cached_result = self._take_cached(query, sid)
+            cached_result = self._take_cached(used, sid)
             if cached_result is not None:
                 result, cached = cached_result, True
             else:
-                result = self._run_search(query, sid)
+                result = self._run_search(used, sid)
             # Render every candidate line BEFORE the ledger write: a formatting error
             # must leave no ledger row behind (P1-7).
-            line_for = {ev.memory_id: self._evidence_line(ev, query) for ev in result.evidence}
+            line_for = {ev.memory_id: self._evidence_line(ev, used) for ev in result.evidence}
             # P1-2: claim atomically (filter + record in one transaction) so two
             # concurrent prefetches of the same session can never both deliver a row.
             claimed = store.claim_injections(
@@ -564,15 +592,33 @@ class LedgerProvider(MemoryProvider):
             text = self._assemble(selected, line_for, result, sid, ref) if selected else ""
         except Exception as exc:  # recall must never break a turn
             err = f"{type(exc).__name__}: {exc}"
-            self._remember_recall(sid, query, [], None, error=err)
-            self._record_obs(sid, query, [], None, started, error=err, cached=cached)
+            self._remember_recall(sid, used, [], None, error=err)
+            self._record_obs(
+                sid,
+                query,
+                [],
+                None,
+                started,
+                error=err,
+                cached=cached,
+                used_query=used,
+                used_flags=used_flags,
+            )
             return ""
         # Observed segment ends before _remember_recall (design §3.1: _run_search
         # + claim + assemble); ledger/status bookkeeping is not recall latency.
         elapsed_ms = (_time.perf_counter() - started) * 1000.0
-        self._remember_recall(sid, query, selected, result)
+        self._remember_recall(sid, used, selected, result)
         row_id = self._record_obs(
-            sid, query, selected, result, started, elapsed_ms=elapsed_ms, cached=cached
+            sid,
+            query,
+            selected,
+            result,
+            started,
+            elapsed_ms=elapsed_ms,
+            cached=cached,
+            used_query=used,
+            used_flags=used_flags,
         )
         if selected:
             # The anchor batch carries the obs row id so the delivery segment
@@ -626,6 +672,8 @@ class LedgerProvider(MemoryProvider):
         error: str = "",
         cached: bool = False,
         elapsed_ms: float | None = None,
+        used_query: str | None = None,
+        used_flags: Sequence[str] = (),
     ) -> int | None:
         """Write one obs recall event; runs outside ``self._lock`` (design §2.2).
 
@@ -658,6 +706,9 @@ class LedgerProvider(MemoryProvider):
                 profile=self._profile,
                 project=self._project,
                 cold_start=bool(getattr(result, "cold_start", False)),
+                used_query=used_query,
+                used_flags=used_flags,
+                deadline_hit=bool(getattr(result, "deadline_hit", False)),
             )
             row_id = obs.record_recall(event)
             # E4: rare-word sets for the batch come from the cached df table; an
@@ -1409,6 +1460,7 @@ class LedgerProvider(MemoryProvider):
                 per_tier_limit=self._per_tier_limit,
                 final_limit=limit,
                 min_coverage=self._min_coverage,
+                deadline_ms=0,  # memory_search is an explicit tool call: no deadline
             )
             evidence = list(result.evidence)
             # B01: user tags are an ADDITIONAL (OR-among-themselves) filter on top

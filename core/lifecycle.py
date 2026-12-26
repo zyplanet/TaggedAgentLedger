@@ -221,6 +221,7 @@ def record_access(
         row = conn.execute(
             "SELECT weight FROM memories WHERE id = ?", (memory_id,)
         ).fetchone()
+    store.mark_dirty()
     return float(row["weight"]) if row is not None else None
 
 

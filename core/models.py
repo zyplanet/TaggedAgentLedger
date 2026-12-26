@@ -95,3 +95,6 @@ class TieredResult:
     # Pure diagnostic (obs, E30-2): True when this search was the first one in
     # the process for this store (index build / cold start).
     cold_start: bool = False
+    # Pure diagnostic (obs): True when the internal deadline cut this tiered
+    # search short (remaining tiers returned partial/empty results).
+    deadline_hit: bool = False
