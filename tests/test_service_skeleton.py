@@ -326,3 +326,142 @@ def test_service_cli_loopback_probe(tmp_path):
     stale = ServiceClient(svc_dir / "service.json")
     with pytest.raises(ServiceError):
         stale.call("tools.list", timeout=1.0)
+
+
+# -- service.stop / --stop / restart / stale handling ------------------------
+
+
+def test_service_stop_rpc_returns_ok_and_cleans_up(service_server, tmp_path):
+    state, _httpd = service_server
+    status, payload = _raw_post(
+        state.port,
+        "service.stop",
+        json.dumps({"id": "stop1", "instance": "", "params": {}}).encode(),
+        token=state.token,
+    )
+    assert status == 200 and payload["ok"] is True and payload["result"]["stopping"] is True
+    sj = tmp_path / "service.json"
+    deadline = time.time() + 8
+    while time.time() < deadline and sj.exists():
+        time.sleep(0.05)
+    assert not sj.exists()
+    assert state.stop_event.is_set()
+    assert state.instances == {}
+
+
+def _svc_env(tmp_path: Path, svc_dir: Path) -> dict:
+    env = dict(os.environ)
+    env["HERMES_MEMORY_DB"] = str(tmp_path / "cli.db")
+    env["HERMES_MEMORY_HOME"] = str(svc_dir)
+    env.pop("LEDGER_SERVICE_JSON", None)
+    py_path = [str(ROOT)]
+    if AGENT_DIR.is_dir():
+        py_path.append(str(AGENT_DIR))
+    if env.get("PYTHONPATH"):
+        py_path.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_path)
+    return env
+
+
+def _wait_json(path: Path, timeout: float = 15.0) -> dict:
+    end = time.time() + timeout
+    while time.time() < end:
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        time.sleep(0.05)
+    raise AssertionError(f"service.json not written at {path}")
+
+
+def test_cli_stop_stale_and_alive_pid_safety(tmp_path):
+    svc_dir = tmp_path / "svc"
+    svc_dir.mkdir()
+    env = _svc_env(tmp_path, svc_dir)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "service", "run", "--port", "0", "--state-dir", str(svc_dir)],
+        cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        info = _wait_json(svc_dir / "service.json")
+        assert info["pid"] == proc.pid
+        stop = subprocess.run(
+            [sys.executable, "-m", "service", "stop", "--state-dir", str(svc_dir)],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=25,
+        )
+        assert stop.returncode == 0, stop.stdout + stop.stderr
+        assert proc.wait(timeout=15) == 0
+        assert not (svc_dir / "service.json").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # stale file with a dead pid and refused port -> removed, rc 0
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    (stale / "service.json").write_text(json.dumps({
+        "protocol": 1, "pid": 999999, "port": 1, "token": "x" * 64,
+        "started_at": "2026-01-01T00:00:00+00:00", "server_version": "stale",
+    }), encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, "-m", "service", "--stop", "--state-dir", str(stale)],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (stale / "service.json").exists()
+
+    # live pid + refused port -> file kept, non-zero exit (never delete a live instance's file)
+    alive = tmp_path / "alive"
+    alive.mkdir()
+    (alive / "service.json").write_text(json.dumps({
+        "protocol": 1, "pid": os.getpid(), "port": 1, "token": "y" * 64,
+        "started_at": "2026-01-01T00:00:00+00:00", "server_version": "alive",
+    }), encoding="utf-8")
+    r2 = subprocess.run(
+        [sys.executable, "-m", "service", "--stop", "--state-dir", str(alive)],
+        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert r2.returncode != 0
+    assert (alive / "service.json").exists()
+
+
+def test_cli_restart_replaces_process_same_port(tmp_path):
+    import urllib.request
+
+    svc_dir = tmp_path / "rsvc"
+    svc_dir.mkdir()
+    env = _svc_env(tmp_path, svc_dir)
+    old = subprocess.Popen(
+        [sys.executable, "-m", "service", "run", "--port", "0", "--state-dir", str(svc_dir)],
+        cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    new_pid = 0
+    try:
+        info_old = _wait_json(svc_dir / "service.json")
+        assert info_old["pid"] == old.pid
+        res = subprocess.run(
+            [sys.executable, "-m", "service", "restart", "--state-dir", str(svc_dir)],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=40,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert old.wait(timeout=15) == 0
+        info_new = _wait_json(svc_dir / "service.json")
+        new_pid = int(info_new["pid"])
+        assert new_pid != old.pid
+        assert info_new["port"] == info_old["port"]
+        with urllib.request.urlopen(f"http://127.0.0.1:{info_new['port']}/v1/health", timeout=5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        assert health["ok"] is True and health["result"]["pid"] == new_pid
+    finally:
+        if old.poll() is None:
+            old.kill()
+        if new_pid:
+            subprocess.run(
+                [sys.executable, "-m", "service", "stop", "--state-dir", str(svc_dir)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=25,
+            )
+            deadline = time.time() + 10
+            while time.time() < deadline and (svc_dir / "service.json").exists():
+                time.sleep(0.05)
+    assert not (svc_dir / "service.json").exists()
