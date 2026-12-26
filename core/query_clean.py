@@ -39,6 +39,9 @@ MAX_PREFETCH_QUERY_CHARS = 800
 HEAD_CHARS = 400
 TAIL_CHARS = 399
 WORD_BACKOFF_CHARS = 40
+# memory_search tool query limit (separate from the prefetch constant above;
+# the tool only truncates, it never strips role headers or code blocks).
+MAX_TOOL_QUERY_CHARS = 2000
 
 FLAG_LAST_USER = "last_user"
 FLAG_CODE_BLOCK = "code_block"
@@ -171,20 +174,37 @@ def _first_space(text: str, lo: int, hi: int) -> int | None:
     return None
 
 
-def _truncate(text: str, flags: set[str]) -> str:
-    """Head + tail window (<= 800 chars) with deterministic word-boundary backoff."""
-    if len(text) <= MAX_PREFETCH_QUERY_CHARS:
-        return text
-    flags.add(FLAG_TRUNCATED)
-    head_end = HEAD_CHARS
+def truncate_text(text: str, limit: int = MAX_PREFETCH_QUERY_CHARS) -> tuple[str, bool]:
+    """Deterministic head + tail window with a word-boundary backoff.
+
+    Returns ``(result, truncated)``; ``result`` never exceeds ``limit`` chars
+    (``head = limit // 2``, ``tail = limit - head - 1``, joined by ``"\\n"``).
+    Shared by the prefetch cleaner (``limit=800``) and the memory_search tool
+    (``limit=2000``), so the boundary rule lives in exactly one place.
+    """
+    if limit < 3:
+        raise ValueError(f"limit is too small: {limit}")
+    if len(text) <= limit:
+        return text, False
+    head_chars = limit // 2
+    tail_chars = limit - head_chars - 1
+    head_end = head_chars
     cut = _last_space(text, max(0, head_end - WORD_BACKOFF_CHARS), head_end)
     if cut is not None:
         head_end = cut
-    tail_start = len(text) - TAIL_CHARS
+    tail_start = len(text) - tail_chars
     cut_tail = _first_space(text, tail_start, min(len(text), tail_start + WORD_BACKOFF_CHARS))
     if cut_tail is not None:
         tail_start = cut_tail + 1
-    return text[:head_end] + "\n" + text[tail_start:]
+    return text[:head_end] + "\n" + text[tail_start:], True
+
+
+def _truncate(text: str, flags: set[str]) -> str:
+    """Head + tail window (<= 800 chars) with deterministic word-boundary backoff."""
+    out, truncated = truncate_text(text, MAX_PREFETCH_QUERY_CHARS)
+    if truncated:
+        flags.add(FLAG_TRUNCATED)
+    return out
 
 
 def _clean_once(text: str, flags: set[str]) -> str:
@@ -229,8 +249,10 @@ __all__ = [
     "FLAG_TRUNCATED",
     "HEAD_CHARS",
     "MAX_PREFETCH_QUERY_CHARS",
+    "MAX_TOOL_QUERY_CHARS",
     "QUERY_USED_FLAG_ORDER",
     "TAIL_CHARS",
     "WORD_BACKOFF_CHARS",
     "clean_prefetch_query",
+    "truncate_text",
 ]

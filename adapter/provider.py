@@ -43,13 +43,17 @@ from core.obs.api import ObsRecorder
 from core.obs.model import build_event as _build_obs_event
 from core.paths import backup_paths as _backup_paths
 from core.paths import resolve_db_path
-from core.query_clean import clean_prefetch_query
+from core.query_clean import MAX_TOOL_QUERY_CHARS, clean_prefetch_query, truncate_text
 from core.store import (
     DEFAULT_SEARCH_DEADLINE_MS,
+    DEFAULT_WARM_WAIT_MS,
     ENV_SEARCH_DEADLINE_MS,
+    ENV_WARM_WAIT_MS,
     LedgerStore,
     budget_cap,
+    parse_deadline_ms,
     parse_search_deadline,
+    parse_warm_wait_ms,
 )
 from core.taxonomy import TaxonomyError, build_tags, content_hash, normalize_tag
 
@@ -61,6 +65,8 @@ DEFAULT_PER_TIER_LIMIT = 8
 MAX_ITEM_CHARS = 200  # D2: display snippet window; stored text/index tokens are never cut
 DEFAULT_MIN_COVERAGE = 0.0  # D1 admission OFF by default (ruling 32); env can turn it on
 ENV_MIN_COVERAGE = "LEDGER_MIN_COVERAGE"
+DEFAULT_TOOL_DEADLINE_MS = 2000.0  # P1-1: memory_search loose deadline
+ENV_TOOL_DEADLINE = "LEDGER_MEMORY_SEARCH_DEADLINE_MS"
 MAX_PENDING_BATCHES = 8  # FIFO of unanchored recall batches per session
 # C2: at most this many active rows go into the compaction carry text.
 CARRY_MAX_LINES = 20
@@ -229,8 +235,13 @@ def parse_min_coverage(raw: Any) -> tuple[float, str | None]:
     return value, None
 
 
+def parse_tool_deadline(raw: Any) -> tuple[float, str | None]:
+    """Parse ``LEDGER_MEMORY_SEARCH_DEADLINE_MS`` (default 2000ms, bad -> default + warning)."""
+    return parse_deadline_ms(raw, default=DEFAULT_TOOL_DEADLINE_MS, env_name=ENV_TOOL_DEADLINE)
+
+
 def _load_search_config() -> tuple[
-    tuple[int, int, int, int], int, int, float, float, str | None
+    tuple[int, int, int, int], int, int, float, float, float, float, str | None
 ]:
     """Tier budgets / limits / coverage admission / deadline from env.
 
@@ -260,16 +271,20 @@ def _load_search_config() -> tuple[
     deadline_ms, deadline_warning = parse_search_deadline(
         os.environ.get(ENV_SEARCH_DEADLINE_MS, "")
     )
-    warnings = [w for w in (warning, deadline_warning) if w]
+    tool_deadline_ms, tool_warning = parse_tool_deadline(
+        os.environ.get(ENV_TOOL_DEADLINE, "")
+    )
+    warm_wait_ms, warm_warning = parse_warm_wait_ms(os.environ.get(ENV_WARM_WAIT_MS, ""))
+    warnings = [w for w in (warning, deadline_warning, tool_warning, warm_warning) if w]
     cap = budget_cap(budgets, (True, True, True, True), True)
     if cap > final_limit:
         warnings.append(
             f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
             f" recall will fail until LEDGER_TIER_BUDGETS / LEDGER_FINAL_LIMIT are fixed"
         )
-    return budgets, final_limit, per_tier, min_coverage, deadline_ms, (
-        "; ".join(warnings) if warnings else None
-    )
+    return budgets, final_limit, per_tier, min_coverage, deadline_ms, tool_deadline_ms, (
+        warm_wait_ms
+    ), ("; ".join(warnings) if warnings else None)
 
 
 class LedgerProvider(MemoryProvider):
@@ -299,6 +314,8 @@ class LedgerProvider(MemoryProvider):
         self._per_tier_limit = DEFAULT_PER_TIER_LIMIT
         self._min_coverage = DEFAULT_MIN_COVERAGE
         self._deadline_ms = DEFAULT_SEARCH_DEADLINE_MS
+        self._tool_deadline_ms = DEFAULT_TOOL_DEADLINE_MS
+        self._warm_wait_ms = DEFAULT_WARM_WAIT_MS
         self._config_warning: str | None = None
         self._prefetch_cache: dict[str, tuple[str, TieredResult]] = {}
         # Recall batches whose carrier message row is not known yet: sid -> FIFO list
@@ -401,6 +418,8 @@ class LedgerProvider(MemoryProvider):
                 self._per_tier_limit,
                 self._min_coverage,
                 self._deadline_ms,
+                self._tool_deadline_ms,
+                self._warm_wait_ms,
                 self._config_warning,
             ) = _load_search_config()
             self._prefetch_cache = {}
@@ -425,6 +444,28 @@ class LedgerProvider(MemoryProvider):
                     self._store = None
             self._init_obs()
             self._refresh_obs_df()
+            self._start_prewarm()
+
+    def _start_prewarm(self) -> None:
+        """Kick the store's background single-flight index prewarm (P0-3).
+
+        Fail-open: a prewarm fault must never break initialize; the first
+        search then simply builds synchronously as before.
+        """
+        store = self._store
+        if store is None:
+            return
+        try:
+            scopes: list[tuple[list[str] | None, None]] = []
+            if self._session_id:
+                scopes.append(([normalize_tag(f"session:{self._session_id}")], None))
+            if self._project:
+                scopes.append(([normalize_tag(f"project:{self._project}")], None))
+            if self._profile:
+                scopes.append(([normalize_tag(f"profile:{self._profile}")], None))
+            store.start_prewarm(scopes)
+        except Exception:
+            pass
 
     def shutdown(self) -> None:
         with self._lock:
@@ -516,6 +557,7 @@ class LedgerProvider(MemoryProvider):
             final_limit=self._final_limit,
             min_coverage=self._min_coverage,
             deadline_ms=self._deadline_ms,
+            warm_wait_ms=self._warm_wait_ms,
         )
         try:
             result.cold_start = cold  # E30-2 diagnostic: first search builds the index
@@ -709,6 +751,7 @@ class LedgerProvider(MemoryProvider):
                 used_query=used_query,
                 used_flags=used_flags,
                 deadline_hit=bool(getattr(result, "deadline_hit", False)),
+                build_ms=float(getattr(result, "build_ms", 0.0) or 0.0),
             )
             row_id = obs.record_recall(event)
             # E4: rare-word sets for the batch come from the cached df table; an
@@ -1259,7 +1302,10 @@ class LedgerProvider(MemoryProvider):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "What to look for."},
+                        "query": {
+                            "type": "string",
+                            "description": "What to look for. Queries over 2000 characters are head/tail truncated.",
+                        },
                         "project": {"type": "string", "description": "Project scope; '*' searches every project."},
                         "tags": {"type": "array", "items": {"type": "string"}, "description": "Extra tag filter (OR)."},
                         "kind": {"type": ["string", "array"], "description": "Restrict to one or more kinds."},
@@ -1433,9 +1479,12 @@ class LedgerProvider(MemoryProvider):
         raise ValueError(f"unknown tool {tool_name!r}")
 
     def _tool_search(self, store: LedgerStore, args: dict[str, Any]) -> dict[str, Any]:
-        query = str(args.get("query") or "").strip()
-        if not query:
+        raw_query = str(args.get("query") or "").strip()
+        if not raw_query:
             raise ValueError("query is required")
+        # P1-1: the tool query is explicit agent input: deterministic head/tail
+        # truncation only (never the prefetch cleaner's role/code-block rules).
+        query, query_truncated = truncate_text(raw_query, MAX_TOOL_QUERY_CHARS)
         limit = max(1, min(int(args.get("limit") or 10), 50))
         kinds = _as_kind_list(args.get("kind"))
         raw_tags = args.get("tags")
@@ -1460,7 +1509,8 @@ class LedgerProvider(MemoryProvider):
                 per_tier_limit=self._per_tier_limit,
                 final_limit=limit,
                 min_coverage=self._min_coverage,
-                deadline_ms=0,  # memory_search is an explicit tool call: no deadline
+                deadline_ms=self._tool_deadline_ms,
+                warm_wait_ms=self._tool_deadline_ms,
             )
             evidence = list(result.evidence)
             # B01: user tags are an ADDITIONAL (OR-among-themselves) filter on top
@@ -1471,6 +1521,9 @@ class LedgerProvider(MemoryProvider):
                 "query": query,
                 "count": len(evidence),
                 "results": [_evidence_json(ev) for ev in evidence],
+                "query_used_len": len(query),
+                "query_truncated": query_truncated,
+                "deadline_hit": bool(result.deadline_hit),
                 "tiers": [
                     {
                         "tier": t.tier,
@@ -1497,6 +1550,8 @@ class LedgerProvider(MemoryProvider):
             kinds=kinds,
             limit=fetch,
             include_superseded=include_superseded,
+            deadline_ms=self._tool_deadline_ms,
+            warm_wait_ms=self._tool_deadline_ms,
         )
         evidence = list(res.evidence)
         if user_tags:
@@ -1507,6 +1562,9 @@ class LedgerProvider(MemoryProvider):
             "query": query,
             "count": len(evidence),
             "results": [_evidence_json(ev) for ev in evidence],
+            "query_used_len": len(query),
+            "query_truncated": query_truncated,
+            "deadline_hit": bool(getattr(res, "deadline_hit", False)),
         }
 
     def _tool_add(self, store: LedgerStore, args: dict[str, Any]) -> dict[str, Any]:

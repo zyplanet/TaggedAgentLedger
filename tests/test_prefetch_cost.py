@@ -77,18 +77,31 @@ def test_ledger_writes_do_not_invalidate_bm25_index(store):
     assert store._index_for(None, None) is idx
 
 
-def test_memory_writes_still_invalidate_index(store):
+def test_memory_writes_update_index_incrementally_and_delete_rebuilds(store):
     _seed(store)
     q = "部署脚本 日志 超时报警"
-    store.search(q, limit=5)
+    first = store.search(q, limit=5)
     idx = store._index_for(None, None)
+    assert idx is store._index  # P0-2: global scope reuses self._index
+    victim = first.evidence[-1].memory_id
     from core import lifecycle
 
     added = store.add(kind="fact", tags=["project:p1"], text="新增 部署 脚本 日志 行")
-    assert store._index_for(None, None) is not idx
-    idx2 = store._index_for(None, None)
-    assert lifecycle.delete(store, added.id)
-    assert store._index_for(None, None) is not idx2
+    # incremental add_document: same BM25 object, no full rebuild
+    assert store._index is idx
+    assert any(e.memory_id == added.id for e in store.search("新增 部署 日志", limit=10).evidence)
+    # supersede keeps the same object too (set_document in place)
+    updated = store.add(kind="fact", tags=["project:p1"], text="替换 部署 脚本 日志 行")
+    assert lifecycle.supersede(store, added.id, updated.id)
+    ok = store.search("替换 部署 日志", limit=10)
+    assert store._index is idx
+    assert any(e.memory_id == updated.id for e in ok.evidence)
+    # physical delete of an indexed row cannot be applied incrementally
+    # (vendor has no remove): the next sync rebuilds the global index
+    assert lifecycle.delete(store, victim)
+    res = store.search(q, limit=10)
+    assert store._index is not idx
+    assert all(e.memory_id != victim for e in res.evidence)
 
 
 # -- P0-A: query terms computed once per index call --------------------------
@@ -569,7 +582,7 @@ def test_queue_prefetch_cache_key_uses_used_query(tmp_path, db_path):
         p.shutdown()
 
 
-def test_memory_search_tool_passes_deadline_zero(db_path, monkeypatch):
+def test_memory_search_tool_passes_tool_deadline(db_path, monkeypatch):
     LedgerProvider = _provider_cls()
     p = LedgerProvider()
     _init_provider(p)
@@ -587,7 +600,11 @@ def test_memory_search_tool_passes_deadline_zero(db_path, monkeypatch):
         monkeypatch.setattr(store, "tiered_search", spy)
         out = json.loads(p.handle_tool_call("memory_search", {"query": "TPOT", "tiers": True}))
         assert out["count"] >= 1
-        assert seen.get("deadline_ms") == 0
+        # P1-1: the tool uses its own loose deadline (default 2000ms), no longer 0
+        assert seen.get("deadline_ms") == 2000.0
+        assert out["deadline_hit"] is False
+        assert out["query_truncated"] is False
+        assert out["query_used_len"] == len("TPOT")
     finally:
         p.shutdown()
 

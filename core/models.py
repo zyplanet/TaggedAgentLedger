@@ -62,6 +62,9 @@ class SearchResult:
     evidence: list[Evidence] = field(default_factory=list)
     searched: int = 0
     redirected: int = 0
+    # P1-1: True when the single-scope deadline cut the candidate loop short
+    # (partial results are returned; ``deadline_ms <= 0`` never sets it).
+    deadline_hit: bool = False
 
 
 @dataclass(slots=True)
@@ -98,3 +101,6 @@ class TieredResult:
     # Pure diagnostic (obs): True when the internal deadline cut this tiered
     # search short (remaining tiers returned partial/empty results).
     deadline_hit: bool = False
+    # Pure diagnostic (obs, P0-1): synchronous index build/rebuild time inside
+    # this call (incremental maintenance included; prewarm time excluded).
+    build_ms: float = 0.0
