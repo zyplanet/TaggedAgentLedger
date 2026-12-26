@@ -104,3 +104,7 @@ class TieredResult:
     # Pure diagnostic (obs, P0-1): synchronous index build/rebuild time inside
     # this call (incremental maintenance included; prewarm time excluded).
     build_ms: float = 0.0
+    # Phase attribution (obs phase_json, frozen keys): prepare_ms / lock_wait_ms
+    # / tiers_ms / other_ms / sync (clean|incremental|full) / dirty
+    # (none|local|external|both).
+    phase: dict = field(default_factory=dict)

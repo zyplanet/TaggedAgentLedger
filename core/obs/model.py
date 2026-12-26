@@ -13,7 +13,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 SCHEMA_VERSION = 1
 
@@ -146,6 +146,9 @@ class RecallEvent:
     # recall (incremental maintenance included; prewarm thread excluded);
     # 0 on old rows = not recorded.
     build_ms: float = 0.0
+    # Additive column phase_json (frozen keys: prepare_ms, lock_wait_ms,
+    # tiers_ms, other_ms, sync, dirty); {} on old rows = not recorded.
+    phase: dict[str, Any] = field(default_factory=dict)
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -180,6 +183,11 @@ class RecallEvent:
             self.query_used_flags,
             int(self.deadline_hit or 0),
             round(float(self.build_ms or 0.0), 3),
+            (
+                json.dumps(self.phase, ensure_ascii=False, separators=(",", ":"))
+                if self.phase
+                else ""
+            ),
         )
 
 
@@ -190,7 +198,7 @@ ROW_COLUMNS = (
     "search_ms", "search_source", "tiers_json", "items_json",
     "corpus_missing_json", "missed_json", "cold_start", "origin",
     "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
-    "build_ms",
+    "build_ms", "phase_json",
 )
 
 
@@ -238,6 +246,11 @@ def row_to_event(row: Any) -> RecallEvent:
         query_used_flags=_safe_get(get, "query_used_flags", ""),
         deadline_hit=int(_safe_get(get, "deadline_hit", 0)),
         build_ms=float(_safe_get(get, "build_ms", 0.0)),
+        phase=(
+            _maybe_json(_safe_get(get, "phase_json", ""))
+            if _safe_get(get, "phase_json", "")
+            else {}
+        ),
     )
 
 
@@ -254,6 +267,51 @@ def _query_terms(query: str) -> int:
         return len(dict.fromkeys(raw))
     except Exception:
         return len([t for t in (query or "").split() if t])
+
+
+PHASE_KEYS = ("prepare_ms", "lock_wait_ms", "tiers_ms", "other_ms", "sync", "dirty")
+_PHASE_SYNC = frozenset({"clean", "incremental", "full"})
+_PHASE_DIRTY = frozenset({"none", "local", "external", "both"})
+_MAX_PHASE_STR = 64
+MAX_TIERS_JSON_CHARS = 8192
+
+
+def phase_projection(phase: Any) -> dict[str, Any]:
+    """Freeze phase_json to the six keys, fixed value shapes, bounded strings."""
+    if not phase:
+        return {}
+    out: dict[str, Any] = {}
+    for key in PHASE_KEYS:
+        value = phase.get(key) if isinstance(phase, Mapping) else getattr(phase, key, None)
+        if key == "sync":
+            s = str(value or "clean")
+            out[key] = (s if s in _PHASE_SYNC else "clean")[:_MAX_PHASE_STR]
+        elif key == "dirty":
+            s = str(value or "none")
+            out[key] = (s if s in _PHASE_DIRTY else "none")[:_MAX_PHASE_STR]
+        else:
+            try:
+                out[key] = round(float(value or 0.0), 3)
+            except (TypeError, ValueError):
+                out[key] = 0.0
+    return out
+
+
+def cap_tiers_json(tiers: list[dict[str, Any]], limit: int = MAX_TIERS_JSON_CHARS) -> list[dict[str, Any]]:
+    """Keep one event's tiers_json <= limit chars by trimming matched_ids tail-first."""
+    payload = json.dumps(tiers, ensure_ascii=False, separators=(",", ":"))
+    if len(payload) <= limit:
+        return tiers
+    out = [dict(t) for t in tiers]
+    for t in reversed(out):
+        ids = list(t.get("matched_ids") or [])
+        while ids and len(payload) > limit:
+            ids.pop()
+            t["matched_ids"] = ids
+            payload = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        if len(payload) <= limit:
+            break
+    return out
 
 
 def tier_projection(trace: Any) -> dict[str, Any]:
@@ -320,6 +378,7 @@ def build_event(
     used_flags: Sequence[str] = (),
     deadline_hit: bool = False,
     build_ms: float = 0.0,
+    phase: Mapping[str, Any] | None = None,
 ) -> RecallEvent:
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
 
@@ -399,7 +458,7 @@ def build_event(
         duration_ms=round(float(timings.get("duration_ms") or 0.0), 3),
         search_ms=round(float(timings.get("search_ms") or 0.0), 3),
         search_source=source,
-        tiers=[tier_projection(t) for t in tier_traces],
+        tiers=cap_tiers_json([tier_projection(t) for t in tier_traces]),
         items=[item_projection(ev) for ev in injected[:MAX_ITEMS]],
         corpus_missing=corpus_missing,
         missed=missed,
@@ -412,6 +471,7 @@ def build_event(
         query_used_flags=",".join(str(f) for f in (used_flags or ()) if str(f)),
         deadline_hit=1 if deadline_hit else 0,
         build_ms=round(float(build_ms or 0.0), 3),
+        phase=phase_projection(phase if phase is not None else getattr(result, "phase", None)),
     )
 
 

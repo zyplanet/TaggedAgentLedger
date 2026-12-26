@@ -658,3 +658,70 @@ def test_prewarm_pauses_gc_only_for_the_build_and_restores(store, monkeypatch):
         assert not _gc.isenabled()
     finally:
         _gc.enable()
+
+
+# -- P1-cheap: light meta rows + SQL-only plan probe -------------------------
+
+
+def test_meta_rows_exclude_tokens_and_plan_uses_sql_only(store, db_path, monkeypatch):
+    _seed(store)
+    store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
+    rows = store._meta_rows()
+    assert rows and "tokens" not in rows[0].keys()
+    assert len(store._meta_key(rows[0])) == 5  # no tokens blob in the snapshot key
+
+    # external write (another store on the same DB) -> prepare() must answer
+    # from the aggregate SQL probe, not from a full meta scan
+    other = LedgerStore(db_path, force_branch=store._force_branch)
+    try:
+        other.add(kind="fact", tags=["project:p1"], text="外部 写入 部署 日志 探测")
+    finally:
+        other.close()
+
+    calls = {"n": 0}
+    orig = store._meta_rows
+
+    def spy():
+        calls["n"] += 1
+        return orig()
+
+    monkeypatch.setattr(store, "_meta_rows", spy)
+    assert store._plan_sync() == "incremental"
+    assert calls["n"] == 0  # SQL-only probe
+    assert store.prepare() is True
+    assert calls["n"] == 0  # prepare did not meta-scan either
+    # the search itself syncs once (single meta read)
+    res = store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
+    assert res.deadline_hit is False and res.evidence
+    assert calls["n"] == 1
+
+
+def test_plan_sync_reports_full_on_delete_without_meta_scan(store, monkeypatch):
+    _seed(store)
+    store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
+    victim = store.search("部署脚本", limit=1).evidence[0].memory_id
+    assert lifecycle.delete(store, victim)
+    orig = store._meta_rows
+    monkeypatch.setattr(store, "_meta_rows", lambda: (_ for _ in ()).throw(AssertionError("meta scan")))
+    assert store._plan_sync() == "full"
+    monkeypatch.setattr(store, "_meta_rows", orig)
+
+
+def test_external_write_then_search_matches_fresh(store, db_path):
+    _seed(store)
+    q = "部署脚本 日志 超时报警"
+    store.tiered_search(q, session_id="s1", project="p1", profile="dev")
+    other = LedgerStore(db_path, force_branch=store._force_branch)
+    try:
+        new = other.add(kind="fact", tags=["project:p1", "profile:dev"], text="外部新增 部署 日志 超时")
+        other.add(kind="decision", tags=["session:s1"], text="外部新增 决策 缓存 日志")
+    finally:
+        other.close()
+    assert store.prepare() is True
+    res = store.tiered_search(q, session_id="s1", project="p1", profile="dev")
+    assert any(e.memory_id == new.id for e in res.evidence)
+    fresh = LedgerStore(db_path, force_branch=store._force_branch)
+    try:
+        _assert_same_results(store, fresh, _queries())
+    finally:
+        fresh.close()

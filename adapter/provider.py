@@ -45,6 +45,7 @@ from core.paths import backup_paths as _backup_paths
 from core.paths import resolve_db_path
 from core.query_clean import MAX_TOOL_QUERY_CHARS, clean_prefetch_query, truncate_text
 from core.store import (
+    MAX_CONTENT_CHARS,
     DEFAULT_SEARCH_DEADLINE_MS,
     DEFAULT_WARM_WAIT_MS,
     ENV_SEARCH_DEADLINE_MS,
@@ -68,6 +69,20 @@ ENV_MIN_COVERAGE = "LEDGER_MIN_COVERAGE"
 DEFAULT_TOOL_DEADLINE_MS = 2000.0  # P1-1: memory_search loose deadline
 ENV_TOOL_DEADLINE = "LEDGER_MEMORY_SEARCH_DEADLINE_MS"
 MAX_PENDING_BATCHES = 8  # FIFO of unanchored recall batches per session
+# V1 entry caps (issues/2026-12-27_entry-validation-and-rust-spike.md §1.1)
+MAX_SYNC_USER_CHARS = 100_000
+MAX_SYNC_ASSISTANT_CHARS = 100_000
+MAX_SYNC_MESSAGES = 200
+MAX_SYNC_MESSAGES_CHARS = 200_000
+MAX_ON_MEMORY_WRITE_CHARS = 100_000
+MAX_ID_CHARS = 128
+MAX_DUPLICATE_GROUPS = 200
+MAX_ANCHOR_IDS = 1000
+MAX_ANCHOR_CARRIER_CHARS = 128
+MAX_TOOL_ARGS_CHARS = 256_000
+MAX_TOOL_TAGS = 64
+MAX_TAG_CHARS = 128
+MAX_TOOL_KINDS = 32
 # C2: at most this many active rows go into the compaction carry text.
 CARRY_MAX_LINES = 20
 ANCHOR_REF_BYTES = 4  # ref=<8 hex chars> in the recall header line
@@ -155,6 +170,88 @@ def _project_from_cwd(cwd: str | None, hermes_home: str | None) -> str:
     meaningless ``project:hermes``.
     """
     return resolve_project(cwd=cwd or None, hermes_home=hermes_home or None)
+
+
+def _truncate_chars(text: Any, limit: int) -> tuple[str, bool]:
+    value = text if isinstance(text, str) else str(text or "")
+    if len(value) <= limit:
+        return value, False
+    return value[:limit], True
+
+
+def _trim_messages(
+    messages: Any,
+    max_count: int = MAX_SYNC_MESSAGES,
+    max_chars: int = MAX_SYNC_MESSAGES_CHARS,
+) -> tuple[Any, bool]:
+    """Keep the last ``max_count`` messages within ``max_chars`` total text."""
+    if not isinstance(messages, (list, tuple)):
+        return messages, False
+    msgs = list(messages)
+    truncated = False
+    if len(msgs) > max_count:
+        msgs = msgs[-max_count:]
+        truncated = True
+    kept_rev: list[Any] = []
+    total = 0
+    for m in reversed(msgs):
+        try:
+            text = message_text(m) if isinstance(m, dict) else str(m)
+        except Exception:
+            text = ""
+        text = text or ""
+        if total + len(text) > max_chars:
+            truncated = True
+            continue
+        kept_rev.append(m)
+        total += len(text)
+    if len(kept_rev) != len(msgs):
+        truncated = True
+    return list(reversed(kept_rev)), truncated
+
+
+def _validate_tags_arg(raw_tags: Any, *, name: str = "tags") -> list[str]:
+    if isinstance(raw_tags, str):
+        raw_tags = [t for t in raw_tags.replace(",", " ").split() if t]
+    if raw_tags is None:
+        return []
+    if not isinstance(raw_tags, (list, tuple)):
+        raise ValueError(f"{name} must be a list of strings")
+    tags = [str(t) for t in raw_tags]
+    if len(tags) > MAX_TOOL_TAGS:
+        raise ValueError(f"{name} has {len(tags)} entries, over {MAX_TOOL_TAGS}")
+    for t in tags:
+        if len(t) > MAX_TAG_CHARS:
+            raise ValueError(f"{name} entry longer than {MAX_TAG_CHARS} chars")
+    return tags
+
+
+def _require_id(args: dict[str, Any], key: str) -> str:
+    value = args.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} is required")
+    if len(value) > MAX_ID_CHARS:
+        raise ValueError(f"{key} is longer than {MAX_ID_CHARS} chars")
+    return value
+
+
+def _clamp_float(
+    raw: Any, default: float, lo: float, hi: float, *, name: str, lo_open: bool = False, warnings: list[str]
+) -> float:
+    try:
+        value = float(raw)
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("nan")
+    except (TypeError, ValueError):
+        warnings.append(f"{name}={raw!r} invalid, using default {default}")
+        return default
+    ok_lo = value > lo if lo_open else value >= lo
+    if not (ok_lo and value <= hi):
+        warnings.append(f"{name}={value!r} out of range, clamped")
+        value = min(max(value, lo), hi)
+        if lo_open and value == lo:
+            value = default
+    return value
 
 
 def _turn_text(user_content: str, assistant_content: str) -> str:
@@ -752,6 +849,7 @@ class LedgerProvider(MemoryProvider):
                 used_flags=used_flags,
                 deadline_hit=bool(getattr(result, "deadline_hit", False)),
                 build_ms=float(getattr(result, "build_ms", 0.0) or 0.0),
+                phase=getattr(result, "phase", None),
             )
             row_id = obs.record_recall(event)
             # E4: rare-word sets for the batch come from the cached df table; an
@@ -1052,12 +1150,27 @@ class LedgerProvider(MemoryProvider):
             if store is None:
                 return
             sid = session_id or self._session_id
+            warn_notes: list[str] = []
             if messages:
+                messages, msgs_trunc = _trim_messages(messages)
+                if msgs_trunc:
+                    warn_notes.append(
+                        f"sync_turn messages truncated (last {MAX_SYNC_MESSAGES} / <={MAX_SYNC_MESSAGES_CHARS} chars)"
+                    )
                 self._anchor_from_messages(sid, messages)
                 # C2: reconcile only when the transcript carries a compression
                 # summary (the gate itself checks that and is a no-op otherwise).
                 self._reconcile_after_compression(sid, messages)
-            text = _turn_text(user_content, assistant_content)
+            user_text, user_tr = _truncate_chars(user_content, MAX_SYNC_USER_CHARS)
+            asst_text, asst_tr = _truncate_chars(assistant_content, MAX_SYNC_ASSISTANT_CHARS)
+            if user_tr or asst_tr:
+                warn_notes.append("sync_turn content truncated to per-field cap")
+            text = _turn_text(user_text, asst_text)
+            text, text_tr = _truncate_chars(text, MAX_CONTENT_CHARS)
+            if text_tr:
+                warn_notes.append(f"sync_turn turn text truncated to {MAX_CONTENT_CHARS} chars")
+            if warn_notes:
+                self._warn_memory_write("; ".join(warn_notes))
             if not text.strip():
                 return
             if self._should_dedupe(sid, text):
@@ -1066,7 +1179,7 @@ class LedgerProvider(MemoryProvider):
                 project=self._project,
                 profile=self._profile,
                 session=sid or None,
-                topics=heuristic_topics(user_content),
+                topics=heuristic_topics(user_text),
             )
             try:
                 store.add(
@@ -1093,6 +1206,11 @@ class LedgerProvider(MemoryProvider):
             if store is None or self._agent_context not in ("", "primary"):
                 return
             meta = metadata or {}
+            content, content_tr = _truncate_chars(content, MAX_ON_MEMORY_WRITE_CHARS)
+            if content_tr:
+                self._warn_memory_write(
+                    f"on_memory_write content truncated to {MAX_ON_MEMORY_WRITE_CHARS} chars"
+                )
             action = (action or "").strip().lower()
             kind = "preference" if target == "user" else "fact"
             # Ruling 32: mirror rows carry the same project scope as memory_add
@@ -1103,6 +1221,8 @@ class LedgerProvider(MemoryProvider):
                 extra=["scope:builtin", f"target:{target or 'memory'}"],
             )
             previous = meta.get("previous_content")
+            if isinstance(previous, str) and len(previous) > MAX_ON_MEMORY_WRITE_CHARS:
+                previous, _pt = _truncate_chars(previous, MAX_ON_MEMORY_WRITE_CHARS)
             try:
                 if action == "add":
                     store.add(kind=kind, tags=tags, text=content, source="memory_mirror",
@@ -1150,10 +1270,15 @@ class LedgerProvider(MemoryProvider):
         store = self._store
         if store is None or not self._session_id:
             return 0
+        ids = [
+            str(mid) for mid in list(memory_ids or [])[:MAX_ANCHOR_IDS]
+            if isinstance(mid, str) and 0 < len(mid) <= MAX_ID_CHARS
+        ]
+        carrier = _truncate_chars(carrier_message_id or "", MAX_ANCHOR_CARRIER_CHARS)[0]
         versions = store.ledger_versions(self._session_id)
         items = [
-            (mid, versions[mid], carrier_message_id)
-            for mid in memory_ids
+            (mid, versions[mid], carrier)
+            for mid in ids
             if mid in versions
         ]
         if not items:
@@ -1399,6 +1524,13 @@ class LedgerProvider(MemoryProvider):
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
         args = args if isinstance(args, dict) else {}
         try:
+            if len(_dumps(args)) > MAX_TOOL_ARGS_CHARS:
+                return _dumps({
+                    "error": f"ValueError: tool args JSON over {MAX_TOOL_ARGS_CHARS} chars"
+                })
+        except Exception:
+            return _dumps({"error": "ValueError: tool args not serialisable"})
+        try:
             result = self._handle_tool(tool_name, args)
         except TaxonomyError as exc:
             return _dumps({"error": str(exc)})
@@ -1417,15 +1549,19 @@ class LedgerProvider(MemoryProvider):
         if tool_name == "memory_add":
             return self._tool_add(store, args)
         if tool_name == "memory_supersede":
-            changed = lifecycle.supersede(store, str(args["old_id"]), str(args["new_id"]))
+            old_id = _require_id(args, "old_id")
+            new_id = _require_id(args, "new_id")
+            changed = lifecycle.supersede(store, old_id, new_id)
             return {"ok": True, "changed": changed}
         if tool_name == "memory_delete":
-            ok = lifecycle.delete(store, str(args["memory_id"]), reason=str(args.get("reason") or "manual"))
+            memory_id = _require_id(args, "memory_id")
+            ok = lifecycle.delete(store, memory_id, reason=str(args.get("reason") or "manual"))
             return {"ok": ok}
         if tool_name == "memory_restore":
+            memory_id = _require_id(args, "memory_id")
             restored = lifecycle.restore(
                 store,
-                memory_id=args.get("memory_id"),
+                memory_id=memory_id,
                 session_id=args.get("session_id"),
             )
             return {"ok": restored > 0, "restored": restored}
@@ -1434,17 +1570,37 @@ class LedgerProvider(MemoryProvider):
             if min_size < 2:
                 raise ValueError(f"min_size must be >= 2, got {min_size}")
             groups = lifecycle.duplicates(store, min_size=min_size)
-            return {"groups": groups, "count": len(groups)}
+            total = len(groups)
+            capped = groups[:MAX_DUPLICATE_GROUPS]
+            out = {"groups": capped, "count": total, "returned": len(capped),
+                   "truncated": total > len(capped)}
+            return out
         if tool_name == "memory_decay":
             dry_run = bool(args.get("dry_run", True))
-            factor = float(args.get("factor", 0.95))
-            floor = float(args.get("floor", 0.2))
-            max_fraction = float(args.get("max_fraction", 0.5))
+            warnings: list[str] = []
+            factor = _clamp_float(
+                args.get("factor", 0.95), 0.95, 0.0, 1.0, name="factor",
+                lo_open=True, warnings=warnings,
+            )
+            floor = _clamp_float(
+                args.get("floor", 0.2), 0.2, 0.0, 1.0, name="floor", warnings=warnings,
+            )
+            if floor >= 1.0:
+                warnings.append("floor=1.0 clamped to default")
+                floor = 0.2
+            max_fraction = _clamp_float(
+                args.get("max_fraction", 0.5), 0.5, 0.0, 1.0, name="max_fraction",
+                lo_open=True, warnings=warnings,
+            )
             decay_out = lifecycle.decay(store, factor=factor, dry_run=dry_run)
             prune_out = lifecycle.prune(
                 store, floor=floor, dry_run=dry_run, max_fraction=max_fraction
             )
-            return {"decay": decay_out, "prune": prune_out}
+            return {
+                "decay": decay_out,
+                "prune": prune_out,
+                "config_warning": "; ".join(warnings) if warnings else None,
+            }
         if tool_name == "memory_stats":
             stats = store.stats()
             stats["anchor"] = self._anchor_snapshot()
@@ -1487,11 +1643,9 @@ class LedgerProvider(MemoryProvider):
         query, query_truncated = truncate_text(raw_query, MAX_TOOL_QUERY_CHARS)
         limit = max(1, min(int(args.get("limit") or 10), 50))
         kinds = _as_kind_list(args.get("kind"))
-        raw_tags = args.get("tags")
-        if isinstance(raw_tags, str):
-            raw_tags = [t for t in raw_tags.replace(",", " ").split() if t]
-        if not isinstance(raw_tags, (list, tuple)):
-            raw_tags = []
+        if kinds is not None and len(kinds) > MAX_TOOL_KINDS:
+            raise ValueError(f"kind has {len(kinds)} entries, over {MAX_TOOL_KINDS}")
+        raw_tags = _validate_tags_arg(args.get("tags") or [])
         user_tags = [normalize_tag(t) for t in raw_tags]
         project = args.get("project", self._project)
         if project is None or str(project).strip() == "":
@@ -1578,6 +1732,7 @@ class LedgerProvider(MemoryProvider):
             extra = [t for t in extra.replace(",", " ").split() if t]
         if not isinstance(extra, (list, tuple)):
             raise TaxonomyError("tags must be a list of strings")
+        extra = _validate_tags_arg(list(extra))
         project = args.get("project", self._project)
         project_slug_arg = None if project in (None, "", "*") else str(project)
         # B02: tool-written rows carry the same scope tags as every other write
