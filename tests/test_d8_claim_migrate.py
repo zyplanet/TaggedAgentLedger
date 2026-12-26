@@ -99,7 +99,7 @@ def _provider(tmp_path, monkeypatch):
     return p
 
 
-def test_compression_switch_migrates_ledger_without_reinjection(tmp_path, monkeypatch):
+def test_compression_switch_migrates_ledger_and_reconcile_allows_reinjection(tmp_path, monkeypatch):
     p = _provider(tmp_path, monkeypatch)
     st = p._store
     assert st is not None
@@ -107,28 +107,40 @@ def test_compression_switch_migrates_ledger_without_reinjection(tmp_path, monkey
     b = st.add(kind="fact", tags=["project:alpha"], text="TPOT 延迟上限 40ms")
     assert p.prefetch("TPOT 延迟上限", session_id="s1")
     assert len(st.ledger_rows("s1")) == 2
-    p.anchor_carrier([a.id, b.id], "car-old")
+    assert all(st.ledger_rows("s1")[i]["carrier_line"] for i in range(2))
 
-    # host sequence: on_pre_compress (carrier alive -> nothing) then switch(reason="compression")
+    # host sequence: carrier alive -> carry text only, then switch(reason="compression")
     alive_msg = {"role": "user", "content": "q", "api_content": "q", "_row_id": 77,
                  "_DB_PERSISTED_MARKER": True}
     p.anchor_carrier([a.id, b.id], "77")
-    assert p.on_pre_compress([alive_msg]) == ""
+    assert p.on_pre_compress([alive_msg]).startswith("## ledger carry (pre-compression)")
 
     p.on_session_switch("s2", parent_session_id="s1", reset=False, reason="compression")
     assert p._session_id == "s2"
-    assert st.ledger_rows("s1") == []
+    assert st.ledger_rows("s1") == []  # only active rows were moved
     rows = {r["memory_id"]: r for r in st.ledger_rows("s2")}
     assert set(rows) == {a.id, b.id}
     assert all(r["carrier_message_id"] is None for r in rows.values())
+    assert all(r["carrier_line"] for r in rows.values())  # bytes travel with the row
     assert json.loads(p.handle_tool_call("memory_stats", {}))["ledger_migrated"] == 2
 
-    # migrated ledger suppresses re-injection in the new session
+    # migrated rows still suppress re-injection until the transcript is reconciled
     assert p.prefetch("TPOT 延迟上限", session_id="s2") == ""
-    # carrier is NULL (unanchored) -> on_pre_compress must not treat it as lost
+    # no anchored row in s2 yet -> on_pre_compress yields no carry text
     assert p.on_pre_compress([{"role": "user", "content": "别的", "_row_id": 90}]) == ""
-    p.shutdown()
 
+    # D13: the next sync_turn carrying the compaction summary settles the migrated
+    # rows through the unbound branch (carrier_line not in the surviving
+    # transcript) -> released -> claimable again
+    summary = {"role": "user", "content": "摘要：上一轮对话已折叠", "_compressed_summary": True,
+               "_row_id": 91}
+    p.sync_turn("继续", "好", session_id="s2", messages=[summary])
+    assert st.ledger_rows("s2") == []
+    stats = json.loads(p.handle_tool_call("memory_stats", {}))
+    assert stats["carrier"]["unbound_n"] == 2 and stats["carrier"]["released_n"] == 2
+    assert p.prefetch("TPOT 延迟上限", session_id="s2") != ""  # re-injectable
+    assert len(st.ledger_rows("s2")) == 2  # active again after re-claim
+    p.shutdown()
 
 @pytest.mark.parametrize("reason,reset", [("", False), ("compression", True), ("new", False)])
 def test_non_compression_or_reset_switch_does_not_migrate(tmp_path, monkeypatch, reason, reset):

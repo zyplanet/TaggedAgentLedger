@@ -58,6 +58,7 @@ DDL = (
       origin         TEXT    NOT NULL DEFAULT 'live',
       delivered_at   TEXT,
       channel        TEXT    NOT NULL DEFAULT 'recall'
+                     CHECK(channel IN ('recall','tool'))
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rq_day  ON recall_event(day)",
@@ -168,7 +169,7 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "recall_event": (
         ("cold_start", "cold_start INTEGER NOT NULL DEFAULT 0"),
         ("delivered_at", "delivered_at TEXT"),
-        ("channel", "channel TEXT NOT NULL DEFAULT 'recall'"),
+        ("channel", "channel TEXT NOT NULL DEFAULT 'recall' CHECK(channel IN ('recall','tool'))"),
     ),
     "obs_daily": (
         ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),
