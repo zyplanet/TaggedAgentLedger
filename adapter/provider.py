@@ -425,6 +425,28 @@ class LedgerProvider(MemoryProvider):
                     self._store = None
             self._init_obs()
             self._refresh_obs_df()
+            self._start_prewarm()
+
+    def _start_prewarm(self) -> None:
+        """Kick the store's background single-flight index prewarm (P0-3).
+
+        Fail-open: a prewarm fault must never break initialize; the first
+        search then simply builds synchronously as before.
+        """
+        store = self._store
+        if store is None:
+            return
+        try:
+            scopes: list[tuple[list[str] | None, None]] = []
+            if self._session_id:
+                scopes.append(([normalize_tag(f"session:{self._session_id}")], None))
+            if self._project:
+                scopes.append(([normalize_tag(f"project:{self._project}")], None))
+            if self._profile:
+                scopes.append(([normalize_tag(f"profile:{self._profile}")], None))
+            store.start_prewarm(scopes)
+        except Exception:
+            pass
 
     def shutdown(self) -> None:
         with self._lock:
@@ -709,6 +731,7 @@ class LedgerProvider(MemoryProvider):
                 used_query=used_query,
                 used_flags=used_flags,
                 deadline_hit=bool(getattr(result, "deadline_hit", False)),
+                build_ms=float(getattr(result, "build_ms", 0.0) or 0.0),
             )
             row_id = obs.record_recall(event)
             # E4: rare-word sets for the batch come from the cached df table; an

@@ -303,6 +303,16 @@ class LedgerStore:
         ] = {}
         self._data_version: int | None = None
         self._dirty = True
+        # P0-2: in-memory row snapshot (id -> (kind, tags, superseded_by,
+        # version, tokens, token_branch)) + rowid order, used to attribute a
+        # data_version/dirty change to concrete rows without a new table.
+        self._snapshot: dict[str, tuple] | None = None
+        self._row_order: list[str] = []
+        self._write_gen = 0
+        # P0-3: background single-flight prewarm state.
+        self._warming = False
+        self._warm_done: threading.Event | None = None
+        self._warm_thread: threading.Thread | None = None
 
     # -- connection / transactions ------------------------------------------
 
@@ -329,9 +339,12 @@ class LedgerStore:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
                     self.conn.execute("ROLLBACK")
-                    # A10: the cached index may hold rows from the rolled-back tx
+                    # A10: nothing in the rolled-back tx is visible any more;
+                    # flag a resync and bump the write generation (the
+                    # snapshot diff in _invalidate finds the real delta, no
+                    # wholesale scope-cache clear here).
                     self._dirty = True
-                    self._scope_cache = {}
+                    self._write_gen += 1
                 raise
             else:
                 self._tx_depth -= 1
@@ -354,6 +367,7 @@ class LedgerStore:
     def mark_dirty(self) -> None:
         with self._lock:
             self._dirty = True
+            self._write_gen += 1
 
     def backup_paths(self) -> list[str]:
         from core.paths import backup_paths
@@ -468,32 +482,63 @@ class LedgerStore:
         ).fetchall()
         return [_row_to_memory(r) for r in rows]
 
-    def _ensure_index(self) -> None:
+    # -- index maintenance (P0-1/P0-2/P0-3) --------------------------------
+
+    PREWARM_CHUNK = 32  # docs per GIL yield in the prewarm thread
+
+    def _meta_rows(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, kind, tags, tokens, token_branch, superseded_by, version"
+            " FROM memories ORDER BY rowid"
+        ).fetchall()
+
+    @staticmethod
+    def _meta_key(row: sqlite3.Row) -> tuple:
+        return (
+            row["kind"],
+            row["tags"],
+            row["superseded_by"],
+            int(row["version"]),
+            row["tokens"] or "",
+            row["token_branch"] or "",
+        )
+
+    def _ensure_index(self, *, build_sink: list[float] | None = None) -> None:
+        """Bring the in-memory index/caches in sync with SQLite.
+
+        ``build_sink`` (list) receives the synchronous build/rebuild ms.
+        """
+        ms = self._sync_index()
+        if build_sink is not None:
+            build_sink.append(ms)
+
+    def _sync_index(self) -> float:
+        """Diff SQLite against the in-memory snapshot; returns build ms.
+
+        Fast path (no writes since last sync) returns 0.0 without touching the
+        snapshot. Otherwise every change goes through the single invalidation
+        entry ``_invalidate``.
+        """
         with self._lock:
             dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
             if self._index is not None and not self._dirty and dv == self._data_version:
-                return
-            rows = self._select_rows()
-            self._rows = {m.id: m for m in rows}
-            self._tokens = self._load_tokens(self._branch)
-            index_fn, _ = retrieval.tokenizers(self._force_branch)
-            prepared: list[tuple[str, list[str]]] = []
-            recomputed: list[tuple[str, list[str]]] = []
-            for mem in rows:
-                toks = self._tokens.get(mem.id)
-                if toks is None:  # missing or written under another tokeniser branch (A17)
-                    toks = index_fn(mem.index_text or mem.text)
-                    self._tokens[mem.id] = toks
-                    recomputed.append((mem.id, toks))
-                prepared.append((mem.id, toks))
-            if recomputed:
-                self._persist_tokens(recomputed)
-            self._index = retrieval.build_index(
-                prepared, force_branch=self._force_branch
-            )
-            self._scope_cache = {}
-            self._data_version = dv
-            self._dirty = False
+                return 0.0
+            t0 = time.perf_counter()
+            meta_rows = self._meta_rows()
+            self._invalidate(meta_rows, dv)
+            return (time.perf_counter() - t0) * 1000.0
+
+    def _fetch_rows(self, ids: Sequence[str]) -> dict[str, Memory]:
+        out: dict[str, Memory] = {}
+        ids = [i for i in ids if i]
+        for k in range(0, len(ids), 400):
+            chunk = ids[k : k + 400]
+            ph = ",".join("?" for _ in chunk)
+            for row in self.conn.execute(
+                f"SELECT {_MEMORY_COLS} FROM memories WHERE id IN ({ph})", chunk
+            ).fetchall():
+                out[row["id"]] = _row_to_memory(row)
+        return out
 
     def _persist_tokens(self, items: list[tuple[str, list[str]]]) -> None:
         with self.tx() as conn:
@@ -533,37 +578,413 @@ class LedgerStore:
             mid = mem.superseded_by
         return None
 
+    @staticmethod
+    def _meta_in_scope(meta: tuple, tags_key: tuple | None, kinds_key: tuple | None) -> bool:
+        if kinds_key is not None and meta[0] not in kinds_key:
+            return False
+        if tags_key is not None:
+            row_tags = meta[1].split()
+            if not any(t in tags_key for t in row_tags):
+                return False
+        return True
+
+    def _invalidate(self, meta_rows: list[sqlite3.Row], dv: int) -> None:
+        """Single invalidation / incremental-maintenance entry point (P0-2).
+
+        - first snapshot or token-branch switch -> one conservative full
+          rebuild (the only place a full rebuild of the global index is allowed
+          for growth; scope caches are cleared only here / on branch switch);
+        - removed rows (vendor BM25 has no remove) -> rebuild the global index
+          and drop only the scope cache keys the removed rows belonged to;
+          unaffected scope caches are updated incrementally;
+        - otherwise added rows use vendor ``add_document`` and changed rows
+          ``set_document`` on the global index and on every cached scope index
+          that can absorb the change; a scope cache that would require a
+          removal (row left its tag/kind scope) or an out-of-order append is
+          dropped and rebuilt lazily on next use.
+        """
+        new_order = [r["id"] for r in meta_rows]
+        new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
+        old_meta = self._snapshot
+        old_order = self._row_order
+        if self._index is None or old_meta is None:
+            self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
+            return
+        added = [i for i in new_order if i not in old_meta]
+        removed = [i for i in old_order if i not in new_meta]
+        changed = [i for i in new_order if i in old_meta and new_meta[i] != old_meta[i]]
+        if not added and not removed and not changed:
+            # ledger/watermark writes or a rolled-back tx touched the dirty
+            # flag only: the memories snapshot is unchanged.
+            self._data_version = dv
+            self._dirty = False
+            return
+        surviving_new = [i for i in new_order if i in old_meta]
+        old_surviving = [i for i in old_order if i in new_meta]
+        order_ok = surviving_new == old_surviving and (
+            not added or new_order[-len(added) :] == added
+        )
+        # token-branch switch: a row indexed under another branch, or a changed
+        # row whose branch moved, needs re-tokenising -> conservative rebuild
+        stale_unbranched = [
+            i for i in new_order
+            if i not in changed and i in old_meta and new_meta[i][5] != self._branch
+        ]
+        branch_switch = any(
+            old_meta[i][5] != self._branch for i in old_meta
+        ) or any(
+            i in old_meta and new_meta[i][5] != old_meta[i][5] for i in changed
+        ) or bool(stale_unbranched)
+        if branch_switch:
+            self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
+            return
+        if removed or not order_ok:
+            self._full_rebuild(
+                new_order, new_meta, dv, clear_scopes=False,
+                scope_ops=(added, changed, removed, old_meta, new_meta),
+            )
+            return
+
+        # ---- incremental path: no removals, append-only order --------------
+        touched_ids = list(dict.fromkeys([*added, *changed]))
+        fetched = self._fetch_rows(touched_ids) if touched_ids else {}
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        tokens_map: dict[str, list[str]] = {}
+        recomputed: list[tuple[str, list[str]]] = []
+        for i in touched_ids:
+            meta = new_meta[i]
+            if meta[4] and meta[5] == self._branch:
+                tokens_map[i] = meta[4].split()
+            else:
+                mem = fetched.get(i)
+                if mem is None:
+                    self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
+                    return
+                toks = index_fn(mem.index_text or mem.text)
+                tokens_map[i] = toks
+                recomputed.append((i, toks))
+                new_meta[i] = (
+                    meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
+                )
+        if recomputed:
+            self._persist_tokens(recomputed)
+
+        index = self._index
+        ok = index is not None
+        if ok:
+            for i in added:
+                self._rows[i] = fetched[i]
+                self._tokens[i] = tokens_map[i]
+                if not index.add_document(i, tokens_map[i]):
+                    ok = False
+                    break
+        if ok:
+            for i in changed:
+                self._rows[i] = fetched[i]
+                if new_meta[i][4] != old_meta[i][4]:
+                    self._tokens[i] = tokens_map[i]
+                    if not index.set_document(i, tokens_map[i]):
+                        ok = False
+                        break
+                else:
+                    # tags/kind/superseded/version only: BM25 content unchanged,
+                    # but keep the token cache current if it was recomputed
+                    self._tokens[i] = tokens_map[i]
+        if not ok:
+            self._full_rebuild(new_order, new_meta, dv, clear_scopes=True)
+            return
+
+        self._update_scope_caches(added, changed, [], old_meta, new_meta, tokens_map)
+        self._row_order = new_order
+        self._snapshot = new_meta
+        self._data_version = dv
+        self._dirty = False
+
+    def _update_scope_caches(
+        self,
+        added: Sequence[str],
+        changed: Sequence[str],
+        removed: Sequence[str],
+        old_meta: dict[str, tuple],
+        new_meta: dict[str, tuple],
+        tokens_map: dict[str, list[str]],
+    ) -> None:
+        """Incrementally update cached scope indexes; drop the ones that need
+        a removal or an out-of-order append (they rebuild lazily on next use)."""
+        for key in list(self._scope_cache):
+            idx = self._scope_cache[key]
+            tags_key, kinds_key = key
+            drop = False
+            for rid in removed:
+                if self._meta_in_scope(old_meta[rid], tags_key, kinds_key):
+                    drop = True
+                    break
+            if not drop:
+                for cid in changed:
+                    if (
+                        self._meta_in_scope(old_meta[cid], tags_key, kinds_key)
+                        and not self._meta_in_scope(new_meta[cid], tags_key, kinds_key)
+                    ):
+                        drop = True
+                        break
+            if drop:
+                del self._scope_cache[key]
+                continue
+            ok = True
+            for aid in added:
+                if not self._meta_in_scope(new_meta[aid], tags_key, kinds_key):
+                    continue
+                toks = tokens_map.get(aid)
+                if toks is None or not idx.add_document(aid, toks):
+                    ok = False
+                    break
+            if not ok:
+                del self._scope_cache[key]
+                continue
+            for cid in changed:
+                old_in = self._meta_in_scope(old_meta[cid], tags_key, kinds_key)
+                new_in = self._meta_in_scope(new_meta[cid], tags_key, kinds_key)
+                if not new_in:
+                    continue
+                toks = tokens_map.get(cid)
+                if old_in:
+                    if old_meta[cid][4] != new_meta[cid][4]:
+                        if toks is None or not idx.set_document(cid, toks):
+                            ok = False
+                            break
+                else:
+                    if toks is None:
+                        ok = False
+                        break
+                    if not idx.add_document(cid, toks) and not idx.set_document(cid, toks):
+                        ok = False
+                        break
+            if not ok:
+                del self._scope_cache[key]
+
+    def _full_rebuild(
+        self,
+        new_order: list[str],
+        new_meta: dict[str, tuple],
+        dv: int,
+        *,
+        clear_scopes: bool,
+        scope_ops: tuple | None = None,
+    ) -> None:
+        """Conservative rebuild of the global index (first load, branch switch,
+        physical delete, or an incremental step that could not be applied)."""
+        new_meta = dict(new_meta)
+        rows = self._select_rows()
+        rows_map = {m.id: m for m in rows}
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        tokens: dict[str, list[str]] = {}
+        prepared: list[tuple[str, list[str]]] = []
+        recomputed: list[tuple[str, list[str]]] = []
+        for mid in new_order:
+            mem = rows_map.get(mid)
+            if mem is None:
+                continue
+            meta = new_meta.get(mid)
+            if meta is not None and meta[4] and meta[5] == self._branch:
+                toks = meta[4].split()
+            else:
+                toks = index_fn(mem.index_text or mem.text)
+                recomputed.append((mid, toks))
+                if meta is not None:
+                    new_meta[mid] = (
+                        meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
+                    )
+            tokens[mid] = toks
+            prepared.append((mid, toks))
+        if recomputed:
+            self._persist_tokens(recomputed)
+        self._rows = rows_map
+        self._tokens = tokens
+        self._index = retrieval.build_index(prepared, force_branch=self._force_branch)
+        self._row_order = list(new_order)
+        self._snapshot = new_meta
+        self._data_version = dv
+        self._dirty = False
+        if clear_scopes:
+            self._scope_cache.clear()
+        elif scope_ops is not None:
+            added, changed, removed, old_meta, _old2 = scope_ops
+            self._update_scope_caches(
+                added, changed, removed, old_meta, new_meta, tokens,
+            )
+
+    # -- background prewarm (P0-3) --------------------------------
+
+    def start_prewarm(
+        self,
+        scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]] = (),
+    ) -> None:
+        """Start the single-flight background index prewarm (daemon thread).
+
+        The worker snapshots SQLite, builds the global index (and the requested
+        scope caches) in chunks with vendor ``add_document`` yielding the GIL
+        between chunks *without holding ``self._lock``*, then installs the
+        result atomically if the DB did not change meanwhile. Requests wait on
+        ``self._warm_done`` (``wait_warm``) instead of competing with it.
+        """
+        with self._lock:
+            if self._warming:
+                return
+            if self._index is not None and not self._dirty:
+                ev = threading.Event()
+                ev.set()
+                self._warm_done = ev
+                return
+            self._warming = True
+            self._warm_done = threading.Event()
+            self._warm_write_gen = self._write_gen
+            thread = threading.Thread(
+                target=self._prewarm_worker,
+                args=(list(scopes),),
+                name="ledger-index-prewarm",
+                daemon=True,
+            )
+            self._warm_thread = thread
+        thread.start()
+
+    def wait_warm(self, timeout: float | None = None) -> bool:
+        """Wait for the background prewarm; True when no prewarm is pending."""
+        done = self._warm_done
+        if not self._warming or done is None:
+            return True
+        if threading.current_thread() is self._warm_thread:
+            return done.is_set()
+        if timeout is None:
+            return bool(done.wait())
+        return bool(done.wait(timeout=max(0.0, float(timeout))))
+
+    def _prewarm_worker(
+        self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
+    ) -> None:
+        try:
+            for _attempt in range(3):
+                if self._prewarm_once(scopes):
+                    break
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._warming = False
+                if self._warm_done is not None:
+                    self._warm_done.set()
+
+    def _prewarm_once(
+        self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
+    ) -> bool:
+        with self._lock:
+            if self._index is not None and not self._dirty:
+                return True
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            gen = self._write_gen
+            meta_rows = self._meta_rows()
+            new_order = [r["id"] for r in meta_rows]
+            new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
+            rows = self._select_rows()
+            index_fn, _ = retrieval.tokenizers(self._force_branch)
+            tokens: dict[str, list[str]] = {}
+            recomputed: list[tuple[str, list[str]]] = []
+            for mem in rows:
+                meta = new_meta[mem.id]
+                if meta[4] and meta[5] == self._branch:
+                    tokens[mem.id] = meta[4].split()
+                else:
+                    toks = index_fn(mem.index_text or mem.text)
+                    tokens[mem.id] = toks
+                    recomputed.append((mem.id, toks))
+                    new_meta[mem.id] = (
+                        meta[0], meta[1], meta[2], meta[3], " ".join(toks), self._branch,
+                    )
+            if recomputed:
+                self._persist_tokens(recomputed)
+            rows_map = {m.id: m for m in rows}
+
+        # chunked private builds: lock NOT held, GIL yielded between chunks
+        def _build(members: list[str]) -> object:
+            idx = retrieval.build_index([], force_branch=self._force_branch)
+            for n, mid in enumerate(members):
+                idx.add_document(mid, tokens[mid])
+                if (n + 1) % self.PREWARM_CHUNK == 0:
+                    time.sleep(0)
+            return idx
+
+        index = _build(list(new_order))
+        built: dict[tuple, object] = {}
+        for tags, kinds in scopes:
+            norm_tags = (
+                tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
+            )
+            kind_key = tuple(sorted(kinds)) if kinds is not None else None
+            key = (norm_tags, kind_key)
+            if key == (None, None) or key in built:
+                continue
+            members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
+            built[key] = _build(members)
+
+        with self._lock:
+            dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if dv2 != dv or self._write_gen != gen:
+                return False  # DB moved while building: drop and retry
+            if self._index is not None and not self._dirty:
+                return True  # someone else already synced
+            self._rows = rows_map
+            self._tokens = tokens
+            self._index = index
+            self._row_order = new_order
+            self._snapshot = new_meta
+            self._data_version = dv
+            self._dirty = False
+            for key, idx in built.items():
+                self._scope_cache[key] = idx
+            return True
+
     def _index_for(
         self,
         tags: Sequence[str] | None,
         kinds: Sequence[str] | None,
+        *,
+        build_sink: list[float] | None = None,
     ):
-        self._ensure_index()
         norm_tags = tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
-        key = (
-            norm_tags,
-            tuple(sorted(kinds)) if kinds is not None else None,
-        )
-        cached = self._scope_cache.get(key)
-        if cached is not None:
-            return cached
-        tag_set = set(norm_tags) if norm_tags is not None else None
-        kind_set = set(kinds) if kinds is not None else None
-        index_fn, _ = retrieval.tokenizers(self._force_branch)
-        prepared: list[tuple[str, list[str]]] = []
-        for mem in self._rows.values():
-            if kind_set is not None and mem.kind not in kind_set:
-                continue
-            if tag_set is not None and not (tag_set & set(mem.tags)):
-                continue
-            toks = self._tokens.get(mem.id)
-            if toks is None:
-                toks = index_fn(mem.index_text or mem.text)
-                self._tokens[mem.id] = toks
-            prepared.append((mem.id, toks))
-        index = retrieval.build_index(prepared, force_branch=self._force_branch)
-        self._scope_cache[key] = index
-        return index
+        kind_key = tuple(sorted(kinds)) if kinds is not None else None
+        if norm_tags is None and kind_key is None:
+            # P0-2: the global scope reuses self._index (same rows, tokens and
+            # scorer parameters) instead of building a second identical BM25.
+            self._ensure_index(build_sink=build_sink)
+            return self._index
+        self._ensure_index(build_sink=build_sink)
+        key = (norm_tags, kind_key)
+        with self._lock:
+            cached = self._scope_cache.get(key)
+            if cached is not None:
+                return cached
+            t0 = time.perf_counter()
+            tag_set = set(norm_tags) if norm_tags is not None else None
+            kind_set = set(kind_key) if kind_key is not None else None
+            index_fn, _ = retrieval.tokenizers(self._force_branch)
+            prepared: list[tuple[str, list[str]]] = []
+            for mid in self._row_order:
+                mem = self._rows.get(mid)
+                if mem is None:
+                    continue
+                if kind_set is not None and mem.kind not in kind_set:
+                    continue
+                if tag_set is not None and not (tag_set & set(mem.tags)):
+                    continue
+                toks = self._tokens.get(mid)
+                if toks is None:
+                    toks = index_fn(mem.index_text or mem.text)
+                    self._tokens[mid] = toks
+                prepared.append((mid, toks))
+            index = retrieval.build_index(prepared, force_branch=self._force_branch)
+            self._scope_cache[key] = index
+            if build_sink is not None:
+                build_sink.append((time.perf_counter() - t0) * 1000.0)
+            return index
 
     def _visible_in_scope(
         self,
@@ -689,7 +1110,34 @@ class LedgerStore:
             missing.append(term)
         return tuple(missing)
 
-    @_locked
+    @staticmethod
+    def _zero_tier_traces(
+        tiers: Sequence[tuple[str, list[str] | None]],
+        budgets: Sequence[int],
+        carry_over: bool,
+    ) -> list[TierTrace]:
+        """Zero-value traces for every tier, keeping the carry-over rollover
+        (used when the search is cut short before any tier runs)."""
+        traces: list[TierTrace] = []
+        leftover = 0
+        for (name, _scope), base_budget in zip(tiers, budgets, strict=True):
+            effective = int(base_budget) + leftover
+            if carry_over:
+                leftover = effective
+            traces.append(
+                TierTrace(
+                    tier=name,
+                    budget=int(base_budget),
+                    effective_budget=effective,
+                    searched=0,
+                    candidates=0,
+                    kept=0,
+                    dropped_duplicate=0,
+                    duration_ms=0.0,
+                )
+            )
+        return traces
+
     def tiered_search(
         self,
         query: str,
@@ -711,16 +1159,22 @@ class LedgerStore:
         scores are never normalised across tiers and the result order IS the
         tier priority order. Dedupe key is the resolved current memory id.
 
-        ``deadline_ms`` (P0-B/P1 defence): wall-clock budget for the whole call,
+        ``deadline_ms`` (P0-B/P0-1): wall-clock budget for the retrieval work,
         ``None`` -> ``LEDGER_SEARCH_DEADLINE_MS`` or 4000ms, ``<= 0`` disables.
-        Checked ONLY before a tier starts: ``deadline_hit`` is True iff at least
-        one tier was skipped because the deadline had passed (remaining tiers get
-        zero-value traces, keeping the kept<=candidates and candidates==sum(kept)
-        identities). Completing all four tiers is NOT a hit even when the total
-        wall time exceeds the budget (that is index-build/cold-start cost, not a
-        timeout). ``corpus_missing`` is always computed normally and has no
-        linkage to ``deadline_hit``. The deadline never interrupts a tier already
-        running.
+        The clock starts only AFTER the tier indexes are resolved/built: index
+        construction is reported in ``build_ms`` and never charged to the
+        deadline. Checked before a tier starts: ``deadline_hit`` is True iff at
+        least one tier was skipped because the deadline had passed (or a
+        background prewarm was still running when the wait budget elapsed —
+        then the result is degraded, ``corpus_missing`` is empty because the
+        global index is not ready). Completing all four tiers is NOT a hit even
+        when total wall time exceeds the budget. ``corpus_missing`` otherwise
+        has no linkage to ``deadline_hit``. The deadline never interrupts a tier
+        already running.
+
+        Deliberately NOT ``@_locked`` at the method level: it waits for the
+        background prewarm (``wait_warm``) before touching the store, so the
+        prewarm worker can take the lock and install its build meanwhile.
 
         Empty-tier semantics (frozen): a tier uses its budget; whatever it does
         not spend rolls over to the next tier when ``carry_over`` is true (the
@@ -737,7 +1191,6 @@ class LedgerStore:
             raise ValueError("budgets must have four entries: session, project, profile, global")
         started = time.perf_counter()
         deadline = resolve_deadline_ms(deadline_ms)
-        deadline_at = (started + deadline / 1000.0) if deadline > 0 else None
         deadline_hit = False
         kinds = [kind] if isinstance(kind, str) else (list(kind) if kind else None)
         tiers: list[tuple[str, list[str] | None]] = [
@@ -758,6 +1211,31 @@ class LedgerStore:
                 f"tier budgets can keep up to {cap} entries but final_limit is {final_limit};"
                 f" lower LEDGER_TIER_BUDGETS or raise LEDGER_FINAL_LIMIT"
             )
+        # P0-3: wait for the background prewarm (bounded by the deadline bank).
+        warm_ok = self.wait_warm(timeout=(deadline / 1000.0) if deadline > 0 else None)
+        if not warm_ok and self._index is None:
+            # Prewarm still building when the budget elapsed (jieba branch):
+            # return the degraded result instead of starting a competing
+            # synchronous full build in the request thread.
+            return TieredResult(
+                query=query,
+                evidence=[],
+                tiers=self._zero_tier_traces(tiers, budgets, carry_over),
+                corpus_missing=(),
+                duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                deadline_hit=True,
+                build_ms=0.0,
+            )
+        # P0-1: resolve/build every tier index BEFORE the deadline clock starts.
+        build_sink: list[float] = []
+        for name, scope_tags in tiers:
+            if name != "global" and scope_tags is None:
+                continue
+            self._index_for(scope_tags, kinds, build_sink=build_sink)
+        build_ms = round(sum(build_sink), 3)
+        deadline_at = (
+            (time.perf_counter() + deadline / 1000.0) if deadline > 0 else None
+        )
         out: list[Evidence] = []
         seen: set[str] = set()
         traces: list[TierTrace] = []
@@ -857,6 +1335,7 @@ class LedgerStore:
             corpus_missing=self.corpus_missing(query),
             duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
             deadline_hit=deadline_hit,
+            build_ms=build_ms,
         )
 
     # -- injection ledger ---------------------------------------------------

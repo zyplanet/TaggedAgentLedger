@@ -98,3 +98,6 @@ class TieredResult:
     # Pure diagnostic (obs): True when the internal deadline cut this tiered
     # search short (remaining tiers returned partial/empty results).
     deadline_hit: bool = False
+    # Pure diagnostic (obs, P0-1): synchronous index build/rebuild time inside
+    # this call (incremental maintenance included; prewarm time excluded).
+    build_ms: float = 0.0
