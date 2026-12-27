@@ -16,12 +16,16 @@ Two profiles:
       of the 20 adds land inside the non-interruptible vendor index.search call: ~0.75s @5.4k rows)
     - event-loop heartbeat max gap <= 1000ms
   BENCH (recorded; service/Rust work closes the TARGETs; --strict-2x makes the
-  2x numbers exit-blocking too):
-    - 2x rows (duplicate of the source db): prewarm time, warm 8k tiered p50/p95,
+  2x bench numbers exit-blocking too):
+    - 2x rows (duplicate of the source db): two-phase prewarm (t_global from
+      registry stats index_ready, t_all from wait_warm), warm 8k tiered p50/p95,
       single vendor index.search call, concurrent-add quantiles, heartbeat
-    - TARGETs: 2x warm 8k p95 <1500ms; prewarm <0.7*WARM_WAIT_MS; single vendor
-      call <30ms (Rust gate); V5 monitoring trigger = vendor call >300ms or
-      heartbeat >500ms
+    - contract 2 capacity model: prewarm cost is priced in tokens
+      (est_build_ms = ceil(tokens/1000) * WARM_COST_MS_PER_1K_TOKENS); the 2x
+      prewarm target is prewarm_2x_global_within_est (hard when in capacity;
+      TARGET-OPEN reason=over_capacity + first-search behavior bound otherwise)
+    - TARGETs: 2x warm 8k p95 <1500ms; single vendor call <30ms (Rust gate);
+      V5 monitoring trigger = vendor call >300ms or heartbeat >500ms
 
 History: issues/2026-12-26_prefetch-followup-audit.md,
          issues/2026-12-27_ledger-service-decoupling.md
@@ -43,8 +47,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.index_registry import registry as index_registry  # noqa: E402
 from core.query_clean import clean_prefetch_query  # noqa: E402
-from core.store import DEFAULT_WARM_WAIT_MS, LedgerStore  # noqa: E402
+from core.store import ENTRY_GLOBAL_RESERVE_MS, LedgerStore  # noqa: E402
 from core.taxonomy import normalize_tag  # noqa: E402
 
 # ---- HARD gates (1x) ------------------------------------------------------
@@ -59,7 +64,6 @@ LOCK_WAIT_P95_MAX_MS = 150.0  # _conn_lock acquire wait p95 (1x 61ms, 2x 123ms m
 
 # ---- TARGETs (tracked; not exit-blocking unless --strict-2x) --------------
 TARGET_WARM_TIERED_8K_P95_MS = 1500.0     # service/Rust after
-TARGET_PREWARM_FRACTION_OF_WAIT = 0.7
 TARGET_SINGLE_VENDOR_CALL_MS = 30.0       # Rust gate
 TARGET_LOCK_WAIT_P95_MS = 50.0            # optimisation target
 V5_VENDOR_TRIGGER_MS = 300.0
@@ -131,6 +135,15 @@ def adversarial_inputs():
         "nulls_ctrl": ("a\x00b\x01c\x07" * 1000),
         "html_script": "<script>alert(1)</script>" * 500,
     }
+
+
+def _registry_stat(store):
+    """This store's registry entry stats (empty dict when unavailable)."""
+    try:
+        key = index_registry.display_key(store._entry.key)
+        return index_registry.stats().get(key, {}) or {}
+    except Exception:
+        return {}
 
 
 def _heartbeat_probe():
@@ -286,13 +299,70 @@ def run(db_src, strict_2x=False):
     rows2 = _copy_db(db_src, p2, double=True)
     res["info"]["rows_2x"] = rows2
     s2 = LedgerStore(p2, force_branch="bigram")
-    t0 = time.perf_counter(); s2.start_prewarm(scopes=scopes); ok2 = s2.wait_warm(300); prewarm_2x = round((time.perf_counter() - t0) * 1000, 1)
-    res["info"].update({"prewarm_2x_ms": prewarm_2x, "prewarm_2x_ok": ok2})
-    bench("bench:prewarm_2x", f"{prewarm_2x} ms (WARM_WAIT_MS={DEFAULT_WARM_WAIT_MS:.0f})",
-          target_ok=(prewarm_2x < TARGET_PREWARM_FRACTION_OF_WAIT * DEFAULT_WARM_WAIT_MS),
-          strict=strict_2x)
-    bench("bench:prewarm_2x_within_wait", f"{prewarm_2x} ms <= {DEFAULT_WARM_WAIT_MS:.0f}",
-          target_ok=(ok2 and prewarm_2x <= DEFAULT_WARM_WAIT_MS), strict=strict_2x)
+    # contract 2: two-phase prewarm - t_global (registry index_ready) vs t_all
+    t0 = time.perf_counter()
+    s2.start_prewarm(scopes=scopes)
+    t_global = None
+    while time.perf_counter() - t0 < 300.0:
+        if _registry_stat(s2).get("index_ready"):
+            t_global = round((time.perf_counter() - t0) * 1000, 1)
+            break
+        time.sleep(0.005)
+    ok2 = s2.wait_warm(300)
+    prewarm_2x = round((time.perf_counter() - t0) * 1000, 1)
+    st2 = _registry_stat(s2)
+    over2 = bool(st2.get("warm_over_budget"))
+    est_global_2x = float(st2.get("warm_est_global_ms") or 0.0)
+    est_scopes_2x = float(st2.get("warm_est_scopes_ms") or 0.0)
+    # same formula/inputs as the store: min(warm_wait, entry - reserve), env-aware
+    budget_2x = LedgerStore._warm_budget_ms()
+    t_scopes = None if t_global is None else round(max(0.0, prewarm_2x - t_global), 1)
+    res["info"].update({
+        "prewarm_2x_ms": prewarm_2x, "prewarm_2x_ok": ok2,
+        "prewarm_2x_global_ms": t_global, "prewarm_2x_scopes_ms": t_scopes,
+        "prewarm_2x_warm_over_budget": over2,
+        "est_global_ms": est_global_2x, "est_scopes_ms": est_scopes_2x,
+        "warm_budget_ms": budget_2x,
+        "warm_scope_order_2x": st2.get("warm_scope_order"),
+    })
+    bench("bench:prewarm_2x_over_budget",
+          json.dumps({"prep_over_budget": over2, "est_global_ms": est_global_2x,
+                      "est_scopes_ms": est_scopes_2x, "budget_ms": budget_2x}))
+    if over2:
+        bench("bench:prewarm_2x_global_within_est",
+              f"TARGET-OPEN reason=over_capacity (t_global {t_global} ms; est_global "
+              f"{est_global_2x} ms > budget {budget_2x:.0f} ms)")
+        # behavior bound when over capacity: a first search issued while the
+        # background build runs returns within budget + 20ms; then self-heals.
+        p2b = str(work / "gate_2x_behavior.db")
+        _copy_db(p2, p2b)
+        s2b = LedgerStore(p2b, force_branch="bigram")
+        try:
+            s2b.start_prewarm(scopes=scopes)
+            tb = time.perf_counter()
+            rb = s2b.tiered_search(q8k, session_id=sid, project=proj, profile="default",
+                                   deadline_ms=4000, entry_budget_ms=budget_2x)
+            dur_b = round((time.perf_counter() - tb) * 1000, 1)
+            healed = bool(s2b.wait_warm(300))
+            res["info"]["prewarm_2x_over_budget_first_search"] = {
+                "duration_ms": dur_b, "deadline_hit": bool(rb.deadline_hit), "healed": healed,
+            }
+            # ceiling = budget + scoring reserve (store's documented nominal
+            # call ceiling) + 20ms prepare slice overshoot; the degraded
+            # global scoring contains one non-preemptible vendor call.
+            probe_bound = budget_2x + ENTRY_GLOBAL_RESERVE_MS + 20.0
+            hard("prewarm_2x_over_budget_search_bound", dur_b <= probe_bound,
+                 f"first search {dur_b} ms <= budget {budget_2x:.0f} + reserve "
+                 f"{ENTRY_GLOBAL_RESERVE_MS:.0f} + 20 ms = {probe_bound:.0f} ms "
+                 f"(deadline_hit={bool(rb.deadline_hit)}, healed={healed})")
+        finally:
+            s2b.close()
+    else:
+        hard("prewarm_2x_global_within_est",
+             t_global is not None and t_global <= budget_2x,
+             f"t_global {t_global} ms <= budget {budget_2x:.0f} ms (est_global {est_global_2x} ms)")
+    bench("bench:prewarm_2x_scopes",
+          f"{t_scopes} ms (t_all {prewarm_2x} - t_global {t_global}; best-effort, no target)")
 
     warm2 = []
     for _ in range(7):
