@@ -22,6 +22,8 @@ RARE_REUSE_MIN = 2
 MAX_BATCH_CACHE = 64
 DF_REFRESH_SYNC_TURNS = 200
 DF_REFRESH_ROW_DELTA = 0.10
+DF_BUILD_YIELD_EVERY = 64
+DF_BACKGROUND_NAME = "ledger-obs-df"
 
 _WORD = re.compile(r"[0-9a-z_]+|\w")
 
@@ -39,11 +41,19 @@ def _doc_tokens(text: str) -> list[str]:
 
 
 def build_df(texts: Iterable[str]) -> dict[str, int]:
-    """Document frequency table over live memory texts (one pass, no index build)."""
+    """Document frequency table over live memory texts (one pass, no index build).
+
+    Yields the GIL every DF_BUILD_YIELD_EVERY documents so a background build
+    on a large store never stalls the host event loop for seconds.
+    """
+    import time as _time
+
     df: dict[str, int] = {}
-    for text in texts:
+    for n, text in enumerate(texts):
         for token in _doc_tokens(text):
             df[token] = df.get(token, 0) + 1
+        if (n + 1) % DF_BUILD_YIELD_EVERY == 0:
+            _time.sleep(0)
     return df
 
 

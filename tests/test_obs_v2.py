@@ -327,13 +327,23 @@ def test_proxy_ref_signals_and_summary(tmp_path, monkeypatch):
     try:
         text = "决策：检索召回使用 tiered_search 四层漏斗，预算 12/12 并保留 carry_over 续传机制"
         _call(p, "memory_add", {"kind": "decision", "tags": ["project:alpha"], "text": text})
+        import time as _pt2
+
+        _end2 = _pt2.time() + 5
+        while not p._obs_df and _pt2.time() < _end2:
+            _pt2.sleep(0.02)  # df builds in the background after initialize
         query = "检索召回 tiered_search 四层漏斗 预算 carry_over"
         out = p.prefetch(query, session_id="s1")
         assert out
         obs = ObsStore(tmp_path / "ledger_obs.db")
         try:
             ev = obs.all_events()[0]
-            assert p._obs_df, "df cache must be built at initialize"
+            import time as _pt
+
+            _end = _pt.time() + 5
+            while not p._obs_df and _pt.time() < _end:
+                _pt.sleep(0.02)
+            assert p._obs_df, "df cache built in background after initialize"
             # lexical_reuse: a new turn reusing >=2 rare words of the injected item
             p.sync_turn(text, "好的", session_id="s1")
             refs = obs.raw_refs_between("2026-01-01", "2026-12-31")
@@ -433,3 +443,34 @@ def test_cron_script_runs_obs_maintenance(tmp_path, monkeypatch):
     assert mod._obs_maintenance(dry_run=True) == "obs skipped (dry_run)"
     monkeypatch.setenv("HERMES_MEMORY_OBS_DB", str(tmp_path / "missing" / "none.db"))
     assert "obs skipped (no sidecar)" in mod._obs_maintenance(dry_run=False)
+
+
+def test_obs_df_never_blocks_initialize_on_large_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_MEMORY_OBS", "1")
+    from adapter.provider import LedgerProvider
+    from core.obs import api as obs_api
+
+    monkeypatch.setattr(LedgerProvider, "OBS_DF_SYNC_ROWS", 0)
+    orig = obs_api.build_df
+
+    def slow_df(texts):
+        import time as _t
+
+        _t.sleep(1.0)
+        return orig(texts)
+
+    monkeypatch.setattr(obs_api, "build_df", slow_df)
+    import time as _t
+
+    p = LedgerProvider()
+    try:
+        t0 = _t.perf_counter()
+        p.initialize("s1", hermes_home=str(tmp_path), cwd="C:/work/alpha")
+        dt = _t.perf_counter() - t0
+        assert dt < 0.7, f"initialize must not wait for df build (took {dt:.3f}s)"
+        assert p._obs_df_thread is not None and p._obs_df_thread.name == "ledger-obs-df"
+        end = _t.time() + 5
+        while not p._obs_df and _t.time() < end:
+            _t.sleep(0.02)
+    finally:
+        p.shutdown()

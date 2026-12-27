@@ -441,6 +441,8 @@ class LedgerProvider(MemoryProvider):
         self._obs_df: dict[str, int] = {}
         self._obs_df_rows = 0
         self._obs_df_sync = 0
+        self._obs_df_lock = threading.RLock()
+        self._obs_df_thread: threading.Thread | None = None
         self._search_warm = False  # E30-2: first search in this process is a cold start
         self._seen: set[tuple[str, str]] = set()
         self._sync_calls = 0
@@ -540,7 +542,7 @@ class LedgerProvider(MemoryProvider):
                     self._init_error = f"{type(exc).__name__}: {exc}"
                     self._store = None
             self._init_obs()
-            self._refresh_obs_df()
+            self._refresh_obs_df_async()
             self._start_prewarm()
 
     def _start_prewarm(self) -> None:
@@ -786,19 +788,54 @@ class LedgerProvider(MemoryProvider):
         except Exception:
             self._obs = None
 
+    OBS_DF_SYNC_ROWS = 200  # <= rows: inline df build; larger: background thread
+
     def _refresh_obs_df(self) -> None:
         """Build the df table once per initialize / refresh (E4); fail-open."""
         obs = self._obs
         store = self._store
         if obs is None or not obs.enabled or store is None:
             return
-        try:
-            rows = store.live_rows()
-            self._obs_df = _obs_api.build_df(m.text for m in rows)
-            self._obs_df_rows = len(rows)
-        except Exception:  # cache miss -> no proxy signals, never a failed turn
-            self._obs_df = {}
-            self._obs_df_rows = 0
+        with self._obs_df_lock:
+            try:
+                rows = store.live_rows()
+                df = _obs_api.build_df(m.text for m in rows)
+                self._obs_df = df
+                self._obs_df_rows = len(rows)
+            except Exception:  # cache miss -> no proxy signals, never a failed turn
+                self._obs_df = {}
+                self._obs_df_rows = 0
+
+    def _refresh_obs_df_async(self, *, only_if_empty: bool = False) -> bool:
+        """Background df refresh: initialize/first recall never block on 30s of
+        tokenisation (6274 rows ~33s); the table fills in on a daemon thread
+        and rare-term proxies resume once it lands. Single-flight per provider.
+        """
+        obs = self._obs
+        if obs is None or not obs.enabled or self._store is None:
+            return False
+        with self._obs_df_lock:
+            if only_if_empty and self._obs_df:
+                return False
+            try:
+                limit = int(self.OBS_DF_SYNC_ROWS)
+                small = limit > 0 and self._store.count() <= limit
+            except Exception:
+                small = False
+            if small:
+                # tiny stores: build inline (milliseconds, deterministic for tests)
+                self._refresh_obs_df()
+                return True
+            if self._obs_df_thread is not None and self._obs_df_thread.is_alive():
+                return True
+            t = threading.Thread(
+                target=self._refresh_obs_df,
+                name=_obs_api.DF_BACKGROUND_NAME,
+                daemon=True,
+            )
+            self._obs_df_thread = t
+            t.start()
+            return True
 
     def _record_obs(
         self,
@@ -856,7 +893,8 @@ class LedgerProvider(MemoryProvider):
             # empty cache is rebuilt once here (0 rows = one cheap scan), and a
             # still-missing cache simply produces no proxy signal.
             if selected and not self._obs_df:
-                self._refresh_obs_df()
+                # background build only: request path never blocks on df
+                self._refresh_obs_df_async(only_if_empty=True)
             if row_id is not None and selected and self._obs_df:
                 try:
                     items = {
@@ -890,7 +928,7 @@ class LedgerProvider(MemoryProvider):
                 if due or grew or (not self._obs_df and rows):
                     if due:
                         self._obs_df_sync = 0
-                    self._refresh_obs_df()
+                    self._refresh_obs_df_async()
         except Exception:
             pass
 
