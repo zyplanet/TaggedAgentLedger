@@ -224,7 +224,7 @@ def delete(store: LedgerStore, memory_id: str, *, reason: str = "manual") -> boo
         ok = _archive_row(conn, memory_id, reason)
         if ok and row is not None:
             _insert_tombstones(conn, row, reason, _now())
-    store.mark_dirty()
+    store.mark_dirty(removed=[memory_id] if ok else [])
     return ok
 
 

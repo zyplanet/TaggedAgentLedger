@@ -49,7 +49,7 @@ from core.taxonomy import (
     normalize_tags,
 )
 from core.models import Evidence, Memory, SearchResult, TieredResult, TierTrace
-from core.index_registry import SharedState, registry as _index_registry
+from core.index_registry import CombinedIndex, Entry as _RegistryEntry, IndexState, registry as _index_registry
 
 MAX_CONTENT_CHARS = 100_000
 # Raised from 1000 so one retention trim pass (global cap 5000) leaves every
@@ -121,7 +121,6 @@ DEGRADED_ESCALATION_MIN_REMAINING_MS = 450.0
 # Degraded floor pass only: score against at most this many present query
 # terms (most selective first) so the vendor search's candidate loop stays
 # bounded under GIL contention; normal path always uses the full query.
-DEGRADED_QUERY_TERMS = 6
 
 
 def parse_deadline_ms(
@@ -472,11 +471,6 @@ class LedgerStore:
         busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
         in_memory: bool = False,
     ) -> None:
-        # Shared-index state is proxied through properties on the class; start
-        # with a private bundle, then adopt the registry Entry's shared state
-        # once the key (realpath(db_path), branch) is known.
-        object.__setattr__(self, "_state", SharedState())
-        object.__setattr__(self, "_entry", None)
         self._writer_token = id(self)
         self._closed = False
         self._in_memory = bool(in_memory)
@@ -522,44 +516,22 @@ class LedgerStore:
         if "released_at" not in lcols:
             self.conn.execute("ALTER TABLE injection_ledger ADD COLUMN released_at TEXT")
         self._branch = retrieval.tokenizer_branch(self._force_branch)
-        self._rows: dict[str, Memory] = {}
-        self._tokens: dict[str, list[str]] = {}
-        self._index = None
-        self._scope_cache: dict[
-            tuple[tuple[str, ...] | None, tuple[str, ...] | None], object
-        ] = {}
-        self._scope_cache_order: list[tuple] = []  # LRU: oldest first
-        self._data_version: int | None = None
-        self._dirty = True
-        # P0-2: in-memory row snapshot (id -> (kind, tags, superseded_by,
-        # version, tokens, token_branch)) + rowid order, used to attribute a
-        # data_version/dirty change to concrete rows without a new table.
-        self._snapshot: dict[str, tuple] | None = None
-        self._row_order: list[str] = []
-        self._write_gen = 0
-        # P1-cheap / phase attribution: write-generation seen at the last sync
-        # and what the last sync did (clean | incremental | full) for the
-        # origin of the dirt (none | local | external | both).
-        self._synced_gen = 0
         self._last_sync_kind = "clean"
         self._last_dirty_kind = "none"
-        # V1: requested prewarm scope keys (union across start_prewarm calls)
-        self._warm_scope_keys: set[tuple] = set()
-        # P0-3: background single-flight prewarm state.
-        self._warming = False
-        self._warm_done: threading.Event | None = None
-        self._warm_thread: threading.Thread | None = None
-        # re-entrancy marker: >0 while this thread holds ``_search_lock`` in
-        # search/tiered_search (nested prepare calls skip waiting)
         self._tls = threading.local()
-        # batch3: attach to the process-wide IndexRegistry so every store on
-        # the same (realpath(db_path), branch) shares ONE index state / prewarm.
-        if not self._in_memory:
-            entry = _index_registry.attach(self.path, self._branch)
-            object.__setattr__(self, "_entry", entry)
-            object.__setattr__(self, "_state", entry.state)
-        # per-connection last seen PRAGMA data_version (data_version is a
-        # per-connection signal, never comparable across connections)
+        self._store_dirty = False
+        self._pending_sync_kind: str | None = None
+        self._pending_dirty_kind: str | None = None
+        self._warm_write_gen = 0
+        self._build_ms_carry = 0.0
+        # batch3b: every store has an Entry; file-backed stores share the
+        # process-wide registry Entry for (realpath(db_path), branch),
+        # in-memory stores get a private unregistered Entry.
+        if self._in_memory:
+            self._entry = _RegistryEntry((":memory:", self._branch))
+        else:
+            self._entry = _index_registry.attach(self.path, self._branch)
+        self._synced_epoch = 0
         self._dv_seen = self.conn.execute("PRAGMA data_version").fetchone()[0]
 
     # -- connection / transactions ------------------------------------------
@@ -586,7 +558,6 @@ class LedgerStore:
                 except Exception:
                     pass
         entry = self._entry
-        self._entry = None
         if entry is not None:
             _index_registry.release(entry)
 
@@ -610,9 +581,10 @@ class LedgerStore:
                     # flag a resync and bump the write generation (the
                     # snapshot diff in _invalidate finds the real delta, no
                     # wholesale scope-cache clear here).
-                    self._dirty = True
-                    self._write_gen += 1
-                    self._state.last_writer = self._writer_token
+                    self._store_dirty = True
+                    entry = self._entry
+                    entry.write_gen += 1
+                    entry.last_writer = self._writer_token
                 raise
             else:
                 self._tx_depth -= 1
@@ -632,15 +604,392 @@ class LedgerStore:
             yield self
         self.mark_dirty()
 
-    def mark_dirty(self) -> None:
-        with self._conn_lock:
-            self._dirty = True
-            self._write_gen += 1
-            self._state.last_writer = self._writer_token
-            entry = self._entry
-            if entry is not None:
-                # a write publishes a new epoch (registry.stats().epoch)
+    SMALL_STATE_REBUILD_ROWS = 128  # <= this many rows: publish a fresh base
+    OVERLAY_COMPACT_MIN = 1000
+    OVERLAY_COMPACT_FRAC = 0.10
+
+    def _publish_locked(
+        self,
+        *,
+        rows,
+        tokens,
+        snapshot,
+        row_order,
+        index,
+        base,
+        overlay,
+        overlay_ids,
+        removed_ids,
+        scopes,
+        scope_order,
+        kind: str,
+        bump_epoch: bool = True,
+        count_build: bool = False,
+        build_ms: float = 0.0,
+    ) -> IndexState:
+        """Build and install a new frozen IndexState (entry.build_lock held)."""
+        entry = self._entry
+        epoch = entry.epoch + (1 if bump_epoch else 0)
+        if bump_epoch:
+            entry.epoch = epoch
+        if count_build:
+            entry.build_count += 1
+        state = IndexState(
+            epoch=epoch,
+            key=entry.key,
+            rows=dict(rows),
+            tokens=dict(tokens),
+            snapshot=None if snapshot is None else dict(snapshot),
+            row_order=tuple(row_order),
+            index=index,
+            base=base,
+            overlay=overlay,
+            overlay_ids=frozenset(overlay_ids),
+            removed_ids=frozenset(removed_ids),
+            scopes=dict(scopes),
+            scope_order=tuple(scope_order),
+            built_at=time.perf_counter(),
+            build_ms=float(build_ms),
+            kind=kind,
+        )
+        entry.current = state
+        entry.last_publish_kind = kind
+        entry.last_writer = self._writer_token
+        self._synced_epoch = epoch
+        return state
+
+    def _full_state_from_db(self, new_order, new_meta, build_ms_seed: float = 0.0):
+        """Fresh immutable base from the DB rows (small stores / branch switch)."""
+        rows_map = self._fetch_rows(new_order)
+        stored = self._fetch_tokens(new_order)
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        tokens: dict[str, list[str]] = {}
+        recomputed: list[tuple[str, list[str]]] = []
+        for mid in new_order:
+            tok_str, tok_branch = stored.get(mid, ("", ""))
+            if tok_str and tok_branch == self._branch:
+                tokens[mid] = tok_str.split()
+            else:
+                mem = rows_map.get(mid)
+                if mem is None:
+                    continue
+                toks = index_fn(mem.index_text or mem.text)
+                tokens[mid] = toks
+                recomputed.append((mid, toks))
+        if recomputed:
+            try:
+                self._persist_tokens(recomputed)
+            except Exception:
+                pass
+        base = self._build_scope_index(list(new_order), tokens)
+        return rows_map, tokens, base, base
+
+    def _publish_from_meta(self, meta_rows, dv, *, reason: str, force_full: bool = False) -> IndexState:
+        """Publish a new state from the SQLite meta rows (entry.build_lock held).
+
+        No published base/overlay/scope index is ever mutated: increments go
+        into a newly built overlay (large stores) or a fresh base (small
+        stores, branch switch, compaction, or before any state exists).
+        """
+        entry = self._entry
+        old = entry.current
+        new_order = [r["id"] for r in meta_rows]
+        new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
+        t0 = time.perf_counter()
+        if old is None or old.index is None:
+            # Not warmed yet: record the write as a pending published epoch but
+            # do not build an index here (prewarm owns the first/full build).
+            self._publish_locked(
+                rows={}, tokens={}, snapshot=None, row_order=[], index=None,
+                base=None, overlay=None, overlay_ids=set(), removed_ids=set(),
+                scopes={}, scope_order=(), kind="pending",
+            )
+            return entry.current
+        info = self._classify(new_order, new_meta, old.snapshot or {}, old.row_order)
+        added, removed, changed = info["added"], info["removed"], info["changed"]
+        small = len(new_order) <= self.SMALL_STATE_REBUILD_ROWS
+        if force_full or info["branch_switch"] or small:
+            rows_map, tokens, base, index = self._full_state_from_db(new_order, new_meta)
+            return self._publish_locked(
+                rows=rows_map, tokens=tokens, snapshot=new_meta, row_order=new_order,
+                index=index, base=base, overlay=None, overlay_ids=set(),
+                removed_ids=set(), scopes={}, scope_order=(), kind="incremental"
+                if (added or changed) and not removed else "full",
+            )
+
+        # ---- overlay path: base stays immutable; delta goes to overlay -------
+        rows_map = dict(old.rows)
+        tokens_map = dict(old.tokens)
+        for rid in removed:
+            rows_map.pop(rid, None)
+            tokens_map.pop(rid, None)
+        overlay_ids = set(old.overlay_ids) | set(added) | set(changed)
+        overlay_ids -= set(removed)
+        touched = [i for i in dict.fromkeys([*added, *changed]) if i in rows_map or i in new_meta]
+        fetched = self._fetch_rows(touched) if touched else {}
+        stored = self._fetch_tokens(touched) if touched else {}
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        recomputed: list[tuple[str, list[str]]] = []
+        for mid in touched:
+            mem = fetched.get(mid)
+            if mem is not None:
+                rows_map[mid] = mem
+            token_str, token_branch = stored.get(mid, ("", ""))
+            if token_str and token_branch == self._branch:
+                tokens_map[mid] = token_str.split()
+            elif mem is not None:
+                toks = index_fn(mem.index_text or mem.text)
+                tokens_map[mid] = toks
+                recomputed.append((mid, toks))
+        if recomputed:
+            try:
+                self._persist_tokens(recomputed)
+            except Exception:
+                pass
+        overlay_ids = {i for i in overlay_ids if i in tokens_map}
+        overlay_pairs = [(i, tokens_map[i]) for i in sorted(overlay_ids)]
+        overlay = retrieval.build_index(overlay_pairs, force_branch=self._force_branch) if overlay_pairs else None
+        removed_all = set(old.removed_ids) | set(removed)
+        # drop any cached scope touched by the delta; untouched scope indexes
+        # are immutable so they can stay in the new state
+        old_meta = old.snapshot or {}
+        scopes = {}
+        scope_order = []
+        for key in old.scopes:
+            tags_key, kinds_key = key
+            drop = False
+            for rid in removed:
+                if rid in old_meta and self._meta_in_scope(old_meta[rid], tags_key, kinds_key):
+                    drop = True
+                    break
+            if not drop:
+                for cid in [*added, *changed]:
+                    if self._meta_in_scope(new_meta[cid], tags_key, kinds_key):
+                        drop = True
+                        break
+            if not drop:
+                scopes[key] = old.scopes[key]
+                scope_order.append(key)
+        index = CombinedIndex(base=old.base, overlay=overlay, overlay_ids=overlay_ids, removed_ids=removed_all)
+        kind = "overlay"
+        state = self._publish_locked(
+            rows=rows_map, tokens=tokens_map, snapshot=new_meta, row_order=new_order,
+            index=index, base=old.base,
+            overlay=overlay, overlay_ids=overlay_ids, removed_ids=removed_all,
+            scopes=scopes, scope_order=scope_order, kind=kind,
+            build_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+        # compaction runs only in a background worker (never in the write or
+        # scoring path): when overlay/removed grow past the threshold, rebuild
+        # a fresh immutable base off to the side and publish it atomically.
+        needs_compact = (
+            len(overlay_ids) > max(self.OVERLAY_COMPACT_MIN, int(self.OVERLAY_COMPACT_FRAC * len(new_order)))
+            or len(removed_all) > max(self.OVERLAY_COMPACT_MIN, int(self.OVERLAY_COMPACT_FRAC * len(new_order)))
+        )
+        if needs_compact and not getattr(entry, "compacting", False):
+            entry.compacting = True
+            threading.Thread(
+                target=self._compact_entry, args=(entry,), name="ledger-index-compact", daemon=True
+            ).start()
+        return state
+
+    def _compact_entry(self, entry) -> None:
+        """Background compaction: rebuild a fresh base, publish atomically."""
+        tmp = None
+        try:
+            if entry.cancel.is_set():
+                return
+            tmp = LedgerStore(self.path, force_branch=self._force_branch)
+            with tmp._conn_lock:
+                meta_now = tmp._meta_rows()
+            order = [r["id"] for r in meta_now]
+            meta_map = {r["id"]: self._meta_key(r) for r in meta_now}
+            rows_map, tokens_map, base, index = tmp._full_state_from_db(order, meta_map)
+            with entry.build_lock:
+                old = entry.current
+                if old is None or entry.cancel.is_set():
+                    return
+                self._publish_locked(
+                    rows=rows_map, tokens=tokens_map, snapshot=meta_map,
+                    row_order=order, index=index, base=base, overlay=None,
+                    overlay_ids=set(), removed_ids=set(), scopes=old.scopes,
+                    scope_order=old.scope_order, kind="full",
+                )
+        except Exception:
+            pass
+        finally:
+            entry.compacting = False
+            if tmp is not None:
+                try:
+                    tmp.close()
+                except Exception:
+                    pass
+
+    def _publish_scope_state(self, key: tuple, built, *, bump_epoch: bool = False) -> None:
+        """Publish a new state with one scope added (never mutates old scope maps)."""
+        entry = self._entry
+        with entry.build_lock:
+            old = entry.current
+            if old is None or old.index is None:
+                return
+            scopes = dict(old.scopes)
+            order = [k for k in old.scope_order if k != key]
+            scopes[key] = built
+            order.append(key)
+            while len(scopes) > self.MAX_SCOPE_CACHE:
+                oldest = order.pop(0)
+                scopes.pop(oldest, None)
+            entry.current = IndexState(
+                epoch=old.epoch + (1 if bump_epoch else 0),
+                key=old.key, rows=old.rows, tokens=old.tokens,
+                snapshot=old.snapshot, row_order=old.row_order, index=old.index,
+                base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+                removed_ids=old.removed_ids, scopes=scopes, scope_order=tuple(order),
+                built_at=old.built_at, build_ms=old.build_ms, kind="scope",
+            )
+            if bump_epoch:
                 entry.epoch += 1
+
+    def _publish_built_global(
+        self, rows_map, tokens, index, new_order, new_meta, *, kind: str = "full",
+        count_build: bool = True,
+    ) -> IndexState:
+        """Install a fully built global index snapshot (prewarm worker)."""
+        entry = self._entry
+        with entry.build_lock:
+            if entry.cancel.is_set():
+                raise RuntimeError("cancelled")
+            state = self._publish_locked(
+                rows=rows_map, tokens=tokens, snapshot=new_meta, row_order=new_order,
+                index=index, base=index, overlay=None, overlay_ids=set(),
+                removed_ids=set(), scopes={}, scope_order=(), kind=kind,
+                count_build=count_build,
+            )
+            self._store_dirty = False
+            return state
+
+    def _meta_rows_for(self, ids: Sequence[str]) -> list[sqlite3.Row]:
+        ids = [i for i in ids if i]
+        if not ids:
+            return []
+        out: list[sqlite3.Row] = []
+        with self._conn_lock:
+            for k in range(0, len(ids), 400):
+                chunk = ids[k : k + 400]
+                ph = ",".join("?" for _ in chunk)
+                out.extend(
+                    self.conn.execute(
+                        "SELECT id, kind, tags, token_branch, superseded_by, version"
+                        f" FROM memories WHERE id IN ({ph})", chunk
+                    ).fetchall()
+                )
+        return out
+
+    def _publish_hint_delta(self, added, changed, removed) -> bool:
+        """Fast publish-on-write for known row deltas (no full meta scan)."""
+        entry = self._entry
+        old = entry.current
+        if old is None or old.index is None:
+            return False
+        added = list(dict.fromkeys(i for i in (added or []) if i))
+        changed = list(dict.fromkeys(i for i in (changed or []) if i))
+        removed = list(dict.fromkeys(i for i in (removed or []) if i))
+        order = [i for i in old.row_order if i not in removed]
+        order.extend(i for i in added if i not in order)
+        if len(order) <= self.SMALL_STATE_REBUILD_ROWS:
+            return False  # small stores rebuild fresh for bit-for-bit parity
+        snapshot = dict(old.snapshot or {})
+        rows_map = dict(old.rows)
+        tokens_map = dict(old.tokens)
+        for rid in removed:
+            snapshot.pop(rid, None)
+            rows_map.pop(rid, None)
+            tokens_map.pop(rid, None)
+        meta_new = {r["id"]: self._meta_key(r) for r in self._meta_rows_for([*added, *changed])}
+        for mid, meta in meta_new.items():
+            snapshot[mid] = meta
+        touched = [*added, *changed]
+        fetched = self._fetch_rows(touched) if touched else {}
+        stored = self._fetch_tokens(touched) if touched else {}
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        recomputed: list[tuple[str, list[str]]] = []
+        for mid in touched:
+            mem = fetched.get(mid)
+            if mem is not None:
+                rows_map[mid] = mem
+            tok_str, tok_branch = stored.get(mid, ("", ""))
+            if tok_str and tok_branch == self._branch:
+                tokens_map[mid] = tok_str.split()
+            elif mem is not None:
+                toks = index_fn(mem.index_text or mem.text)
+                tokens_map[mid] = toks
+                recomputed.append((mid, toks))
+        if recomputed:
+            try:
+                self._persist_tokens(recomputed)
+            except Exception:
+                pass
+        overlay_ids = set(old.overlay_ids) | set(added) | set(changed)
+        overlay_ids -= set(removed)
+        overlay_ids = {i for i in overlay_ids if i in tokens_map}
+        overlay_pairs = [(i, tokens_map[i]) for i in sorted(overlay_ids)]
+        overlay = retrieval.build_index(overlay_pairs, force_branch=self._force_branch) if overlay_pairs else None
+        removed_all = (set(old.removed_ids) | set(removed)) - set(added)
+        # drop scopes affected by the delta; untouched scope indexes stay
+        scopes = {}
+        scope_order = []
+        old_meta = old.snapshot or {}
+        for key in old.scopes:
+            tags_key, kinds_key = key
+            drop = False
+            for rid in removed:
+                if rid in old_meta and self._meta_in_scope(old_meta[rid], tags_key, kinds_key):
+                    drop = True
+                    break
+            if not drop:
+                for cid in [*added, *changed]:
+                    meta = snapshot.get(cid)
+                    if meta is not None and self._meta_in_scope(meta, tags_key, kinds_key):
+                        drop = True
+                        break
+            if not drop:
+                scopes[key] = old.scopes[key]
+                scope_order.append(key)
+        index = CombinedIndex(base=old.base, overlay=overlay, overlay_ids=overlay_ids, removed_ids=removed_all)
+        self._publish_locked(
+            rows=rows_map, tokens=tokens_map, snapshot=snapshot, row_order=order,
+            index=index, base=old.base, overlay=overlay, overlay_ids=overlay_ids,
+            removed_ids=removed_all, scopes=scopes, scope_order=scope_order,
+            kind="overlay" if (added or changed) and not removed else "incremental",
+        )
+        return True
+
+    def mark_dirty(self, *, added=None, changed=None, removed=None) -> None:
+        """Publish a new immutable IndexState after a committed memory write.
+
+        epoch advances once per publish (never on a mere dirty mark); the base
+        BM25 is never mutated in place. Known-delta writers (single add /
+        explicit delete) pass ids and take the scan-free overlay path; other
+        writers fall back to the full meta diff (small stores rebuild a fresh
+        base for bit-for-bit parity).
+        """
+        entry = self._entry
+        entry.write_gen += 1
+        with entry.build_lock:
+            with self._conn_lock:
+                dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            hint_ok = False
+            if (added or changed or removed) and self._publish_hint_delta(added, changed, removed):
+                hint_ok = True
+            if not hint_ok:
+                with self._conn_lock:
+                    meta_rows = self._meta_rows()
+                self._publish_from_meta(meta_rows, dv, reason="local")
+            self._store_dirty = False
+            self._synced_epoch = entry.epoch
+            self._pending_sync_kind = "full" if entry.last_publish_kind == "full" else "incremental"
+            self._pending_dirty_kind = "local"
+        self._dv_seen = dv
 
     def backup_paths(self) -> list[str]:
         from core.paths import backup_paths
@@ -726,7 +1075,7 @@ class LedgerStore:
                 ),
             )
             conn.execute("UPDATE memories SET token_branch = ? WHERE id = ?", (self._branch, mid))
-        self.mark_dirty()
+        self.mark_dirty(added=[mid])
         mem = self.get(mid)
         assert mem is not None
         return mem
@@ -810,7 +1159,13 @@ class LedgerStore:
 
         ``build_sink`` (list) receives the synchronous build/rebuild ms.
         """
+        st = self._entry.current
+        if st is None or st.index is None:
+            self._prewarm_once([])
         ms = self._sync_index()
+        if ms == 0.0 and self._build_ms_carry > 0.0:
+            ms = self._build_ms_carry
+        self._build_ms_carry = 0.0
         if build_sink is not None:
             build_sink.append(ms)
 
@@ -835,36 +1190,53 @@ class LedgerStore:
         return out
 
     def _cache_scope(self, key: tuple, index) -> None:
-        """Insert/replace a scope index under the LRU cap (oldest evicted)."""
-        if key in self._scope_cache:
-            self._scope_cache[key] = index
-            if key in self._scope_cache_order:
-                self._scope_cache_order.remove(key)
-            self._scope_cache_order.append(key)
-            return
-        while len(self._scope_cache) >= self.MAX_SCOPE_CACHE:
-            oldest = (
-                self._scope_cache_order.pop(0)
-                if self._scope_cache_order
-                else next(iter(self._scope_cache))
-            )
-            self._scope_cache.pop(oldest, None)
-        self._scope_cache[key] = index
-        self._scope_cache_order.append(key)
+        self._publish_scope_state(key, index, bump_epoch=False)
 
     def _touch_scope(self, key: tuple) -> None:
-        if key in self._scope_cache_order:
-            self._scope_cache_order.remove(key)
-            self._scope_cache_order.append(key)
+        """LRU touch without mutating the published state in place."""
+        entry = self._entry
+        old = entry.current
+        if old is None or key not in old.scopes:
+            return
+        order = [k for k in old.scope_order if k != key]
+        order.append(key)
+        entry.current = IndexState(
+            epoch=old.epoch, key=old.key, rows=old.rows, tokens=old.tokens,
+            snapshot=old.snapshot, row_order=old.row_order, index=old.index,
+            base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+            removed_ids=old.removed_ids, scopes=old.scopes, scope_order=tuple(order),
+            built_at=old.built_at, build_ms=old.build_ms, kind=old.kind,
+        )
 
     def _drop_scope(self, key: tuple) -> None:
-        self._scope_cache.pop(key, None)
-        if key in self._scope_cache_order:
-            self._scope_cache_order.remove(key)
+        entry = self._entry
+        with entry.build_lock:
+            old = entry.current
+            if old is None:
+                return
+            scopes = {k: v for k, v in old.scopes.items() if k != key}
+            order = tuple(k for k in old.scope_order if k != key)
+            entry.current = IndexState(
+                epoch=old.epoch, key=old.key, rows=old.rows, tokens=old.tokens,
+                snapshot=old.snapshot, row_order=old.row_order, index=old.index,
+                base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+                removed_ids=old.removed_ids, scopes=scopes, scope_order=order,
+                built_at=old.built_at, build_ms=old.build_ms, kind=old.kind,
+            )
 
     def _clear_scopes(self) -> None:
-        self._scope_cache.clear()
-        self._scope_cache_order.clear()
+        entry = self._entry
+        with entry.build_lock:
+            old = entry.current
+            if old is None:
+                return
+            entry.current = IndexState(
+                epoch=old.epoch, key=old.key, rows=old.rows, tokens=old.tokens,
+                snapshot=old.snapshot, row_order=old.row_order, index=old.index,
+                base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+                removed_ids=old.removed_ids, scopes={}, scope_order=(),
+                built_at=old.built_at, build_ms=old.build_ms, kind=old.kind,
+            )
 
     def _classify(self, new_order, new_meta, old_meta, old_order) -> dict:
         """Classify the delta between the snapshot and the current DB rows."""
@@ -894,33 +1266,18 @@ class LedgerStore:
         }
 
     def _plan_sync(self) -> str:
-        """Peek what the next sync would do: 'clean' | 'incremental' | 'full'.
-
-        P1-cheap: a single aggregate SQL probe (COUNT + wrong-branch rows,
-        ~7ms on 5k rows) instead of a full ``_meta_rows`` scan (~88ms with the
-        tokens blob); ``_sync_index`` then reads the light meta rows once.
-        A same-or-higher row count with no wrong-branch rows is at worst an
-        incremental delta (``_sync_index`` still verifies and can fall back).
-        """
+        """Peek what the next sync would do: 'clean' | 'incremental' | 'full'."""
+        entry = self._entry
+        st = entry.current
         with self._conn_lock:
             dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-            if self._index is not None and not self._dirty and dv == self._dv_seen:
-                return "clean"
-            if self._index is None or self._snapshot is None:
-                return "full"
-            row = self.conn.execute(
-                "SELECT COUNT(*),"
-                " COALESCE(SUM(CASE WHEN token_branch IS NULL"
-                "   OR token_branch != ? THEN 1 ELSE 0 END), 0)"
-                " FROM memories",
-                (self._branch,),
-            ).fetchone()
-        count, bad_branch = int(row[0]), int(row[1])
-        if count < len(self._row_order) or bad_branch:
+        if st is None or st.index is None:
             return "full"
-        if any(m[4] != self._branch for m in self._snapshot.values()):
-            return "full"
-        return "incremental"
+        if self._pending_sync_kind is not None:
+            return "full" if self._pending_sync_kind == "full" else "incremental"
+        if st.epoch != self._synced_epoch or self._store_dirty or dv != self._dv_seen:
+            return "full" if st.kind == "full" else "incremental"
+        return "clean"
 
     def _coerce_prepare(
         self,
@@ -981,13 +1338,9 @@ class LedgerStore:
         def observe() -> frozenset:
             """Refresh in-memory readiness (no SQL) and return ready scopes."""
             nonlocal global_ready
-            if (
-                not global_ready
-                and self._index is not None
-                and self._index is not idx_before
-                and not self._dirty
-            ):
-                # Worker installed a fresh global index (atomic phase-1 install)
+            if not global_ready and self._index is not None and not self._dirty:
+                # a published (immutable) global state exists, either from the
+                # phase-1 worker install or from publish-on-write
                 global_ready = True
             return frozenset(k for k in requested if k in self._scope_cache)
 
@@ -1066,15 +1419,7 @@ class LedgerStore:
     def _entry_bounds(
         self, started: float, entry_budget_ms: float | None
     ) -> tuple[float | None, float]:
-        """(entry deadline, global reserve seconds) for one search entry.
-
-        ``reserve_s`` is the tail quota kept for lock + scoring after prepare
-        returns (``ENTRY_GLOBAL_RESERVE_MS``; capped at half the budget so tiny
-        test budgets still let prepare wait). Nominal ceiling target for the
-        whole call is ``entry_deadline + reserve_s`` (7000 + 400 = 7400ms by
-        default); prepare's wait loop overshoots its deadline by at most one
-        20ms wait slice (no SQL probe inside the loop).
-        """
+        """(entry deadline, global reserve seconds) for one search entry."""
         budget = resolve_entry_budget_ms(entry_budget_ms)
         if budget <= 0:
             return None, 0.0
@@ -1082,25 +1427,63 @@ class LedgerStore:
         return started + budget / 1000.0, reserve_ms / 1000.0
 
     def _sync_index(self) -> float:
-        """Diff SQLite against the in-memory snapshot; returns build ms.
-
-        Fast path (no writes since last sync) returns 0.0 without touching the
-        snapshot. Otherwise every change goes through the single invalidation
-        entry ``_invalidate``.
-        """
-        with self._search_lock:
-            with self._conn_lock:
-                dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                if self._index is not None and not self._dirty and dv == self._dv_seen:
-                    # leave _last_sync_kind/_last_dirty_kind as the last real
-                    # sync outcome so a multi-tier call still reports why it
-                    # had to sync on the first tier
-                    return 0.0
-                t0 = time.perf_counter()
-                meta_rows = self._meta_rows()
-            self._invalidate(meta_rows, dv)
+        """Adopt/refresh the published IndexState; never mutates a state."""
+        entry = self._entry
+        with self._conn_lock:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+        st = entry.current
+        if (
+            st is not None
+            and st.epoch == self._synced_epoch
+            and dv == self._dv_seen
+            and not self._store_dirty
+        ):
+            if self._pending_sync_kind is not None:
+                self._last_sync_kind = self._pending_sync_kind
+                self._last_dirty_kind = self._pending_dirty_kind or "none"
+                self._pending_sync_kind = None
+                self._pending_dirty_kind = None
+                ms = 0.05
+                self._build_ms_carry += ms
+                return ms
+            return 0.0
+        t0 = time.perf_counter()
+        if st is not None and st.index is not None and not self._store_dirty:
+            # another store in this process already published a newer state
+            self._last_sync_kind = (
+                "incremental" if st.kind in ("incremental", "overlay") else "full"
+            )
+            self._last_dirty_kind = (
+                "local" if entry.last_writer == self._writer_token else "external"
+            )
+            self._synced_epoch = st.epoch
             self._dv_seen = dv
-            return (time.perf_counter() - t0) * 1000.0
+            self._pending_sync_kind = None
+            self._pending_dirty_kind = None
+            ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+            self._build_ms_carry += ms
+            return ms
+        # rollback dirty or an out-of-process write: republish from SQLite
+        # (lock order: conn before build_lock; never hold build_lock while
+        # waiting for a store lock)
+        with self._conn_lock:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            meta_rows = self._meta_rows()
+        with entry.build_lock:
+            was_local = self._store_dirty
+            self._publish_from_meta(meta_rows, dv, reason="local" if was_local else "external")
+            self._store_dirty = False
+            self._last_dirty_kind = "local" if was_local else "external"
+            self._last_sync_kind = (
+                "incremental" if entry.last_publish_kind in ("incremental", "overlay") else "full"
+            )
+            self._pending_sync_kind = None
+            self._pending_dirty_kind = None
+            self._synced_epoch = entry.epoch
+        self._dv_seen = dv
+        ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
+        self._build_ms_carry += ms
+        return ms
 
     def _fetch_rows(self, ids: Sequence[str]) -> dict[str, Memory]:
         out: dict[str, Memory] = {}
@@ -1414,57 +1797,40 @@ class LedgerStore:
         self,
         scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]] = (),
     ) -> None:
-        """Start the background single-flight prewarm (global index + scopes).
-
-        Scope requests are UNIONED across calls (idempotent) into the shared
-        registry entry, so four provider instances on the same db+branch share
-        ONE worker / ONE build (``build_count == 1``). Any search path goes
-        through ``prepare`` which requests its scopes here and waits/degrade,
-        so the request thread never builds a scope BM25 synchronously (#3b).
-
-        The worker snapshots SQLite, builds the global index (and the requested
-        scope caches) in chunks with vendor ``add_document`` yielding the GIL
-        between chunks without holding a lock, then installs atomically if the
-        DB did not change meanwhile. Requests wait on the shared
-        ``_warm_done`` event (``wait_warm``) instead of competing with it.
-        """
+        """Start the background single-flight prewarm (global index + scopes)."""
         arg_keys = self._normalize_scope_keys(scopes)
         entry = self._entry
+        with self._search_lock:
+            entry.warm_scope_keys.update(arg_keys)
+        with self._conn_lock:
+            gen = entry.write_gen
 
         def _try_start() -> threading.Thread | None:
-            with self._search_lock:
-                self._warm_scope_keys.update(arg_keys)
-                with self._conn_lock:
-                    gen = self._write_gen
-                if self._warming:
-                    return None  # the running worker picks the union up
-                if self._index is not None and not self._dirty:
-                    pending = [k for k in self._warm_scope_keys if k not in self._scope_cache]
-                    if not pending:
-                        ev = threading.Event()
-                        ev.set()
-                        self._warm_done = ev
-                        return None
-                self._warming = True
-                self._warm_done = threading.Event()
-                self._warm_write_gen = gen
-                thread = threading.Thread(
-                    target=self._prewarm_worker,
-                    args=(list(scopes),),
-                    name="ledger-index-prewarm",
-                    daemon=True,
-                )
-                self._warm_thread = thread
-                if entry is not None:
-                    entry.warm_threads += 1
-                    entry.warm_thread = thread
-                return thread
+            # entry.build_lock held; must not wait on any store lock here
+            if entry.warming:
+                return None
+            st = entry.current
+            if st is not None and st.index is not None:
+                pending = [k for k in entry.warm_scope_keys if k not in st.scopes]
+                if not pending:
+                    ev = threading.Event()
+                    ev.set()
+                    entry.warm_done = ev
+                    return None
+            entry.warming = True
+            entry.warm_done = threading.Event()
+            self._warm_write_gen = gen
+            thread = threading.Thread(
+                target=self._prewarm_worker,
+                args=(list(scopes),),
+                name="ledger-index-prewarm",
+                daemon=True,
+            )
+            entry.warm_thread = thread
+            entry.warm_threads += 1
+            return thread
 
-        if entry is not None:
-            # single-flight across all attached stores (G3 build_count == 1)
-            with entry.build_lock:
-                thread = _try_start()
-        else:
+        with entry.build_lock:
             thread = _try_start()
         if thread is not None:
             thread.start()
@@ -1499,9 +1865,11 @@ class LedgerStore:
             pass
         finally:
             with self._search_lock:
-                self._warming = False
-                if self._warm_done is not None:
-                    self._warm_done.set()
+                entry = self._entry
+                if entry is not None:
+                    entry.warming = False
+                    if entry.warm_done is not None:
+                        entry.warm_done.set()
 
     def _delta_incremental(self, meta_rows) -> bool:
         """True when snapshot -> meta_rows is an append/changed-only delta."""
@@ -1534,59 +1902,38 @@ class LedgerStore:
     def _prewarm_once(
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
     ) -> bool:
-        """Build a fresh snapshot on the worker thread (two-phase install).
+        """Build a fresh immutable snapshot on the worker thread (two phases).
 
-        Phase 1 installs the GLOBAL index atomically as soon as it is built
-        (rows / tokens / snapshot / data_version / clean flag), so a waiting
-        ``prepare`` can run the global scope even while scope BM25s are still
-        building. Phase 2 builds every still-missing scope index from the
-        installed snapshot and caches each one as it completes; every cache
-        insert re-validates data_version / write_gen, and a DB change drops the
-        rest and lets the worker retry from the now-installed global index.
-
-        P2: (1) the row snapshot is read in ``SNAPSHOT_CHUNK``-sized rowid
-        chunks with the connection lock released between chunks (was one
-        127-212ms hold over 4k rows) and the snapshot is validated against
-        ``data_version``/``_write_gen`` before install; (2) GC is paused only
-        for a build (``collect -> disable -> ... -> finally enable``, no
-        explicit post-install collect) so gen2 collections never stall the
-        gateway; ``gc.freeze()`` is never used (it would pin existing cycles
-        into the permanent generation).
+        Phase 1 publishes the global state (epoch +1, build_count +1) as soon
+        as the base index is built; phase 2 adds scope indexes one by one to
+        the published state without mutating any earlier state object.
         """
         arg_keys = self._normalize_scope_keys(scopes)
         entry = self._entry
-        if entry is not None and entry.cancel.is_set():
+        if entry.cancel.is_set():
             return False
-        with self._search_lock:
-            self._warm_scope_keys.update(arg_keys)
-            with self._conn_lock:
-                dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                gen = self._write_gen
-                idx = self._index
-                dirty = self._dirty
-                meta_rows = self._meta_rows() if (idx is not None and dirty) else None
-            if idx is not None and dirty and meta_rows is not None and self._delta_incremental(meta_rows):
-                # ms-level append/changed delta: apply it here on the worker
-                # (never in the request thread) so the clean fast path below
-                # can build any missing scopes without a full global rebuild
-                self._invalidate(meta_rows, dv)
-                self._dv_seen = dv
-                idx = self._index
-                dirty = self._dirty
-            pending_scopes = [k for k in self._warm_scope_keys if k not in self._scope_cache]
-            if idx is not None and not dirty:
-                if not pending_scopes:
-                    return True
-                # #3b clean fast path: only missing scope BM25s need building —
-                # from the live in-memory snapshot (no DB re-read, no global
-                # rebuild), built chunked + GIL-yielding one scope at a time.
-                return self._build_scopes_from_snapshot(pending_scopes, idx, dv, gen)
+        entry.warm_scope_keys.update(arg_keys)
+        with self._conn_lock:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            gen = entry.write_gen
+        st = entry.current
+        if st is not None and st.index is not None:
+            if st.epoch != self._synced_epoch or dv != self._dv_seen or self._store_dirty:
+                self._sync_index()
+                st = entry.current
+                with self._conn_lock:
+                    dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                    gen = entry.write_gen
+            pending_scopes = [k for k in entry.warm_scope_keys if k not in (st.scopes if st else {})]
+            if not pending_scopes:
+                return True
+            return self._build_scopes_from_snapshot(pending_scopes, entry.current, dv, gen)
 
         last_rowid = 0
         snapshot_rows: list[sqlite3.Row] = []
         rows: list[Memory] = []
         while True:
-            if entry is not None and entry.cancel.is_set():
+            if entry.cancel.is_set():
                 return False
             with self._conn_lock:
                 chunk = self.conn.execute(
@@ -1599,11 +1946,7 @@ class LedgerStore:
             last_rowid = int(chunk[-1]["_rid"])
             snapshot_rows.extend(chunk)
             rows.extend(_row_to_memory(r) for r in chunk)
-            _yield_gil()  # let writers take the connection lock between chunks
-
-        with self._search_lock:
-            scope_union = list(self._warm_scope_keys)
-            cached_keys = [k for k in self._scope_cache if k != (None, None)]
+            _yield_gil()
 
         gc_was_enabled = gc.isenabled()
         gc.collect()
@@ -1611,8 +1954,6 @@ class LedgerStore:
         try:
             new_order = [r["id"] for r in snapshot_rows]
             new_meta = {r["id"]: self._meta_key(r) for r in snapshot_rows}
-
-            # tokenising is CPU heavy: done outside locks, yielding the GIL
             tokens_by_id = {
                 r["id"]: (r["tokens"] or "", r["token_branch"] or "")
                 for r in snapshot_rows
@@ -1622,7 +1963,7 @@ class LedgerStore:
             recomputed: list[tuple[str, list[str]]] = []
             last_yield = time.perf_counter()
             for n, mem in enumerate(rows):
-                if (n + 1) % 8 == 0 and entry is not None and entry.cancel.is_set():
+                if (n + 1) % 8 == 0 and entry.cancel.is_set():
                     return False
                 meta = new_meta[mem.id]
                 tok_str, tok_branch = tokens_by_id.get(mem.id, ("", ""))
@@ -1639,124 +1980,93 @@ class LedgerStore:
             if recomputed:
                 self._persist_tokens(recomputed)
             rows_map = {m.id: m for m in rows}
-
             index = self._build_scope_index(list(new_order), tokens)
-            if index is None:  # cancelled while building
+            if index is None:
                 return False
         finally:
-            # restore GC only for the scope of this build; even on exception.
-            # No explicit full gc.collect() here (designer ruling): gen0
-            # collections resume naturally once GC is re-enabled.
             if gc_was_enabled:
                 gc.enable()
 
-        # Phase 1: atomic install of the GLOBAL index only (publish under the
-        # entry build_lock so epoch/build_count advance exactly once).
-        publish_lock = entry.build_lock if entry is not None else None
-        if publish_lock is not None:
-            publish_lock.acquire()
+        entry.build_lock.acquire()
         try:
-            if entry is not None and entry.cancel.is_set():
+            if entry.cancel.is_set():
                 return False
-            with self._search_lock:
-                with self._conn_lock:
-                    dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                    gen2 = self._write_gen
-                    dirty2 = self._dirty
-                if dv2 != dv or gen2 != gen:
-                    return False  # DB moved while building: drop and retry
-                if self._index is not None and not dirty2:
-                    return True  # someone else already synced
-                # A full rebuild invalidates every cached scope (idf changes);
-                # phase 2 rebuilds the union of previously cached + warm-requested
-                # scopes from the installed snapshot.
-                self._clear_scopes()
-                self._rows = rows_map
-                self._tokens = tokens
-                self._index = index
-                self._row_order = new_order
-                self._snapshot = new_meta
-                self._data_version = dv
-                self._dirty = False
-                self._last_sync_kind = "full"
-                self._synced_gen = self._write_gen
-                self._dv_seen = dv
-                if entry is not None:
-                    entry.epoch += 1
-                    entry.build_count += 1
-                pending_scope_keys: list[tuple] = []
-                seen_keys: set[tuple] = set()
-                for key in [*cached_keys, *scope_union, *self._warm_scope_keys]:
-                    if key != (None, None) and key not in seen_keys:
-                        seen_keys.add(key)
-                        pending_scope_keys.append(key)
+            st_now = entry.current
+            if st_now is not None and st_now.index is not None and st_now.kind != "pending":
+                return True
+            self._publish_locked(
+                rows=rows_map, tokens=tokens, snapshot=new_meta, row_order=new_order,
+                index=index, base=index, overlay=None, overlay_ids=set(),
+                removed_ids=set(), scopes={}, scope_order=(), kind="full",
+                count_build=True,
+            )
+            self._store_dirty = False
+            # the cold build is charged to prepare, not to build_ms
+            self._pending_sync_kind = None
+            self._pending_dirty_kind = None
         finally:
-            if publish_lock is not None:
-                publish_lock.release()
-
-        # Phase 2: build and cache the scopes one by one (validated per insert).
-        return self._build_scopes_from_snapshot(pending_scope_keys, index, dv, gen)
+            entry.build_lock.release()
+        # catch up rows written while the snapshot was building (same
+        # connection writes do not bump PRAGMA data_version). Read under the
+        # connection lock only, then publish under build_lock (lock order).
+        with self._conn_lock:
+            meta_now = self._meta_rows()
+            st_pub = entry.current
+            if st_pub is not None and [r["id"] for r in meta_now] != list(st_pub.row_order):
+                with entry.build_lock:
+                    self._publish_from_meta(meta_now, dv, reason="local")
+        pending_scope_keys: list[tuple] = []
+        seen_keys: set[tuple] = set()
+        for key in [*entry.warm_scope_keys]:
+            if key != (None, None) and key not in seen_keys:
+                seen_keys.add(key)
+                pending_scope_keys.append(key)
+        self._dv_seen = dv
+        return self._build_scopes_from_snapshot(pending_scope_keys, entry.current, dv, gen)
 
     def _build_scopes_from_snapshot(
         self,
-        pending: Sequence[tuple],
-        index: object,
+        pending_keys: list[tuple],
+        index,
         dv: int,
         gen: int,
     ) -> bool:
-        """Build missing scope BM25s from the installed snapshot without locks.
-
-        Each completed scope is cached immediately (under validation) so a
-        waiting ``prepare`` can observe it; returns False when the DB changed
-        while building (the worker retries — the global index stays installed).
-        """
-        queue = list(dict.fromkeys(k for k in pending if k != (None, None)))
-        with self._search_lock:
-            if not queue and not any(
-                k != (None, None) and k not in self._scope_cache
-                for k in self._warm_scope_keys
-            ):
-                return True
-            order_snap = list(self._row_order)
-            meta_snap = self._snapshot or {}
-            tok_snap = dict(self._tokens)
-        gc_was_enabled = gc.isenabled()
-        if gc_was_enabled:
-            gc.collect()
-            gc.disable()
-        try:
-            while True:
-                if not queue:
-                    with self._search_lock:
-                        queue = [
-                            k for k in self._warm_scope_keys
-                            if k != (None, None) and k not in self._scope_cache
-                        ]
-                    if not queue:
-                        return True
-                while queue:
-                    entry = self._entry
-                    if entry is not None and entry.cancel.is_set():
-                        return False
-                    key = queue.pop(0)
-                    members = [
-                        m for m in order_snap if self._meta_in_scope(meta_snap[m], *key)
-                    ]
-                    built = self._build_scope_index(members, tok_snap)
-                    if built is None:  # cancelled while building
-                        return False
-                    with self._search_lock:
-                        with self._conn_lock:
-                            dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                            gen2 = self._write_gen
-                            same = self._index is index and not self._dirty
-                        if dv2 != dv or gen2 != gen or not same:
-                            return False
-                        if key not in self._scope_cache:
-                            self._cache_scope(key, built)
-        finally:
-            if gc_was_enabled:
-                gc.enable()
+        """Build missing scope BM25s from the published snapshot, publishing each."""
+        entry = self._entry
+        state = entry.current
+        if state is None or state.index is None:
+            return False
+        rows_snap = state.rows
+        meta_snap = state.snapshot or {}
+        tok_snap = state.tokens
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        order_snap = list(state.row_order)
+        for key in pending_keys:
+            if entry.cancel.is_set():
+                return False
+            with self._conn_lock:
+                dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                gen2 = entry.write_gen
+            if dv2 != dv or gen2 != gen or entry.current is not state:
+                return False
+            tags_key, kinds_key = key
+            members = []
+            for mid in order_snap:
+                if mid not in meta_snap:
+                    continue
+                if not self._meta_in_scope(meta_snap[mid], tags_key, kinds_key):
+                    continue
+                members.append(mid)
+            if entry.current is not state:
+                return False
+            built = self._build_scope_index(members, tok_snap)
+            if built is None:
+                return False
+            if entry.current is not state:
+                return False
+            self._publish_scope_state(key, built, bump_epoch=False)
+            state = entry.current
+        return True
 
     def _index_for(
         self,
@@ -1768,40 +2078,39 @@ class LedgerStore:
         norm_tags = tuple(sorted({normalize_tag(t) for t in tags})) if tags is not None else None
         kind_key = tuple(sorted(kinds)) if kinds is not None else None
         if norm_tags is None and kind_key is None:
-            # P0-2: the global scope reuses self._index (same rows, tokens and
-            # scorer parameters) instead of building a second identical BM25.
             self._ensure_index(build_sink=build_sink)
             return self._index
         self._ensure_index(build_sink=build_sink)
         key = (norm_tags, kind_key)
-        with self._search_lock:
-            cached = self._scope_cache.get(key)
-            if cached is not None:
-                self._touch_scope(key)
-                return cached
-            t0 = time.perf_counter()
-            tag_set = set(norm_tags) if norm_tags is not None else None
-            kind_set = set(kind_key) if kind_key is not None else None
-            index_fn, _ = retrieval.tokenizers(self._force_branch)
-            prepared: list[tuple[str, list[str]]] = []
-            for mid in self._row_order:
-                mem = self._rows.get(mid)
-                if mem is None:
-                    continue
-                if kind_set is not None and mem.kind not in kind_set:
-                    continue
-                if tag_set is not None and not (tag_set & set(mem.tags)):
-                    continue
-                toks = self._tokens.get(mid)
-                if toks is None:
-                    toks = index_fn(mem.index_text or mem.text)
-                    self._tokens[mid] = toks
-                prepared.append((mid, toks))
-            index = retrieval.build_index(prepared, force_branch=self._force_branch)
-            self._cache_scope(key, index)
-            if build_sink is not None:
-                build_sink.append((time.perf_counter() - t0) * 1000.0)
-            return index
+        state = _read_state_of(self)
+        if state is None or state.index is None:
+            return None
+        cached = state.scopes.get(key)
+        if cached is not None:
+            self._touch_scope(key)
+            return cached
+        t0 = time.perf_counter()
+        tag_set = set(norm_tags) if norm_tags is not None else None
+        kind_set = set(kind_key) if kind_key is not None else None
+        index_fn, _ = retrieval.tokenizers(self._force_branch)
+        prepared: list[tuple[str, list[str]]] = []
+        for mid in state.row_order:
+            mem = state.rows.get(mid)
+            if mem is None:
+                continue
+            if kind_set is not None and mem.kind not in kind_set:
+                continue
+            if tag_set is not None and not (tag_set & set(mem.tags)):
+                continue
+            toks = state.tokens.get(mid)
+            if toks is None:
+                toks = index_fn(mem.index_text or mem.text)
+            prepared.append((mid, toks))
+        index = retrieval.build_index(prepared, force_branch=self._force_branch)
+        self._publish_scope_state(key, index, bump_epoch=False)
+        if build_sink is not None:
+            build_sink.append((time.perf_counter() - t0) * 1000.0)
+        return index
 
     def _visible_in_scope(
         self,
@@ -1886,7 +2195,12 @@ class LedgerStore:
             return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
         depth = getattr(self._tls, "search_depth", 0)
         self._tls.search_depth = depth + 1
+        prev_state = getattr(self._tls, "read_state", None)
         try:
+            sync_sink: list[float] = []
+            self._ensure_index(build_sink=sync_sink)
+            if prev_state is None:
+                self._tls.read_state = self._entry.current
             expired = entry_deadline is not None and time.perf_counter() >= entry_deadline
             res = self._search_run(
                 query,
@@ -1899,10 +2213,13 @@ class LedgerStore:
                 candidate_cap=_candidate_cap,
                 floor_candidates=_floor_candidates,
             )
+            if sync_sink and res.build_ms == 0.0:
+                res.build_ms = round(sum(sync_sink), 3)
             if late or expired:
                 res.deadline_hit = True
             return res
         finally:
+            self._tls.read_state = prev_state
             self._tls.search_depth = depth
             self._search_lock.release()
 
@@ -1968,36 +2285,14 @@ class LedgerStore:
             result.searched = 0
             result.deadline_cut = total_in_index  # observable: nothing scored
             return result
-        query_for_search = query
-        degraded_terms: list[str] | None = None
-        if floor > 0:
-            # Degraded floor pass: reuse raw normalised query terms instead of
-            # a second fuzzy expansion, and score against at most
-            # DEGRADED_QUERY_TERMS present (most selective) terms so the
-            # vendor search stays bounded under GIL starvation. Normal path
-            # (floor == 0) is byte-for-byte unchanged.
-            raw_terms = [index.normalize(t) for t in index.query_fn(query or "")]
-            all_terms = list(dict.fromkeys(t for t in raw_terms if t))
-            present = [
-                (len(index._postings.get(term) or ()), term)
-                for term in all_terms
-                if index._postings.get(term)
-            ]
-            if present:
-                present.sort(key=lambda item: (item[0], item[1]))
-                degraded_terms = [term for _n, term in present[:DEGRADED_QUERY_TERMS]]
-                query_for_search = " ".join(degraded_terms)
-            else:
-                degraded_terms = all_terms
-        raw = index.search(query_for_search, top_k=top_k)
-        # P0-A: expanded query terms depend only on (index, query), never on the
-        # candidate — compute them ONCE per call and reuse across candidates.
-        # (Per-call local: no cross-call memo, no cross-tier sharing; each
-        # scope index has its own vocab/idf.)
-        if raw and floor > 0:
-            q_terms = degraded_terms or []
-        else:
-            q_terms = retrieval.expanded_query_terms(index, query) if raw else None
+        # Degraded exit never rewrites the query (designer ruling ②): the same
+        # query is scored; the wall can only cut candidates (candidate_cap /
+        # deadline after the floor), and any overrun stays visible in
+        # duration_ms / S. index.search itself is non-preemptible.
+        raw = index.search(query, top_k=top_k)
+        # P0-A: expanded query terms are computed ONCE per call (per-call
+        # local; no cross-call memo, no cross-tier sharing).
+        q_terms = retrieval.expanded_query_terms(index, query) if raw else None
         tag_set = {normalize_tag(t) for t in tags} if tags is not None else None
         kind_set = set(kinds) if kinds is not None else None
         seen: set[str] = set()
@@ -3229,43 +3524,68 @@ class LedgerStore:
 
 
 
-# -- batch3 shared-state property proxies ------------------------------------
-# Every attached store shares the registry Entry's SharedState, so the existing
-# index-maintenance code reads/writes the same rows/tokens/BM25/scope-cache
-# objects (4 instances -> 1 build, 1 memory footprint, 1 prewarm). Per-store
-# locks (``_search_lock`` / ``_conn_lock``) and the SQLite connection stay
-# private to each store.
-def _shared_state_property(name: str) -> property:
-    def _get(self: LedgerStore):
-        return getattr(self._state, name)
-
-    def _set(self: LedgerStore, value) -> None:
-        setattr(self._state, name, value)
-
-    return property(_get, _set, doc=f"Shared registry state field {name!r}.")
+# -- batch3b published-state property proxies ---------------------------------
+# Readers capture one frozen IndexState (thread-local read_state) for the
+# duration of a scoring pass; writers publish a new state under build_lock and
+# never mutate a published base/overlay/scope object.
+def _read_state_of(self):
+    st = getattr(self._tls, "read_state", None)
+    return st if st is not None else self._entry.current
 
 
-for _shared_name in (
-    "_rows",
-    "_tokens",
-    "_index",
-    "_scope_cache",
-    "_scope_cache_order",
-    "_snapshot",
-    "_row_order",
-    "_data_version",
-    "_dirty",
-    "_write_gen",
-    "_synced_gen",
-    "_last_sync_kind",
-    "_last_dirty_kind",
-    "_warm_scope_keys",
-    "_warming",
-    "_warm_done",
-    "_warm_thread",
-    "_warm_write_gen",
+def _state_attr_property(name):
+    def _get(self):
+        st = _read_state_of(self)
+        return getattr(st, name) if st is not None else None
+
+    def _set(self, value):
+        raise AttributeError(f"{name} is immutable after publish")
+
+    return property(_get, _set)
+
+
+for _name, _field in (
+    ("_rows", "rows"),
+    ("_tokens", "tokens"),
+    ("_snapshot", "snapshot"),
+    ("_row_order", "row_order"),
+    ("_index", "index"),
 ):
-    setattr(LedgerStore, _shared_name, _shared_state_property(_shared_name))
+    setattr(LedgerStore, _name, _state_attr_property(_field))
+
+
+def _scopes_get(self):
+    st = _read_state_of(self)
+    return st.scopes if st is not None else {}
+
+
+def _scopes_order_get(self):
+    st = _read_state_of(self)
+    return list(st.scope_order) if st is not None else []
+
+
+LedgerStore._scope_cache = property(_scopes_get)
+LedgerStore._scope_cache_order = property(_scopes_order_get)
+LedgerStore._data_version = property(lambda self: self._dv_seen)
+LedgerStore._write_gen = property(lambda self: self._entry.write_gen)
+LedgerStore._synced_gen = property(lambda self: self._entry.synced_gen)
+LedgerStore._warm_scope_keys = property(lambda self: self._entry.warm_scope_keys)
+LedgerStore._warming = property(
+    lambda self: self._entry.warming,
+    lambda self, v: setattr(self._entry, "warming", v),
+)
+LedgerStore._warm_done = property(
+    lambda self: self._entry.warm_done,
+    lambda self, v: setattr(self._entry, "warm_done", v),
+)
+LedgerStore._warm_thread = property(
+    lambda self: self._entry.warm_thread,
+    lambda self, v: setattr(self._entry, "warm_thread", v),
+)
+LedgerStore._dirty = property(
+    lambda self: self._store_dirty,
+    lambda self, v: setattr(self, "_store_dirty", bool(v)),
+)
 
 def open_readonly(path: str | Path) -> sqlite3.Connection:
     """Read-only connection (``mode=ro``) for state.db-style external reads."""

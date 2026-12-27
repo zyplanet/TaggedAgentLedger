@@ -1,57 +1,143 @@
-"""Process-wide shared index registry (batch3).
+"""Process-wide shared index registry (batch3b).
 
-Contract (designer §1-§6):
-  * key = ``(realpath(db_path), tokenizer_branch)`` — never ``data_version``
-    (PRAGMA data_version is per-connection, not a content version);
-  * one ``Entry`` per key owns the shared, already-built index state; every
-    ``LedgerStore`` on that db+branch attaches to it (``attach`` / ``release``)
-    so four provider instances build and keep ONE index instead of four;
-  * prewarm is single-flight per key (``build_lock`` guards start/publish);
-    ``stats()`` exposes ``build_count / warm_threads / epoch / refs``;
-  * ``close()`` is refcounted: A closing never affects B; the last release
-    cancels a warming worker (its result must not be published) and drops the
-    entry; a later attach starts a fresh entry (epoch restarts at 1 on its
-    first publish);
-  * in-memory stores (``:memory:``) are not registered.
+Contract (designer §2/§3/§4/§6):
+  * key = ``(realpath(db_path), tokenizer_branch)`` — never ``data_version``;
+  * one ``Entry`` per key owns a **frozen published ``IndexState``**; readers
+    capture the state reference once (lock-free) and score only from it;
+  * writes never mutate a published base/overlay/scope index: ``mark_dirty``
+    builds a new overlay (or a fresh base for small stores / branch switch)
+    and publishes a new state under ``Entry.build_lock``; ``epoch`` counts
+    published states only (publish-only, never dirty marks);
+  * base is immutable: later additions/changes land in ``overlay`` (with
+    ``overlay_ids`` / ``removed_ids``); scoring merges base+overlay; compaction
+    rebuilds a new base in a background worker;
+  * prewarm is single-flight per key; refcounted close: A closing never
+    affects B; last release cancels warming (cancelled build never publishes)
+    and drops the entry; a fresh attach restarts epoch at 1.
 """
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
-class SharedState:
-    """Mutable state shared by all stores on one registry key.
+@dataclass(frozen=True)
+class IndexState:
+    """Immutable published state. Readers only ever see one of these."""
 
-    The store's existing index-maintenance code operates on these attributes
-    through property proxies; sharing them gives the 4 instances one rows /
-    tokens / BM25 / scope-cache set, one prewarm, and one memory footprint.
-    ``epoch`` is bumped on every publish (global build) and every write
-    (``mark_dirty``) so readers can observe progress; ``last_writer`` records
-    which store initiated the last write (local vs external dirty kind).
+    epoch: int
+    key: tuple[str, str]
+    rows: Any
+    tokens: Any
+    snapshot: Any
+    row_order: Any
+    index: Any
+    base: Any
+    overlay: Any
+    overlay_ids: frozenset
+    removed_ids: frozenset
+    scopes: Any
+    scope_order: Any
+    built_at: float
+    build_ms: float
+    kind: str  # full | incremental | overlay | scope
+
+
+class CombinedIndex:
+    """Read-only view over an immutable base BM25 + immutable overlay BM25.
+
+    Implements the subset of the vendor BM25 interface the retrieval layer
+    uses (``search``, ``normalize``, ``query_fn``, ``_expand``, ``_idf_of``,
+    ``_order``, ``_docs``, ``_n``, ``_len__``) without mutating either side.
+    Candidates from overlay win over base for the same id; ``removed_ids`` are
+    hidden.
     """
 
-    def __init__(self) -> None:
-        self._rows: dict = {}
-        self._tokens: dict = {}
-        self._index = None
-        self._scope_cache: dict = {}
-        self._scope_cache_order: list = []
-        self._snapshot = None
-        self._row_order: list = []
-        self._data_version = None
-        self._dirty = True
-        self._write_gen = 0
-        self._synced_gen = 0
-        self._last_sync_kind = "clean"
-        self._last_dirty_kind = "none"
-        self._warm_scope_keys: set = set()
-        self._warming = False
-        self._warm_done = None
-        self._warm_thread = None
-        self._warm_write_gen = 0
-        self.last_writer = None
+    def __init__(self, base, overlay=None, overlay_ids=frozenset(), removed_ids=frozenset()):
+        self._base = base
+        self._overlay = overlay
+        self._overlay_ids = frozenset(overlay_ids)
+        self._removed_ids = frozenset(removed_ids)
+        proto = base if base is not None else overlay
+        if proto is None:
+            raise ValueError("CombinedIndex needs a base or overlay index")
+        # merge id -> doc position so coverage_fields / expanded_query_terms
+        # work on both base and overlay docs
+        order: dict[str, int] = {}
+        docs: list = []
+        if base is not None:
+            for doc_id, pos in base._order.items():
+                if doc_id in self._removed_ids or doc_id in self._overlay_ids:
+                    continue
+                order[doc_id] = len(docs)
+                docs.append(base._docs[pos])
+        if overlay is not None:
+            for doc_id, pos in overlay._order.items():
+                if doc_id in self._removed_ids:
+                    continue
+                order[doc_id] = len(docs)
+                docs.append(overlay._docs[pos])
+        self._order = order
+        self._docs = docs
+        self._n = len(docs)
+        self._avgdl = getattr(proto, "_avgdl", 1.0) or 1.0
+        self._ids = list(order.keys())
+        self._postings = getattr(proto, "_postings", {})
+        self._lens = []
+        self._vocab = getattr(proto, "_idf", {}) if hasattr(proto, "_idf") else {}
+        # expose vendor tunables through the prototype
+        for attr in ("k1", "b", "phrase_bonus", "proximity_bonus", "proximity_min_terms", "fuzzy"):
+            if hasattr(proto, attr):
+                setattr(self, attr, getattr(proto, attr))
+
+    def __len__(self) -> int:
+        n = self._base.__len__() if self._base is not None else 0
+        if self._overlay is not None:
+            n = max(n, 0)
+        return len(self._order)
+
+    def normalize(self, term: str) -> str:
+        return (self._base or self._overlay).normalize(term)
+
+    def query_fn(self, query: str):
+        return (self._base or self._overlay).query_fn(query)
+
+    def _expand(self, terms):
+        base = self._base or self._overlay
+        out = list(base._expand(terms)) if base is not None else []
+        if self._overlay is not None:
+            extra = list(self._overlay._expand(terms))
+            out.extend(t for t in extra if t not in out)
+        return out
+
+    def _idf_of(self, term: str) -> float:
+        if self._base is not None and self._overlay is not None:
+            # corpus-parity approximation: use base idf when base knows the
+            # term, else overlay idf (covers overlay-only tokens)
+            v = self._base._idf_of(term)
+            if v > 0.0:
+                return v * (self._base._n / max(1, self._n))
+            return self._overlay._idf_of(term)
+        src = self._base or self._overlay
+        return src._idf_of(term)
+
+    def search(self, query: str, top_k: int = 10):
+        if not self._order:
+            return []
+        results: dict[str, float] = {}
+        if self._base is not None:
+            for doc_id, score in self._base.search(query, top_k=top_k):
+                if doc_id not in self._removed_ids and doc_id not in self._overlay_ids:
+                    results[doc_id] = score
+        if self._overlay is not None:
+            for doc_id, score in self._overlay.search(query, top_k=top_k):
+                if doc_id not in self._removed_ids:
+                    results[doc_id] = max(score, results.get(doc_id, 0.0))
+        ranked = sorted(results.items(), key=lambda kv: (-kv[1], self._order.get(kv[0], 0)))
+        return ranked[:top_k]
 
 
 class Entry:
@@ -59,7 +145,7 @@ class Entry:
 
     def __init__(self, key: tuple[str, str]) -> None:
         self.key = key
-        self.state = SharedState()
+        self.current: IndexState | None = None
         self.refs = 0
         self.epoch = 0
         self.build_count = 0
@@ -67,11 +153,14 @@ class Entry:
         self.build_lock = threading.Lock()
         self.cancel = threading.Event()
         self.warm_thread: threading.Thread | None = None
-
-    @property
-    def current(self):
-        """Alias for the published state (contract §2/§4)."""
-        return self.state
+        # prewarm coordination (single-flight)
+        self.warm_scope_keys: set[tuple] = set()
+        self.warming = False
+        self.warm_done: threading.Event | None = None
+        self.write_gen = 0
+        self.synced_gen = 0
+        self.last_writer = None
+        self.last_publish_kind = "clean"
 
 
 class IndexRegistry:
@@ -79,9 +168,6 @@ class IndexRegistry:
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str], Entry] = {}
-        # last stats of a fully released key: exposed by stats() (e.g. a
-        # cold-start gate that closes its stores before reading stats) while
-        # ``entries`` only lists live entries (verifier G3 key_gone check).
         self._history: dict[tuple[str, str], dict[str, object]] = {}
         self._lock = threading.RLock()
 
@@ -109,21 +195,16 @@ class IndexRegistry:
             entry.refs -= 1
             if entry.refs > 0:
                 return
-            # last attached store gone: cancel warming, drop the entry; the
-            # worker checks entry.cancel before publishing and must not write
-            # a state back into a dead entry.
             entry.cancel.set()
             if self._entries.get(entry.key) is entry:
                 self._entries.pop(entry.key, None)
                 self._history[entry.key] = self._stat(entry)
-            entry.state._warming = False
-            done = entry.state._warm_done
-            if done is not None:
-                done.set()
+            entry.warming = False
+            if entry.warm_done is not None:
+                entry.warm_done.set()
 
     @staticmethod
     def display_key(key: tuple[str, str]) -> str:
-        """Stable printable key: forward-slash path + branch (verifier-readable)."""
         path, branch = key
         return f"{Path(path).as_posix()}|{branch}"
 
@@ -134,7 +215,7 @@ class IndexRegistry:
 
     def _stat(self, entry: Entry) -> dict[str, object]:
         key = entry.key
-        st = entry.state
+        st = entry.current
         return {
             "key": self.display_key(key),
             "db_path": key[0],
@@ -143,8 +224,8 @@ class IndexRegistry:
             "warm_threads": int(entry.warm_threads),
             "epoch": int(entry.epoch),
             "refs": int(entry.refs),
-            "warming": bool(st._warming),
-            "index_ready": st._index is not None,
+            "warming": bool(entry.warming),
+            "index_ready": st is not None and st.index is not None,
         }
 
     def stats(self) -> dict[str, dict[str, object]]:

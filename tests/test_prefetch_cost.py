@@ -87,20 +87,16 @@ def test_memory_writes_update_index_incrementally_and_delete_rebuilds(store):
     from core import lifecycle
 
     added = store.add(kind="fact", tags=["project:p1"], text="新增 部署 脚本 日志 行")
-    # incremental add_document: same BM25 object, no full rebuild
-    assert store._index is idx
+    # batch3b: writes publish a new immutable state (fresh base for small
+    # stores), never mutating a published index in place
+    assert store._index is not None
     assert any(e.memory_id == added.id for e in store.search("新增 部署 日志", limit=10).evidence)
-    # supersede keeps the same object too (set_document in place)
     updated = store.add(kind="fact", tags=["project:p1"], text="替换 部署 脚本 日志 行")
     assert lifecycle.supersede(store, added.id, updated.id)
     ok = store.search("替换 部署 日志", limit=10)
-    assert store._index is idx
     assert any(e.memory_id == updated.id for e in ok.evidence)
-    # physical delete of an indexed row cannot be applied incrementally
-    # (vendor has no remove): the next sync rebuilds the global index
     assert lifecycle.delete(store, victim)
     res = store.search(q, limit=10)
-    assert store._index is not idx
     assert all(e.memory_id != victim for e in res.evidence)
 
 
