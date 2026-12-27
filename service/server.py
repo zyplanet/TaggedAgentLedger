@@ -213,11 +213,17 @@ class ServiceState:
 
 
 def _service_db_path() -> str:
+    """Service DB path (same source as every instance's LedgerStore). On any
+    resolution error it logs a WARNING and returns "" = UNKNOWN; callers must
+    fail closed (maintenance.archive refuses to run) rather than fall back to
+    a default path - the single-writer guarantee depends on it."""
     try:
         from core.paths import resolve_db_path
 
         return str(resolve_db_path())
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        log.warning("ledger service: cannot resolve its DB path (%s: %s); maintenance.archive will fail closed",
+                    type(exc).__name__, exc)
         return ""
 
 
@@ -243,10 +249,14 @@ def _maintenance_archive(params: dict[str, Any], service_db_path: str = "") -> d
 
     want = service_db_path
     asked = str(params.get("db_path") or "")
-    if asked and want:
-        if os.path.realpath(asked) != os.path.realpath(want):
-            raise ProtocolError(400, "bad_request", "maintenance.archive db_path does not match the service db")
-    store = LedgerStore(want or None)  # service process = the single DB writer
+    if not want:
+        # fail closed (contract 3 §3.1): never archive through a None/default path
+        if asked:
+            raise ProtocolError(400, "bad_request", "maintenance.archive db_path given but service db path is unknown")
+        raise ProtocolError(500, "internal", "service db path is unknown; refusing to archive")
+    if asked and os.path.realpath(asked) != os.path.realpath(want):
+        raise ProtocolError(400, "bad_request", "maintenance.archive db_path does not match the service db")
+    store = LedgerStore(want)  # service process = the single DB writer, same path as instances
     try:
         report = archive(
             store,
