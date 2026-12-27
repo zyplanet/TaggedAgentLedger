@@ -265,6 +265,7 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 索引构建耗时列 `build_ms REAL NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1），旧行读作 `0`（未记录）。
 - `obs_daily.long_query_low_cov` 是**遗留列**：rollup 仍写入，但口径已变成 v2.3 的 eligible（含多行、不含 cleaned/legacy），而 report 已不读取它（R3 走 raw 明细分桶 `_r3_split`，日汇总拿不到分母）；新脚本不要拿它计算 R3 率。
 - 观测规则 v2.3 的两条已知边界（不算缺陷）：① `created_at` 解析不出来时按“老”处理（保守计入 R8 候选集）；② 30d 窗口中 raw 已过期的 rolled 天整体不进 R3（`obs_daily` 不含 `query_used_*` 列），由 `long_query_rolled_days_no_raw=N` 与 note 披露。
+- 预热预算与超容量（batch4 契约 2，2026-12-27）：预算按 token 计价 `est_build_ms(tokens)=ceil(tokens/1000)×1.2`（`WARM_COST_MS_PER_1K_TOKENS`，标定值/机器相关/不承诺），`WARM_WAIT_MS=7000`、`ENTRY_BUDGET_MS=7000`、`ENTRY_GLOBAL_RESERVE_MS=400` 不变；容量判定在建索引前完成，`registry.stats()` 给出 `warm_tokens_global / warm_est_global_ms / warm_est_scopes_ms / warm_over_budget / warm_scope_order`（scope 按 `(est_scope_ms 升序, label)` 确定性排序）。容量内保证 `t_global ≤ budget`（`budget = min(warm_wait, entry_budget − reserve)`）；超容量（`warm_over_budget=1`，约 >4.4M tokens @6000ms 预算，2× 库当前在容量内）后台照常构建、首查按现有降级语义（`deadline_hit=1`、零证据、不造部分就绪证据）并自愈。**超容量首查的行为上界 = `budget + min(ENTRY_GLOBAL_RESERVE_MS, budget/2) + 20ms`**（= `_entry_bounds` 的 hard deadline `entry + reserve` + 20ms：`prepare` 可吃满 `budget−reserve`，reserve 留给降级路径不可抢占的一步 vendor 打分；实测 2× 库该步 ~460ms，所以不是 `budget+20`）。
 
 ---
 
