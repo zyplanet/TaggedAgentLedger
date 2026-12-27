@@ -322,6 +322,9 @@ def test_new_scope_budget_exceeded_degrades_then_builds_in_background(store, mon
 
 
 def test_tiered_scope_budget_exceeded_degrades_zero_traces(store, monkeypatch):
+    # Two-phase prewarm: global (and cached scopes) stay usable when a new
+    # scope times out; only the un-ready tier gets a zero trace whose budget
+    # rolls over. deadline_hit=1, warm_ready=0, global evidence non-empty.
     _seed(store, n=30)
     store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
     orig = store._build_scope_index
@@ -335,8 +338,16 @@ def test_tiered_scope_budget_exceeded_degrades_zero_traces(store, monkeypatch):
         "部署脚本 日志", session_id="s1", project="p1", profile="brandnew",
         warm_wait_ms=30,
     )
-    assert res.deadline_hit is True and res.evidence == []
-    assert all(t.searched == 0 and t.kept == 0 for t in res.tiers)
+    assert res.deadline_hit is True and res.warm_ready is False
+    traces = {t.tier: t for t in res.tiers}
+    # ready scopes (session/project, global) still produce evidence
+    assert traces["session"].searched > 0 and traces["global"].searched > 0
+    assert res.evidence, "global evidence must survive a scope timeout"
+    # the un-ready tier is a zero trace with its budget carried over
+    assert traces["profile"].searched == 0 and traces["profile"].kept == 0
+    assert traces["profile"].duration_ms == 0.0
+    assert traces["global"].effective_budget == traces["profile"].effective_budget + 3
+    assert res.corpus_missing == store.corpus_missing("部署脚本 日志")
     assert store.wait_warm(timeout=5)
 
 

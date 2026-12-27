@@ -142,6 +142,9 @@ class RecallEvent:
     query_used_flags: str = ""
     # 1 = tiered_search hit its internal deadline; 0 = not observed / not hit.
     deadline_hit: int = 0
+    # Additive: 1 = every index needed was ready before scoring; 0 = degraded
+    # return or old row (not observed). deadline_hit == 0 requires warm_ready == 1.
+    warm_ready: int = 0
     # P0-1 additive column: synchronous index build/rebuild ms inside the
     # recall (incremental maintenance included; prewarm thread excluded);
     # 0 on old rows = not recorded.
@@ -183,6 +186,7 @@ class RecallEvent:
             self.query_used_flags,
             int(self.deadline_hit or 0),
             round(float(self.build_ms or 0.0), 3),
+            int(self.warm_ready or 0),
             (
                 json.dumps(self.phase, ensure_ascii=False, separators=(",", ":"))
                 if self.phase
@@ -198,7 +202,7 @@ ROW_COLUMNS = (
     "search_ms", "search_source", "tiers_json", "items_json",
     "corpus_missing_json", "missed_json", "cold_start", "origin",
     "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
-    "build_ms", "phase_json",
+    "build_ms", "warm_ready", "phase_json",
 )
 
 
@@ -245,6 +249,7 @@ def row_to_event(row: Any) -> RecallEvent:
         query_used_len=int(_safe_get(get, "query_used_len", 0)),
         query_used_flags=_safe_get(get, "query_used_flags", ""),
         deadline_hit=int(_safe_get(get, "deadline_hit", 0)),
+        warm_ready=int(_safe_get(get, "warm_ready", 0)),
         build_ms=float(_safe_get(get, "build_ms", 0.0)),
         phase=(
             _maybe_json(_safe_get(get, "phase_json", ""))
@@ -361,6 +366,11 @@ def item_projection(ev: Any) -> dict[str, Any]:
     }
 
 
+def _assert_warm_invariant(deadline_hit: bool, warm_ready: bool) -> None:
+    if not deadline_hit and not warm_ready:
+        raise AssertionError("recall_event invariant violated: deadline_hit=0 requires warm_ready=1")
+
+
 def build_event(
     now: datetime,
     session: str,
@@ -379,7 +389,9 @@ def build_event(
     deadline_hit: bool = False,
     build_ms: float = 0.0,
     phase: Mapping[str, Any] | None = None,
+    warm_ready: bool = True,
 ) -> RecallEvent:
+    _assert_warm_invariant(bool(deadline_hit), bool(warm_ready))
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
 
     ``selected`` is the list of Evidence actually injected; ``result`` is the
@@ -470,6 +482,7 @@ def build_event(
         query_used_len=len(raw_query if used_query is None else used_query),
         query_used_flags=",".join(str(f) for f in (used_flags or ()) if str(f)),
         deadline_hit=1 if deadline_hit else 0,
+        warm_ready=1 if warm_ready else 0,
         build_ms=round(float(build_ms or 0.0), 3),
         phase=phase_projection(phase if phase is not None else getattr(result, "phase", None)),
     )

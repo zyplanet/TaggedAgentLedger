@@ -63,6 +63,7 @@ DDL = (
       query_used_len   INTEGER NOT NULL DEFAULT 0,
       query_used_flags TEXT    NOT NULL DEFAULT '',
       deadline_hit     INTEGER NOT NULL DEFAULT 0,
+      warm_ready       INTEGER NOT NULL DEFAULT 0,
       build_ms         REAL    NOT NULL DEFAULT 0,
       phase_json       TEXT    NOT NULL DEFAULT ''
     )
@@ -150,7 +151,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "search_source", "tiers_json", "items_json", "corpus_missing_json", "missed_json",
         "cold_start", "origin", "delivered_at", "channel",
         "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
-        "build_ms", "phase_json",
+        "build_ms", "warm_ready", "phase_json",
     ),
     "observe_ref": (
         "id", "ts", "day", "session_id", "memory_id", "event_id", "signal", "overlap_n",
@@ -183,6 +184,7 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("query_used_flags", "query_used_flags TEXT NOT NULL DEFAULT ''"),
         ("deadline_hit", "deadline_hit INTEGER NOT NULL DEFAULT 0"),
         ("build_ms", "build_ms REAL NOT NULL DEFAULT 0"),
+        ("warm_ready", "warm_ready INTEGER NOT NULL DEFAULT 0"),
         ("phase_json", "phase_json TEXT NOT NULL DEFAULT ''"),
     ),
     "obs_daily": (

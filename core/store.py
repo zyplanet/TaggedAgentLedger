@@ -30,7 +30,7 @@ import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import wraps
 from pathlib import Path
@@ -51,8 +51,23 @@ from core.taxonomy import (
 from core.models import Evidence, Memory, SearchResult, TieredResult, TierTrace
 
 MAX_CONTENT_CHARS = 100_000
-GRAVEYARD_CAP = 1000
+# Raised from 1000 so one retention trim pass (global cap 5000) leaves every
+# trimmed raw_turn restorable from the graveyard.
+GRAVEYARD_CAP = 6000
 LEDGER_RETENTION_DAYS = 7
+# raw_turn retention window (designer ruling): age -> per-session rows ->
+# per-session bytes -> global live-row cap, applied in that order.
+RAW_TURN_RETENTION_DAYS = 7
+RAW_TURN_SESSION_MAX_ROWS = 200
+RAW_TURN_SESSION_MAX_BYTES = 2_000_000
+RAW_TURN_GLOBAL_CAP = 5000
+RAW_TURN_TRIM_REASON = "raw-turn-retention"
+# Tombstones (content hashes only, never text) are the durable "already
+# handled" record for the archiver. 90-day TTL pruning is safe ONLY because
+# 90 days >> the archiver lookback window (72h rolling cron / 168h one-shot
+# backfill = 7 days); if the lookback ever approaches a tenth of this TTL,
+# raise the TTL together with it.
+TOMBSTONE_TTL_DAYS = 90
 
 _BUSY_TIMEOUT_MS = 5000
 
@@ -67,9 +82,41 @@ ENV_SEARCH_DEADLINE_MS = "LEDGER_SEARCH_DEADLINE_MS"
 # P2 (designer ruling): the first-search wait for a background prewarm / full
 # rebuild is its OWN budget — waiting for someone else's work is not search
 # work and must not be charged to deadline_ms. 7000ms stays inside the host's
-# 8s join. <= 0 waits indefinitely.
+# 8s join. <= 0 waits indefinitely ONLY when no entry deadline is supplied;
+# every search entry caps it with the entry budget (see ENTRY_BUDGET_MS).
 DEFAULT_WARM_WAIT_MS = 7000.0
 ENV_WARM_WAIT_MS = "LEDGER_WARM_WAIT_MS"
+# Wall-clock budget for ONE search entry (tiered_search / search), measured
+# from the entry call: prepare wait + search-lock wait + per-tier checkpoints
+# all live under it (host joins prefetch for 8s; 7000 leaves ~1s for the rest
+# of the turn and host scheduling). ``<= 0`` disables the entry budget;
+# ``LEDGER_ENTRY_BUDGET_MS`` overrides the default.
+ENTRY_BUDGET_MS = 7000.0
+ENV_ENTRY_BUDGET_MS = "LEDGER_ENTRY_BUDGET_MS"
+ENTRY_BUDGET_MIN_MS = 500.0
+ENTRY_BUDGET_MAX_MS = 30000.0
+# Tail quota inside the entry budget reserved for lock + scoring the global
+# tier after prepare returns (so a prepare that eats the budget still yields
+# global evidence). Nominal call ceiling = ENTRY_BUDGET_MS + reserve = 7400ms;
+# prepare's own overshoot is bounded by one 20ms wait slice (batch2c).
+ENTRY_GLOBAL_RESERVE_MS = 400.0
+# Degraded exits (prepare timeout / global-only / lock timeout) cap the global
+# tier's candidate scoring to a deterministic floor so the degenerate global
+# pass fits the 400ms reserve (measured: top_k=1500 ~116ms p50 vs full 6976
+# ~216ms/416ms p95 on 6976 rows bigram). Normal path stays top_k=searched.
+# If filtered kept < final_limit the cap may escalate once (1500 -> 3000).
+DEGRADED_GLOBAL_CANDIDATE_CAP = 1500
+DEGRADED_GLOBAL_CANDIDATE_CAP_MAX = 3000
+# Degraded exits separate lock waiting from the scoring quota: the lock retry
+# may use at most (hard_deadline - now - QUOTA). 200ms default, to be frozen at
+# p95+50 (<= 250) from verifier's top_k=1500 calibration; reserve stays 400.
+DEGRADED_SCORE_QUOTA_MS = 200.0
+# Floor guarantee: unconditionally score the first min(top_k, floor) candidates
+# before the deadline may truncate; keep/slice never checks the deadline.
+DEGRADED_GLOBAL_FLOOR_CANDIDATES = 100
+# Escalate 1500 -> 3000 only when enough wall time remains before the hard
+# deadline to fit the second scoring pass.
+DEGRADED_ESCALATION_MIN_REMAINING_MS = 450.0
 
 
 def parse_deadline_ms(
@@ -121,6 +168,80 @@ def resolve_deadline_ms(deadline_ms: float | None) -> float:
         value, _warning = parse_search_deadline(raw)
         return value
     return DEFAULT_SEARCH_DEADLINE_MS
+
+
+def parse_entry_budget_ms(raw: Any) -> tuple[float, str | None]:
+    """Parse ``LEDGER_ENTRY_BUDGET_MS``: unset -> default; clamp env values to
+    ``[ENTRY_BUDGET_MIN_MS, ENTRY_BUDGET_MAX_MS]`` (500..30000ms); anything
+    unparsable or outside that range falls back to the default with a warning.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return ENTRY_BUDGET_MS, None
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("bool")
+        value = float(raw)
+        if (
+            value != value
+            or value in (float("inf"), float("-inf"))
+            or value < ENTRY_BUDGET_MIN_MS
+            or value > ENTRY_BUDGET_MAX_MS
+        ):
+            raise ValueError("out of range")
+    except (TypeError, ValueError):
+        return ENTRY_BUDGET_MS, (
+            f"invalid {ENV_ENTRY_BUDGET_MS} {raw!r}; expected "
+            f"[{ENTRY_BUDGET_MIN_MS:g}, {ENTRY_BUDGET_MAX_MS:g}] ms; "
+            f"using default {ENTRY_BUDGET_MS:g}"
+        )
+    return value, None
+
+
+def resolve_entry_budget_ms(entry_budget_ms: float | None = None) -> float:
+    """Effective wall-clock entry budget.
+
+    The env/default path is clamped to [500, 30000] ms (out-of-range/typo
+    cannot disable the budget online). ``entry_budget_ms <= 0`` disables the
+    budget, but that is accepted ONLY from the explicit argument (tests /
+    internal callers); production has no config path to it.
+    """
+    if entry_budget_ms is not None:
+        return float(entry_budget_ms)
+    raw = os.environ.get(ENV_ENTRY_BUDGET_MS, "")
+    if raw.strip():
+        value, _warning = parse_entry_budget_ms(raw)
+        return value
+    return ENTRY_BUDGET_MS
+
+
+@dataclass(frozen=True, slots=True)
+class PrepareOutcome:
+    """Structured result of one ``prepare`` wait (two-phase warm-up).
+
+    ``global_ready`` means the unscoped index is installed and usable;
+    ``ready_scopes`` lists the requested scope keys already cached. Truthy iff
+    the global index AND every requested scope are ready (the old bool return
+    value of ``prepare``).
+    """
+
+    global_ready: bool
+    ready_scopes: frozenset
+    requested: tuple
+    timed_out: bool
+    wait_ms: float = 0.0
+
+    def ready(self, key: tuple) -> bool:
+        if key == (None, None):
+            return self.global_ready
+        return self.global_ready and key in self.ready_scopes
+
+    @property
+    def all_ready(self) -> bool:
+        return self.global_ready and all(k in self.ready_scopes for k in self.requested)
+
+    def __bool__(self) -> bool:
+        return self.all_ready
+
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS memories (
@@ -179,6 +300,18 @@ CREATE TABLE IF NOT EXISTS graveyard (
     reason        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_graveyard_session ON graveyard(session_id);
+CREATE INDEX IF NOT EXISTS idx_graveyard_hash ON graveyard(content_hash);
+
+CREATE TABLE IF NOT EXISTS tombstone (
+    session_key   TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    match_kind    INTEGER NOT NULL DEFAULT 0,
+    source        TEXT NOT NULL DEFAULT '',
+    reason        TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(session_key, content_hash, match_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_tombstone_hash ON tombstone(content_hash);
 
 CREATE TABLE IF NOT EXISTS injection_ledger (
     seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -285,6 +418,27 @@ def _row_to_memory(row: sqlite3.Row) -> Memory:
     )
 
 
+def session_key_of(session_id: object, tags: object = "") -> str | None:
+    """Canonical per-session key (single normalisation source).
+
+    ``session_id`` column when present (normalized with ``normalize_tag``),
+    else the first ``session:*`` tag token, else None. Used by both the
+    retention/tombstone writer and ``graveyard_covers`` / archiver matching.
+    """
+    sid = str(session_id or "").strip()
+    if sid:
+        try:
+            return normalize_tag(sid)
+        except Exception:
+            return sid
+    for token in str(tags or "").split():
+        if token.startswith("session:"):
+            value = token.split(":", 1)[1]
+            if value:
+                return value
+    return None
+
+
 def budget_cap(
     budgets: Sequence[int], active_flags: Sequence[bool], carry_over: bool
 ) -> int:
@@ -383,8 +537,8 @@ class LedgerStore:
         self._warming = False
         self._warm_done: threading.Event | None = None
         self._warm_thread: threading.Thread | None = None
-        # re-entrancy marker: >0 while this thread holds ``_search_lock`` via
-        # ``_search_section`` (nested search/prepare calls skip waiting)
+        # re-entrancy marker: >0 while this thread holds ``_search_lock`` in
+        # search/tiered_search (nested prepare calls skip waiting)
         self._tls = threading.local()
 
     # -- connection / transactions ------------------------------------------
@@ -618,17 +772,6 @@ class LedgerStore:
         if build_sink is not None:
             build_sink.append(ms)
 
-    @contextmanager
-    def _search_section(self) -> Iterator[None]:
-        """Hold ``_search_lock`` and mark the thread as inside the search path."""
-        depth = getattr(self._tls, "search_depth", 0)
-        self._tls.search_depth = depth + 1
-        try:
-            with self._search_lock:
-                yield
-        finally:
-            self._tls.search_depth = depth
-
     @staticmethod
     def _scope_key(tags: Sequence[str] | None, kinds: Sequence[str] | None) -> tuple:
         norm_tags = (
@@ -737,58 +880,164 @@ class LedgerStore:
             return "full"
         return "incremental"
 
+    def _coerce_prepare(
+        self,
+        value: Any,
+        scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]],
+    ) -> PrepareOutcome:
+        """Accept a real ``PrepareOutcome`` or a legacy bool (monkeypatched
+        ``prepare`` returning True/False)."""
+        if isinstance(value, PrepareOutcome):
+            return value
+        requested = tuple(self._normalize_scope_keys(scopes))
+        if value:
+            return PrepareOutcome(True, frozenset(requested), requested, False, 0.0)
+        return PrepareOutcome(False, frozenset(), requested, True, 0.0)
+
+    def _prepare_wait(
+        self,
+        warm_wait_ms: float | None,
+        scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]],
+        *,
+        entry_deadline: float | None = None,
+    ) -> PrepareOutcome:
+        """Wait for the background prewarm within the (capped) budget.
+
+        Two-phase: the global index is installed first, so a timeout after the
+        global install returns ``global_ready=True`` with the scopes that are
+        ready so far (the caller degrades only the un-ready tiers). The wait
+        deadline is ``min(warm_wait_ms, entry_deadline)``.
+
+        Budget/lock discipline (batch2c): ONE ``_plan_sync`` SQL probe before
+        the loop; the loop body only reads in-memory flags (``_index`` /
+        ``_dirty`` / ``_warming`` / ``_scope_cache`` / the warm Event) and
+        never runs SQL. The deadline is checked before every blocking call
+        (``start_prewarm`` / ``wait_warm`` / the short retry pause), so the
+        worst-case overshoot is one 20ms wait slice — not an unbounded SQL
+        probe. The method NEVER takes ``_search_lock`` (callers may run inside
+        ``tx()``; lock order is search -> conn).
+        """
+        started = time.perf_counter()
+        requested = tuple(self._normalize_scope_keys(scopes))
+        if getattr(self._tls, "search_depth", 0) > 0:
+            # Nested call inside a held search section: the outer call already
+            # waited and owns the lock, so what it requested is ready.
+            return PrepareOutcome(True, frozenset(requested), requested, False, 0.0)
+        if requested:
+            self._warm_scope_keys.update(requested)
+        budget_ms = resolve_warm_wait_ms(warm_wait_ms)
+        deadline = (started + budget_ms / 1000.0) if budget_ms > 0 else None
+        if entry_deadline is not None:
+            deadline = entry_deadline if deadline is None else min(deadline, entry_deadline)
+
+        # Single SQL probe (may itself be delayed by GIL contention, but it is
+        # counted inside the deadline because the deadline is absolute).
+        idx_before = self._index
+        plan = self._plan_sync()
+        global_ready = plan != "full"
+
+        def observe() -> frozenset:
+            """Refresh in-memory readiness (no SQL) and return ready scopes."""
+            nonlocal global_ready
+            if (
+                not global_ready
+                and self._index is not None
+                and self._index is not idx_before
+                and not self._dirty
+            ):
+                # Worker installed a fresh global index (atomic phase-1 install)
+                global_ready = True
+            return frozenset(k for k in requested if k in self._scope_cache)
+
+        def build(timed_out: bool, ready: frozenset) -> PrepareOutcome:
+            return PrepareOutcome(
+                global_ready,
+                ready,
+                requested,
+                timed_out,
+                round((time.perf_counter() - started) * 1000.0, 3),
+            )
+
+        while True:
+            ready = observe()
+            if global_ready and len(ready) == len(requested):
+                return build(False, ready)
+            remaining = None if deadline is None else deadline - time.perf_counter()
+            if remaining is not None and remaining <= 0.0:
+                return build(True, ready)
+            if not self._warming:
+                self.start_prewarm(scopes)
+                remaining = None if deadline is None else deadline - time.perf_counter()
+                ready = observe()
+                if global_ready and len(ready) == len(requested):
+                    return build(False, ready)
+                if remaining is not None and remaining <= 0.0:
+                    return build(True, ready)
+            wait_s = 0.02 if remaining is None else min(0.02, remaining)
+            progressed = self.wait_warm(timeout=wait_s)
+            ready = observe()
+            if global_ready and len(ready) == len(requested):
+                return build(False, ready)
+            if deadline is not None and time.perf_counter() >= deadline:
+                return build(True, ready)
+            if progressed and not self._warming and remaining is not None:
+                # Worker ended without covering the request: do not spin.
+                pause = min(0.005, max(0.0, deadline - time.perf_counter()))
+                if pause > 0.0:
+                    time.sleep(pause)
+
     def prepare(
         self,
         warm_wait_ms: float | None = None,
         scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]] = (),
-    ) -> bool:
+        *,
+        entry_deadline: float | None = None,
+        detail: bool = False,
+    ) -> bool | PrepareOutcome:
         """Make sure the search can run without building any index in-request.
 
         P2/#3b: a full rebuild (first load, physical delete, token-branch
         switch) AND any missing scope BM25 (new tags/kinds combination) are
         built by the background single-flight prewarm worker (chunked,
-        GIL-yielding); the request thread waits here — outside both locks — up
-        to the warm-wait budget and otherwise returns False so the caller
-        degrades (``deadline_hit=1``). Incremental deltas are ms-level and
-        applied in-request (``build_ms``), clean caches return at once.
+        GIL-yielding; global index installed first, scopes cached one by one);
+        the request thread waits here — outside both locks — up to the
+        warm-wait budget (capped by the caller's entry deadline) and otherwise
+        returns a falsy outcome so the caller degrades (``deadline_hit=1``).
+        Incremental deltas are ms-level and applied in-request (``build_ms``),
+        clean caches return at once.
+
+        Returns bool by default; ``detail=True`` returns ``PrepareOutcome``
+        (``global_ready`` + ``ready_scopes`` + ``timed_out``).
         """
-        if getattr(self._tls, "search_depth", 0) > 0:
-            return True  # already inside the search section (nested call)
-        requested = self._normalize_scope_keys(scopes)
-        with self._search_lock:
-            if requested:
-                self._warm_scope_keys.update(requested)
-        budget_ms = resolve_warm_wait_ms(warm_wait_ms)
-        wait_s = (budget_ms / 1000.0) if budget_ms > 0 else None
-        deadline = None if wait_s is None else time.perf_counter() + wait_s
-        while True:
-            plan = self._plan_sync()
-            if plan != "full":
-                if self._warming and self._warm_done is not None and not self._warm_done.is_set():
-                    remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
-                    if remaining is not None and remaining <= 0.0:
-                        return False
-                    if not self.wait_warm(timeout=remaining):
-                        return False
-                    continue
-                missing = [k for k in requested if k not in self._scope_cache]
-                if missing:
-                    if not self._warming:
-                        self.start_prewarm(scopes)
-                    remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
-                    if remaining is not None and remaining <= 0.0:
-                        return False
-                    if not self.wait_warm(timeout=remaining):
-                        return False
-                    continue
-                return True
-            if not self._warming:
-                self.start_prewarm(scopes)
-            remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
-            if remaining is not None and remaining <= 0.0:
-                return False
-            if not self.wait_warm(timeout=remaining):
-                return False
+        result = self._prepare_wait(warm_wait_ms, scopes, entry_deadline=entry_deadline)
+        return result if detail else bool(result)
+
+    def _acquire_search_lock(self, timeout: float | None) -> tuple[bool, float]:
+        """Acquire ``_search_lock`` with an optional timeout; returns (ok, wait_ms)."""
+        t0 = time.perf_counter()
+        if timeout is None:
+            ok = self._search_lock.acquire()
+        else:
+            ok = self._search_lock.acquire(timeout=max(0.0, float(timeout)))
+        return bool(ok), (time.perf_counter() - t0) * 1000.0
+
+    def _entry_bounds(
+        self, started: float, entry_budget_ms: float | None
+    ) -> tuple[float | None, float]:
+        """(entry deadline, global reserve seconds) for one search entry.
+
+        ``reserve_s`` is the tail quota kept for lock + scoring after prepare
+        returns (``ENTRY_GLOBAL_RESERVE_MS``; capped at half the budget so tiny
+        test budgets still let prepare wait). Nominal ceiling target for the
+        whole call is ``entry_deadline + reserve_s`` (7000 + 400 = 7400ms by
+        default); prepare's wait loop overshoots its deadline by at most one
+        20ms wait slice (no SQL probe inside the loop).
+        """
+        budget = resolve_entry_budget_ms(entry_budget_ms)
+        if budget <= 0:
+            return None, 0.0
+        reserve_ms = min(ENTRY_GLOBAL_RESERVE_MS, budget / 2.0)
+        return started + budget / 1000.0, reserve_ms / 1000.0
 
     def _sync_index(self) -> float:
         """Diff SQLite against the in-memory snapshot; returns build ms.
@@ -1212,13 +1461,21 @@ class LedgerStore:
     def _prewarm_once(
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
     ) -> bool:
-        """Build a fresh snapshot on the worker thread.
+        """Build a fresh snapshot on the worker thread (two-phase install).
 
-        P2: (1) the row snapshot is read in ``SNAPSHOT_CHUNK``-sized rowid chunks
-        with the connection lock released between chunks (was one 127-212ms
-        hold over 4k rows) and the snapshot is validated against
+        Phase 1 installs the GLOBAL index atomically as soon as it is built
+        (rows / tokens / snapshot / data_version / clean flag), so a waiting
+        ``prepare`` can run the global scope even while scope BM25s are still
+        building. Phase 2 builds every still-missing scope index from the
+        installed snapshot and caches each one as it completes; every cache
+        insert re-validates data_version / write_gen, and a DB change drops the
+        rest and lets the worker retry from the now-installed global index.
+
+        P2: (1) the row snapshot is read in ``SNAPSHOT_CHUNK``-sized rowid
+        chunks with the connection lock released between chunks (was one
+        127-212ms hold over 4k rows) and the snapshot is validated against
         ``data_version``/``_write_gen`` before install; (2) GC is paused only
-        for this build (``collect -> disable -> ... -> finally enable``, no
+        for a build (``collect -> disable -> ... -> finally enable``, no
         explicit post-install collect) so gen2 collections never stall the
         gateway; ``gc.freeze()`` is never used (it would pin existing cycles
         into the permanent generation).
@@ -1240,53 +1497,13 @@ class LedgerStore:
                 idx = self._index
                 dirty = self._dirty
             pending_scopes = [k for k in self._warm_scope_keys if k not in self._scope_cache]
-            cached_keys = [k for k in self._scope_cache if k != (None, None)]
             if idx is not None and not dirty:
                 if not pending_scopes:
                     return True
                 # #3b clean fast path: only missing scope BM25s need building —
                 # from the live in-memory snapshot (no DB re-read, no global
-                # rebuild), still chunked + GIL-yielding + GC-paused on this
-                # background worker thread.
-                order_snap = list(self._row_order)
-                meta_snap = self._snapshot or {}
-                tok_snap = dict(self._tokens)
-                gc_was_enabled = gc.isenabled()
-                gc.collect()
-                gc.disable()
-                try:
-                    built_pending: dict[tuple, object] = {}
-                    done = [k for k in pending_scopes]
-
-                    def _build_pending(keys: list[tuple]) -> None:
-                        for key in keys:
-                            members = [
-                                m for m in order_snap
-                                if self._meta_in_scope(meta_snap[m], *key)
-                            ]
-                            built_pending[key] = self._build_scope_index(members, tok_snap)
-
-                    _build_pending(done)
-                    while True:
-                        with self._search_lock:
-                            with self._conn_lock:
-                                dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                                gen2 = self._write_gen
-                                same = self._index is idx and not self._dirty
-                            if dv2 != dv or gen2 != gen or not same:
-                                return False
-                            for key, built_idx in built_pending.items():
-                                self._cache_scope(key, built_idx)
-                            more = [
-                                k for k in self._warm_scope_keys
-                                if k not in built_pending and k not in self._scope_cache
-                            ]
-                        if not more:
-                            return True
-                        _build_pending(more)
-                finally:
-                    if gc_was_enabled:
-                        gc.enable()
+                # rebuild), built chunked + GIL-yielding one scope at a time.
+                return self._build_scopes_from_snapshot(pending_scopes, idx, dv, gen)
 
         last_rowid = 0
         snapshot_rows: list[sqlite3.Row] = []
@@ -1307,12 +1524,7 @@ class LedgerStore:
 
         with self._search_lock:
             scope_union = list(self._warm_scope_keys)
-        all_scope_keys: list[tuple] = []
-        seen_keys: set[tuple] = set()
-        for key in [*scope_union, *cached_keys]:
-            if key not in seen_keys:
-                seen_keys.add(key)
-                all_scope_keys.append(key)
+            cached_keys = [k for k in self._scope_cache if k != (None, None)]
 
         gc_was_enabled = gc.isenabled()
         gc.collect()
@@ -1347,66 +1559,100 @@ class LedgerStore:
                 self._persist_tokens(recomputed)
             rows_map = {m.id: m for m in rows}
 
-            # chunked private builds: no lock held, GIL yielded between chunks
             index = self._build_scope_index(list(new_order), tokens)
-            built: dict[tuple, object] = {}
-            for key in all_scope_keys:
-                members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
-                built[key] = self._build_scope_index(members, tokens)
-            # scopes requested while this build was running: build them from
-            # the same snapshot instead of dropping the request
-            while True:
-                with self._search_lock:
-                    more = [
-                        k for k in self._warm_scope_keys
-                        if k not in built and k not in self._scope_cache
-                    ]
-                if not more:
-                    break
-                for key in more:
-                    members = [mid for mid in new_order if self._meta_in_scope(new_meta[mid], *key)]
-                    built[key] = self._build_scope_index(members, tokens)
-
-            with self._search_lock:
-                with self._conn_lock:
-                    dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                    gen2 = self._write_gen
-                    dirty = self._dirty
-                    already = self._index is not None and not dirty
-                if dv2 != dv or gen2 != gen:
-                    return False  # DB moved while building: drop and retry
-                if already:
-                    return True  # someone else already synced
-                old_meta = self._snapshot
-                old_order = self._row_order
-                if old_meta is None:
-                    self._clear_scopes()
-                else:
-                    info = self._classify(new_order, new_meta, old_meta, old_order)
-                    if info["branch_switch"] or not info["order_ok"]:
-                        self._clear_scopes()
-                    else:
-                        self._update_scope_caches(
-                            info["added"], info["changed"], info["removed"],
-                            old_meta, new_meta, tokens,
-                        )
-                self._rows = rows_map
-                self._tokens = tokens
-                self._index = index
-                self._row_order = new_order
-                self._snapshot = new_meta
-                self._data_version = dv
-                self._dirty = False
-                self._synced_gen = self._write_gen
-                for key, idx in built.items():
-                    self._cache_scope(key, idx)
-                return True
         finally:
             # restore GC only for the scope of this build; even on exception.
-            # No explicit full gc.collect() here (designer ruling): it ran on
-            # the install boundary and showed up as a 150-270ms gen2 pause in
-            # the first-search tail; gen0 collections resume naturally once GC
-            # is re-enabled. gc.freeze() is never used.
+            # No explicit full gc.collect() here (designer ruling): gen0
+            # collections resume naturally once GC is re-enabled.
+            if gc_was_enabled:
+                gc.enable()
+
+        # Phase 1: atomic install of the GLOBAL index only.
+        with self._search_lock:
+            with self._conn_lock:
+                dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                gen2 = self._write_gen
+                dirty2 = self._dirty
+            if dv2 != dv or gen2 != gen:
+                return False  # DB moved while building: drop and retry
+            if self._index is not None and not dirty2:
+                return True  # someone else already synced
+            # A full rebuild invalidates every cached scope (idf changes);
+            # phase 2 rebuilds the union of previously cached + warm-requested
+            # scopes from the installed snapshot.
+            self._clear_scopes()
+            self._rows = rows_map
+            self._tokens = tokens
+            self._index = index
+            self._row_order = new_order
+            self._snapshot = new_meta
+            self._data_version = dv
+            self._dirty = False
+            self._last_sync_kind = "full"
+            self._synced_gen = self._write_gen
+            pending_scope_keys: list[tuple] = []
+            seen_keys: set[tuple] = set()
+            for key in [*cached_keys, *scope_union, *self._warm_scope_keys]:
+                if key != (None, None) and key not in seen_keys:
+                    seen_keys.add(key)
+                    pending_scope_keys.append(key)
+
+        # Phase 2: build and cache the scopes one by one (validated per insert).
+        return self._build_scopes_from_snapshot(pending_scope_keys, index, dv, gen)
+
+    def _build_scopes_from_snapshot(
+        self,
+        pending: Sequence[tuple],
+        index: object,
+        dv: int,
+        gen: int,
+    ) -> bool:
+        """Build missing scope BM25s from the installed snapshot without locks.
+
+        Each completed scope is cached immediately (under validation) so a
+        waiting ``prepare`` can observe it; returns False when the DB changed
+        while building (the worker retries — the global index stays installed).
+        """
+        queue = list(dict.fromkeys(k for k in pending if k != (None, None)))
+        with self._search_lock:
+            if not queue and not any(
+                k != (None, None) and k not in self._scope_cache
+                for k in self._warm_scope_keys
+            ):
+                return True
+            order_snap = list(self._row_order)
+            meta_snap = self._snapshot or {}
+            tok_snap = dict(self._tokens)
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.collect()
+            gc.disable()
+        try:
+            while True:
+                if not queue:
+                    with self._search_lock:
+                        queue = [
+                            k for k in self._warm_scope_keys
+                            if k != (None, None) and k not in self._scope_cache
+                        ]
+                    if not queue:
+                        return True
+                while queue:
+                    key = queue.pop(0)
+                    members = [
+                        m for m in order_snap if self._meta_in_scope(meta_snap[m], *key)
+                    ]
+                    built = self._build_scope_index(members, tok_snap)
+                    with self._search_lock:
+                        with self._conn_lock:
+                            dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                            gen2 = self._write_gen
+                            same = self._index is index and not self._dirty
+                        if dv2 != dv or gen2 != gen or not same:
+                            return False
+                        if key not in self._scope_cache:
+                            self._cache_scope(key, built)
+        finally:
             if gc_was_enabled:
                 gc.enable()
 
@@ -1477,27 +1723,86 @@ class LedgerStore:
         include_superseded: bool = False,
         deadline_ms: float = 0,
         warm_wait_ms: float | None = None,
+        entry_budget_ms: float | None = None,
+        _candidate_cap: int = 0,
+        _floor_candidates: int = 0,
     ) -> SearchResult:
         """Single-scope search over the rows matching ``tags``/``kinds``.
 
         ``tags`` is OR over tokens (B4A semantics): a row matches when it carries
         at least one of the given labels. Scope is a candidate-set filter, never
         a score. A full index rebuild (first load / delete / branch switch) is
-        delegated to the background prewarm; if it misses the warm-wait budget
-        this returns an empty result with ``deadline_hit=True``.
+        delegated to the background prewarm; if the requested index is not
+        ready when the wait budget (``min(warm_wait_ms, entry - reserve)``)
+        elapses this returns an empty result with ``deadline_hit=True``.
+
+        ``entry_budget_ms`` (default ``ENTRY_BUDGET_MS=7000``): wall-clock budget
+        measured from this call, covering the prepare wait, the search-lock
+        wait and the scoring checkpoints (``<= 0`` disables — explicit argument
+        only, for tests; the env/default path is clamped to [500, 30000] ms).
+        A ``ENTRY_GLOBAL_RESERVE_MS`` tail quota is kept for lock + scoring, so
+        a prepare that eats the budget still returns work from the ready index.
+        The nominal ceiling is ``entry + reserve`` (7400ms default); the
+        degraded exit can still overshoot it by ``S - quota`` under GIL
+        contention (S = degraded scoring time), which is recorded as
+        TARGET-OPEN in HANDOVER (root cause: private per-instance indexes,
+        batch3 IndexRegistry). Any checkpoint timeout sets
+        ``deadline_hit=True``.
         """
+        started = time.perf_counter()
+        entry_deadline, reserve_s = self._entry_bounds(started, entry_budget_ms)
+        prep_deadline = None if entry_deadline is None else entry_deadline - reserve_s
+        hard_deadline = None if entry_deadline is None else entry_deadline + reserve_s
         scope_arg = [] if (tags is None and kinds is None) else [(tags, kinds)]
-        if not self.prepare(warm_wait_ms, scopes=scope_arg):
+        outcome = self._coerce_prepare(
+            self.prepare(warm_wait_ms, scopes=scope_arg, entry_deadline=prep_deadline, detail=True),
+            scope_arg,
+        )
+        scope_key = self._scope_key(tags, kinds) if scope_arg else (None, None)
+        if not outcome.ready(scope_key):
             return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
-        with self._search_section():
-            return self._search_run(
+        late = False
+        if entry_deadline is None:
+            acquired, _lock_wait_ms = self._acquire_search_lock(None)
+        else:
+            remaining = entry_deadline - time.perf_counter()
+            acquired = False
+            _lock_wait_ms = 0.0
+            if remaining > 0.0:
+                acquired, _lock_wait_ms = self._acquire_search_lock(remaining)
+            if not acquired:
+                # Entry budget spent: still score with the ready index inside
+                # the reserve, keeping the scoring quota out of the lock wait.
+                late = True
+                timeout = (
+                    max(0.0, hard_deadline - time.perf_counter() - DEGRADED_SCORE_QUOTA_MS / 1000.0)
+                    if hard_deadline
+                    else 0.0
+                )
+                acquired, _lock_wait_ms = self._acquire_search_lock(timeout)
+        if not acquired:
+            return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
+        depth = getattr(self._tls, "search_depth", 0)
+        self._tls.search_depth = depth + 1
+        try:
+            expired = entry_deadline is not None and time.perf_counter() >= entry_deadline
+            res = self._search_run(
                 query,
                 tags=tags,
                 kinds=kinds,
                 limit=limit,
                 include_superseded=include_superseded,
                 deadline_ms=deadline_ms,
+                entry_deadline=hard_deadline if (late or expired) else entry_deadline,
+                candidate_cap=_candidate_cap,
+                floor_candidates=_floor_candidates,
             )
+            if late or expired:
+                res.deadline_hit = True
+            return res
+        finally:
+            self._tls.search_depth = depth
+            self._search_lock.release()
 
     def _search_run(
         self,
@@ -1508,7 +1813,23 @@ class LedgerStore:
         limit: int = 10,
         include_superseded: bool = False,
         deadline_ms: float = 0,
+        entry_deadline: float | None = None,
+        candidate_cap: int = 0,
+        floor_candidates: int = 0,
     ) -> SearchResult:
+        """Score one scope index (caller holds ``_search_lock``).
+
+        ``searched`` counts candidates actually scored (loop visits before a
+        deadline break), ``deadline_cut`` counts candidates left unscored by
+        the deadline, ``candidate_cap`` > 0 marks a degraded top_k truncation
+        (``0`` = untruncated, normal path).
+
+        ``floor_candidates`` (degraded exits): the first ``min(top_k,
+        floor_candidates)`` candidates are scored unconditionally, only then
+        may the deadline truncate. The deadline check is never disabled — the
+        keep/slice segment simply never checks it, so already-scored results
+        survive a truncation.
+        """
         if limit < 1:
             raise ValueError(f"limit must be at least 1, got {limit}")
         if kinds is not None and isinstance(kinds, str):
@@ -1518,16 +1839,34 @@ class LedgerStore:
         build_sink: list[float] = []
         index = self._index_for(tags, kinds, build_sink=build_sink)
         # P1-1: the single-scope deadline starts after the index is ready and
-        # is checked inside the candidate loop; 0/negative disables it.
+        # is checked inside the candidate loop; 0/negative disables it. The
+        # entry deadline caps it with the wall clock from the entry call.
+        floor = max(0, int(floor_candidates or 0))
         deadline_at = (
             (time.perf_counter() + deadline_ms / 1000.0) if deadline_ms > 0 else None
         )
-        searched = len(index)
-        result = SearchResult(query=query, evidence=[], searched=searched)
+        if entry_deadline is not None:
+            deadline_at = (
+                entry_deadline if deadline_at is None else min(deadline_at, entry_deadline)
+            )
+        total_in_index = len(index)
+        if candidate_cap and int(candidate_cap) > 0 and int(candidate_cap) < total_in_index:
+            top_k = int(candidate_cap)
+            cap_applied = top_k
+        else:
+            top_k = total_in_index
+            cap_applied = 0
+        result = SearchResult(query=query, evidence=[], searched=0)
         result.build_ms = round(sum(build_sink), 3)
-        if not searched:
+        result.candidate_cap = cap_applied
+        if not total_in_index:
             return result
-        raw = index.search(query, top_k=searched)
+        if deadline_at is not None and floor <= 0 and time.perf_counter() >= deadline_at:
+            result.deadline_hit = True
+            result.searched = 0
+            result.deadline_cut = total_in_index  # observable: nothing scored
+            return result
+        raw = index.search(query, top_k=top_k)
         # P0-A: expanded query terms depend only on (index, query), never on the
         # candidate — compute them ONCE per call and reuse across candidates.
         # (Per-call local: no cross-call memo, no cross-tier sharing; each
@@ -1538,6 +1877,7 @@ class LedgerStore:
         seen: set[str] = set()
         collected: list[Evidence] = []
         last_yield = time.perf_counter()
+        scored = 0
         for _n, (mid, score) in enumerate(raw):
             if _n and (
                 _n % self.CANDIDATE_YIELD_EVERY == 0
@@ -1545,9 +1885,14 @@ class LedgerStore:
             ):
                 _yield_gil()  # P2: keep sqlite-using threads alive during scoring
                 last_yield = time.perf_counter()
-            if deadline_at is not None and time.perf_counter() >= deadline_at:
+            if (
+                deadline_at is not None
+                and scored >= floor
+                and time.perf_counter() >= deadline_at
+            ):
                 result.deadline_hit = True
                 break
+            scored += 1
             target = mid if include_superseded else self._current(mid)
             if target is None:
                 continue
@@ -1580,11 +1925,13 @@ class LedgerStore:
                     missing_terms=missing,
                 )
             )
-        # Stable tie-break contract: (-score, memory id) over the whole candidate
-        # set, THEN slice — truncating in BM25 order first let a lower id with the
-        # same score fall out of the top-k (A11).
+        # Stable tie-break contract: (-score, memory id) over the whole scored
+        # candidate set, THEN slice (A11). Keeping/slicing happens after all
+        # scoring and never checks the deadline.
         collected.sort(key=lambda ev: (-ev.score, ev.memory_id))
         result.evidence = collected[:limit]
+        result.searched = scored
+        result.deadline_cut = max(0, len(raw) - scored) if result.deadline_hit else 0
         return result
 
     @_search_locked
@@ -1665,6 +2012,7 @@ class LedgerStore:
         min_coverage: float = 0.0,
         deadline_ms: float | None = None,
         warm_wait_ms: float | None = None,
+        entry_budget_ms: float | None = None,
     ) -> TieredResult:
         """Four-tier search: session → project → profile → global.
 
@@ -1678,12 +2026,37 @@ class LedgerStore:
         construction is reported in ``build_ms`` and never charged to the
         deadline. Checked before a tier starts: ``deadline_hit`` is True iff at
         least one tier was skipped because the deadline had passed (or a
-        background prewarm was still running when the wait budget elapsed —
-        then the result is degraded, ``corpus_missing`` is empty because the
-        global index is not ready). Completing all four tiers is NOT a hit even
-        when total wall time exceeds the budget. ``corpus_missing`` otherwise
-        has no linkage to ``deadline_hit``. The deadline never interrupts a tier
-        already running.
+        background prewarm was still running when the wait budget elapsed).
+        Completing all four tiers is NOT a hit even when total wall time
+        exceeds the budget. ``corpus_missing`` otherwise has no linkage to
+        ``deadline_hit``. The deadline never interrupts a tier already running.
+
+        ``entry_budget_ms`` (default ``ENTRY_BUDGET_MS=7000``): hard wall-clock
+        budget measured from this call. ``prepare`` waits at most
+        ``min(warm_wait_ms, entry_deadline - reserve)`` where ``reserve`` is
+        ``ENTRY_GLOBAL_RESERVE_MS=400`` (capped at half a tiny test budget), so
+        at least 400ms of the entry budget remains for lock + scoring. The
+        search lock is acquired with the entry remaining, and every tier
+        checkpoint uses ``min(index-ready deadline_at, entry deadline)``. Any
+        checkpoint timeout sets ``deadline_hit=1`` (and ``warm_ready=0`` while
+        not every needed index was ready). If the entry budget is exhausted
+        (prepare ate it, lock wait timed out, or the lock was acquired after
+        entry expiry) but the global index IS ready, the call falls back to
+        global-only scoring inside the reserve: only the global tier runs, the
+        other tiers get zero-value ``TierTrace`` rows whose budgets carry over
+        (``carry_over``), ``deadline_hit=1`` and ``warm_ready=all_ready``.
+        Zero evidence is returned ONLY when the global index itself is not
+        installed. Nominal ceiling 7000 + 400 = 7400ms; prepare overshoot is
+        bounded by one 20ms wait slice (batch2c). The wait is
+        split into ``phase["prepare_ms"]`` and ``phase["lock_wait_ms"]``;
+        ``deadline_ms=4000`` semantics are unchanged.
+
+        Two-phase warm-up: the background worker installs the global index
+        first. If ``prepare`` times out after that install, the search still
+        runs: un-ready tiers get zero-value ``TierTrace`` rows whose budget
+        carries over, ready tiers (including global) produce the evidence, and
+        ``warm_ready`` is False. ``corpus_missing`` is computed once, only
+        after the global index is ready.
 
         Deliberately NOT ``@_locked`` at the method level: it waits for the
         background prewarm (``wait_warm``) before touching the store, so the
@@ -1703,8 +2076,10 @@ class LedgerStore:
         if len(budgets) != 4:
             raise ValueError("budgets must have four entries: session, project, profile, global")
         started = time.perf_counter()
+        entry_deadline, reserve_s = self._entry_bounds(started, entry_budget_ms)
+        prep_deadline = None if entry_deadline is None else entry_deadline - reserve_s
+        hard_deadline = None if entry_deadline is None else entry_deadline + reserve_s
         deadline = resolve_deadline_ms(deadline_ms)
-        deadline_hit = False
         kinds = [kind] if isinstance(kind, str) else (list(kind) if kind else None)
         tiers: list[tuple[str, list[str] | None]] = [
             ("session", [normalize_tag(f"session:{session_id}")] if session_id else None),
@@ -1725,36 +2100,158 @@ class LedgerStore:
                 f" lower LEDGER_TIER_BUDGETS or raise LEDGER_FINAL_LIMIT"
             )
         # P0-3/P2: wait for the background prewarm / full rebuild with its OWN
-        # budget (WARM_WAIT_MS), outside both locks, BEFORE the search section
-        # and before the deadline clock exists. If the budget elapses (jieba
-        # branch) return the degraded result instead of starting a competing
-        # synchronous full build in the request thread.
+        # budget (WARM_WAIT_MS, capped by the entry budget minus the global
+        # scoring reserve), outside both locks.
         prep_started = time.perf_counter()
         scope_args = [
             (tags, kinds) for name, tags in tiers if name != "global" and tags is not None
         ]
-        if not self.prepare(warm_wait_ms, scopes=scope_args):
-            prepare_ms = round((time.perf_counter() - prep_started) * 1000.0, 3)
-            duration = round((time.perf_counter() - started) * 1000.0, 3)
-            return TieredResult(
-                query=query,
-                evidence=[],
-                tiers=self._zero_tier_traces(tiers, budgets, carry_over),
-                corpus_missing=(),
-                duration_ms=duration,
-                deadline_hit=True,
-                build_ms=0.0,
-                phase={
-                    "prepare_ms": prepare_ms,
-                    "lock_wait_ms": 0.0,
-                    "tiers_ms": 0.0,
-                    "other_ms": round(max(0.0, duration - prepare_ms), 3),
-                    "sync": "clean",
-                    "dirty": "none",
-                },
-            )
+        outcome = self._coerce_prepare(
+            self.prepare(warm_wait_ms, scopes=scope_args, entry_deadline=prep_deadline, detail=True),
+            scope_args,
+        )
         prepare_ms = round((time.perf_counter() - prep_started) * 1000.0, 3)
-        with self._search_section():
+        if not outcome.global_ready:
+            # global index not installed: the ONLY case with zero evidence
+            return self._degraded_tiered(
+                query, tiers, budgets, carry_over,
+                started=started, prepare_ms=prepare_ms, lock_wait_ms=0.0,
+                warm_ready=False,
+            )
+        # batch2c: a timed-out prepare (or an observed crossing of entry -
+        # reserve) runs under the hard deadline (entry + reserve) and marks the
+        # global tier as a degraded exit (floor quota + keep guarantee).
+        late_prepare = bool(outcome.timed_out) or (
+            entry_deadline is not None
+            and time.perf_counter() >= entry_deadline - reserve_s
+        )
+        fallback_kwargs = dict(
+            query=query, tiers=tiers, budgets=budgets, kinds=kinds, deadline=deadline,
+            per_tier_limit=per_tier_limit, final_limit=final_limit,
+            carry_over=carry_over, min_coverage=min_coverage, started=started,
+            prepare_ms=prepare_ms, outcome=outcome, hard_deadline=hard_deadline,
+        )
+        lock_wait_ms = 0.0
+        if entry_deadline is None:
+            acquired, lock_wait_ms = self._acquire_search_lock(None)
+        else:
+            remaining = entry_deadline - time.perf_counter()
+            acquired = False
+            if remaining > 0.0:
+                acquired, lock_wait_ms = self._acquire_search_lock(remaining)
+            if not acquired:
+                # Entry budget spent waiting for the lock: global-only fallback
+                # inside the reserve (hard ceiling entry + reserve).
+                return self._global_only_tiered(lock_wait_ms=lock_wait_ms, **fallback_kwargs)
+        if not acquired:
+            return self._degraded_tiered(
+                query, tiers, budgets, carry_over,
+                started=started, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
+                warm_ready=bool(outcome),
+            )
+        depth = getattr(self._tls, "search_depth", 0)
+        self._tls.search_depth = depth + 1
+        try:
+            expired = entry_deadline is not None and time.perf_counter() >= entry_deadline
+            need_hard = bool(
+                late_prepare
+                or expired
+                or (
+                    entry_deadline is not None
+                    and time.perf_counter() >= entry_deadline - reserve_s
+                )
+            )
+            if expired:
+                # Lock acquired after entry expiry: score global-only within the
+                # reserve while already holding the lock.
+                result = self._tiered_search_run(
+                    query,
+                    tiers=tiers,
+                    budgets=budgets,
+                    kinds=kinds,
+                    deadline=deadline,
+                    per_tier_limit=per_tier_limit,
+                    final_limit=final_limit,
+                    carry_over=carry_over,
+                    min_coverage=min_coverage,
+                    started=started,
+                    outcome=outcome,
+                    entry_deadline=hard_deadline,
+                    ready_scopes=frozenset(),
+                    force_deadline_hit=True,
+                    degraded_global=True,
+                )
+            else:
+                result = self._tiered_search_run(
+                    query,
+                    tiers=tiers,
+                    budgets=budgets,
+                    kinds=kinds,
+                    deadline=deadline,
+                    per_tier_limit=per_tier_limit,
+                    final_limit=final_limit,
+                    carry_over=carry_over,
+                    min_coverage=min_coverage,
+                    started=started,
+                    outcome=outcome,
+                    entry_deadline=hard_deadline if need_hard else entry_deadline,
+                    degraded_global=need_hard,
+                )
+        finally:
+            self._tls.search_depth = depth
+            self._search_lock.release()
+        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms)
+
+    def _global_only_tiered(
+        self,
+        *,
+        query: str,
+        tiers: Sequence[tuple[str, list[str] | None]],
+        budgets: Sequence[int],
+        kinds: Sequence[str] | None,
+        deadline: float,
+        per_tier_limit: int,
+        final_limit: int,
+        carry_over: bool,
+        min_coverage: float,
+        started: float,
+        prepare_ms: float,
+        outcome: PrepareOutcome,
+        hard_deadline: float | None,
+        lock_wait_ms: float,
+    ) -> TieredResult:
+        """Global-only fallback when the entry budget was exhausted but the
+        global index is ready (the zero-evidence case is global-not-ready only).
+
+        Scores just the global tier inside ``hard_deadline`` (= entry deadline +
+        ENTRY_GLOBAL_RESERVE_MS, nominally 7400ms from entry) with a
+        deterministic candidate cap: it unconditionally scores the first
+        ``min(top_k, DEGRADED_GLOBAL_FLOOR_CANDIDATES)`` candidates, only then
+        may the deadline truncate the rest; the keep/slice segment never checks
+        the deadline, so scored candidates survive. Every other tier gets a
+        zero-value ``TierTrace`` with carry-over rollover, ``deadline_hit=1``
+        and ``warm_ready=all_ready``.
+        """
+        timeout = None
+        if hard_deadline is not None:
+            # Lock waiting and the scoring quota are separate: never let the
+            # retry consume the time reserved for scoring.
+            timeout = max(
+                0.0, hard_deadline - time.perf_counter() - DEGRADED_SCORE_QUOTA_MS / 1000.0
+            )
+        acquired, wait_ms = self._acquire_search_lock(timeout)
+        total_lock_wait = lock_wait_ms + wait_ms
+        if not acquired:
+            # Pathological: another search held the lock past the hard ceiling;
+            # nothing can be scored safely. Report the degraded shape.
+            return self._degraded_tiered(
+                query, tiers, budgets, carry_over,
+                started=started, prepare_ms=prepare_ms, lock_wait_ms=total_lock_wait,
+                warm_ready=bool(outcome),
+            )
+        depth = getattr(self._tls, "search_depth", 0)
+        self._tls.search_depth = depth + 1
+        try:
             result = self._tiered_search_run(
                 query,
                 tiers=tiers,
@@ -1766,8 +2263,42 @@ class LedgerStore:
                 carry_over=carry_over,
                 min_coverage=min_coverage,
                 started=started,
+                outcome=outcome,
+                entry_deadline=hard_deadline,
+                ready_scopes=frozenset(),
+                force_deadline_hit=True,
+                degraded_global=True,
             )
-        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=0.0)
+        finally:
+            self._tls.search_depth = depth
+            self._search_lock.release()
+        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=total_lock_wait)
+
+    def _degraded_tiered(
+        self,
+        query: str,
+        tiers: Sequence[tuple[str, list[str] | None]],
+        budgets: Sequence[int],
+        carry_over: bool,
+        *,
+        started: float,
+        prepare_ms: float,
+        lock_wait_ms: float,
+        warm_ready: bool,
+    ) -> TieredResult:
+        """Zero-evidence return for an entry/prepare checkpoint timeout."""
+        duration = round((time.perf_counter() - started) * 1000.0, 3)
+        res = TieredResult(
+            query=query,
+            evidence=[],
+            tiers=self._zero_tier_traces(tiers, budgets, carry_over),
+            corpus_missing=(),
+            duration_ms=duration,
+            deadline_hit=True,
+            warm_ready=bool(warm_ready),
+            build_ms=0.0,
+        )
+        return self._finish_phase(res, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms)
 
     def _finish_phase(self, res: TieredResult, *, prepare_ms: float, lock_wait_ms: float) -> TieredResult:
         """Attach the frozen phase attribution (phase_json keys)."""
@@ -1806,19 +2337,48 @@ class LedgerStore:
         carry_over: bool,
         min_coverage: float,
         started: float,
+        outcome: PrepareOutcome,
+        entry_deadline: float | None,
+        ready_scopes: frozenset | None = None,
+        force_deadline_hit: bool = False,
+        degraded_global: bool = False,
     ) -> TieredResult:
-        """Search phase of ``tiered_search`` (caller holds ``_search_lock``)."""
-        deadline_hit = False
-        # P0-1: resolve/build every tier index BEFORE the deadline clock starts.
+        """Search phase of ``tiered_search`` (caller holds ``_search_lock``).
+
+        ``ready_scopes`` defaults to the outcome's ready scopes; the global-only
+        fallback passes an empty set so every non-global tier degrades to a
+        zero trace. ``warm_ready`` always reflects the original outcome's
+        all-ready flag (``deadline_hit=1`` with ``warm_ready=1`` is legal).
+
+        ``degraded_global`` marks the degraded exits (prepare timeout /
+        global-only / lock timeout): the global tier is scored with a
+        deterministic candidate cap plus an unconditional floor of
+        DEGRADED_GLOBAL_FLOOR_CANDIDATES scored candidates (deadline may
+        truncate only after the floor; keep/slice never checks the deadline),
+        starts even past the tier checkpoint, and escalates once to CAP_MAX
+        only when time remains before the hard deadline. The normal path keeps
+        ``top_k=searched``.
+        """
+        active_scopes = outcome.ready_scopes if ready_scopes is None else ready_scopes
+        deadline_hit = force_deadline_hit or not bool(outcome)
+        # P0-1: resolve/build every ready tier index BEFORE the deadline clock
+        # starts. Tiers whose scope BM25 is not ready (two-phase timeout) are
+        # skipped here and get a zero-value trace in the loop below.
         build_sink: list[float] = []
         for name, scope_tags in tiers:
             if name != "global" and scope_tags is None:
                 continue
+            if name != "global":
+                key = self._scope_key(scope_tags, kinds)
+                if key not in active_scopes:
+                    continue
             self._index_for(scope_tags, kinds, build_sink=build_sink)
         build_ms = round(sum(build_sink), 3)
         deadline_at = (
             (time.perf_counter() + deadline / 1000.0) if deadline > 0 else None
         )
+        if entry_deadline is not None:
+            deadline_at = entry_deadline if deadline_at is None else min(deadline_at, entry_deadline)
         out: list[Evidence] = []
         seen: set[str] = set()
         traces: list[TierTrace] = []
@@ -1826,27 +2386,55 @@ class LedgerStore:
         for (name, scope_tags), base_budget in zip(tiers, budgets, strict=True):
             _yield_gil()  # P2: yield between tiers
             tier_started = time.perf_counter()
-            if deadline_at is not None and tier_started >= deadline_at:
-                # Deadline hit before this tier starts: zero-value trace, unspent
-                # budget still passes on under carry_over (same rollover rule as
-                # an empty tier), so every reconciliation identity keeps holding.
-                deadline_hit = True
-                effective = int(base_budget) + leftover
-                if carry_over:
-                    leftover = effective
-                traces.append(
-                    TierTrace(
-                        tier=name,
-                        budget=int(base_budget),
-                        effective_budget=effective,
-                        searched=0,
-                        candidates=0,
-                        kept=0,
-                        dropped_duplicate=0,
-                        duration_ms=0.0,
+            degraded_global_tier = bool(degraded_global and name == "global")
+            if name != "global" and scope_tags is not None:
+                key = self._scope_key(scope_tags, kinds)
+                if key not in active_scopes:
+                    # Two-phase: tier index not ready -> zero-value trace, the
+                    # unspent budget rolls over like an empty tier.
+                    deadline_hit = True
+                    effective = int(base_budget) + leftover
+                    if carry_over:
+                        leftover = effective
+                    traces.append(
+                        TierTrace(
+                            tier=name,
+                            budget=int(base_budget),
+                            effective_budget=effective,
+                            searched=0,
+                            candidates=0,
+                            kept=0,
+                            dropped_duplicate=0,
+                            duration_ms=0.0,
+                        )
                     )
-                )
-                continue
+                    continue
+            if deadline_at is not None and tier_started >= deadline_at:
+                if not degraded_global_tier:
+                    # Deadline hit before this tier starts: zero-value trace,
+                    # unspent budget still passes on under carry_over (same
+                    # rollover rule as an empty tier), so every reconciliation
+                    # identity keeps holding.
+                    deadline_hit = True
+                    effective = int(base_budget) + leftover
+                    if carry_over:
+                        leftover = effective
+                    traces.append(
+                        TierTrace(
+                            tier=name,
+                            budget=int(base_budget),
+                            effective_budget=effective,
+                            searched=0,
+                            candidates=0,
+                            kept=0,
+                            dropped_duplicate=0,
+                            duration_ms=0.0,
+                        )
+                    )
+                    continue
+                # Degraded global floor: once the global index is ready the
+                # score pass always starts; the deterministic cap bounds cost.
+                deadline_hit = True
             if name != "global" and scope_tags is None:
                 # Tier has no scope value for this caller: budget passes on.
                 effective = int(base_budget) + leftover
@@ -1881,30 +2469,96 @@ class LedgerStore:
             if effective <= 0:
                 trace.duration_ms = round((time.perf_counter() - tier_started) * 1000.0, 3)
                 continue
-            res = self.search(
-                query,
-                tags=scope_tags,
-                kinds=kinds,
-                limit=max(per_tier_limit, effective) + len(seen),
-            )
-            trace.searched = res.searched
-            trace.candidates = len(res.evidence)
-            kept = 0
-            consumed = 0
-            for ev in res.evidence:
-                if kept >= effective:
-                    break
-                consumed += 1
-                if ev.memory_id in seen:
-                    trace.dropped_duplicate += 1
+            # Call the public search() (nested inside this held search section:
+            # prepare is a no-op and the lock is re-entrant) so tests/callers
+            # that hook store.search still observe every tier.
+            if deadline_at is not None:
+                remaining_ms = max(0.0, (deadline_at - time.perf_counter()) * 1000.0)
+                # outer entry budget disabled -> do not re-enable a default one
+                nested_entry_budget: float | None = 0.0 if entry_deadline is None else None
+            else:
+                remaining_ms = 0.0  # both deadline_ms and entry budget disabled
+                nested_entry_budget = 0.0
+            seen_before = set(seen)
+            out_len = len(out)
+            cap_try = DEGRADED_GLOBAL_CANDIDATE_CAP if degraded_global_tier else 0
+            while True:
+                if degraded_global_tier:
+                    # Degraded floor: deterministic candidate cap; the first
+                    # DEGRADED_GLOBAL_FLOOR_CANDIDATES are scored unconditionally
+                    # and only then may the deadline truncate. Keep/slice never
+                    # checks the deadline, so scored candidates survive.
+                    inner_deadline_ms = (
+                        max(0.001, (deadline_at - time.perf_counter()) * 1000.0)
+                        if deadline_at is not None
+                        else 0.0
+                    )
+                    res = self.search(
+                        query,
+                        tags=scope_tags,
+                        kinds=kinds,
+                        limit=max(per_tier_limit, effective) + len(seen),
+                        deadline_ms=inner_deadline_ms,
+                        entry_budget_ms=0,
+                        _candidate_cap=cap_try,
+                        _floor_candidates=DEGRADED_GLOBAL_FLOOR_CANDIDATES,
+                    )
+                else:
+                    res = self.search(
+                        query,
+                        tags=scope_tags,
+                        kinds=kinds,
+                        limit=max(per_tier_limit, effective) + len(seen),
+                        deadline_ms=remaining_ms,
+                        entry_budget_ms=nested_entry_budget,
+                    )
+                if res.deadline_hit:
+                    deadline_hit = True
+                trace.searched = res.searched
+                trace.candidates = len(res.evidence)
+                trace.candidate_cap = res.candidate_cap
+                trace.deadline_cut = res.deadline_cut
+                kept = 0
+                consumed = 0
+                trace.dropped_duplicate = 0
+                trace.dropped_low_coverage = 0
+                trace.matched_ids = []
+                for ev in res.evidence:
+                    if kept >= effective:
+                        break
+                    consumed += 1
+                    if ev.memory_id in seen:
+                        trace.dropped_duplicate += 1
+                        continue
+                    if min_coverage > 0.0 and ev.coverage < min_coverage:
+                        trace.dropped_low_coverage += 1
+                        continue
+                    seen.add(ev.memory_id)
+                    out.append(replace(ev, tier=name))
+                    trace.matched_ids.append(ev.memory_id)
+                    kept += 1
+                target_kept = min(int(final_limit), int(effective))
+                remaining_ms = (
+                    None if deadline_at is None else (deadline_at - time.perf_counter()) * 1000.0
+                )
+                can_escalate = (
+                    remaining_ms is None or remaining_ms >= DEGRADED_ESCALATION_MIN_REMAINING_MS
+                )
+                if (
+                    degraded_global_tier
+                    and kept < target_kept
+                    and res.candidate_cap > 0
+                    and res.candidate_cap < DEGRADED_GLOBAL_CANDIDATE_CAP_MAX
+                    and can_escalate
+                ):
+                    # Filters/coverage/dupes ate the floor pass: escalate once
+                    # (1500 -> 3000), rolling back this attempt's admitted rows.
+                    del out[out_len:]
+                    seen.clear()
+                    seen.update(seen_before)
+                    cap_try = DEGRADED_GLOBAL_CANDIDATE_CAP_MAX
                     continue
-                if min_coverage > 0.0 and ev.coverage < min_coverage:
-                    trace.dropped_low_coverage += 1
-                    continue
-                seen.add(ev.memory_id)
-                out.append(replace(ev, tier=name))
-                trace.matched_ids.append(ev.memory_id)
-                kept += 1
+                break
             trace.kept = kept
             # Counted in the loop (not derived): whatever the budget break left
             # unvisited is exactly this tier's budget_cut.
@@ -1919,6 +2573,7 @@ class LedgerStore:
             corpus_missing=self.corpus_missing(query),
             duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
             deadline_hit=deadline_hit,
+            warm_ready=bool(outcome),
             build_ms=build_ms,
         )
 
@@ -2183,6 +2838,12 @@ class LedgerStore:
             )
         return cur.rowcount
 
+    def trim_raw_turns(self, **kwargs: Any) -> dict[str, object]:
+        """Enforce the raw_turn retention window (delegates to lifecycle)."""
+        from core import lifecycle
+
+        return lifecycle.trim_raw_turns(self, **kwargs)
+
     # -- archive watermark --------------------------------------------------
 
     @_locked
@@ -2300,6 +2961,30 @@ class LedgerStore:
             if needle in ("\n" + text + "\n"):
                 return True
         return False
+
+    @_locked
+    def graveyard_covers(self, session_id: str, content: str) -> bool:
+        """Is this message content tombstoned for the session?
+
+        O(1) probe over the ``tombstone`` hash table (no text scan): the
+        normalized session key + content hash match either the whole trimmed /
+        deleted row (``match_kind=0``) or one of its ``turn`` line segments
+        (``match_kind=1``). Only raw_turn retention trims and explicit user
+        deletes write tombstones, so the archiver skips exactly those rows and
+        never re-inserts them; dedupe/supersede rows never reach this table.
+        """
+        if not content or not content.strip():
+            return False
+        if not session_id or not str(session_id).strip():
+            return False
+        key = session_key_of(session_id)
+        if not key:
+            return False
+        row = self.conn.execute(
+            "SELECT 1 FROM tombstone WHERE session_key = ? AND content_hash = ? LIMIT 1",
+            (key, content_hash(content)),
+        ).fetchone()
+        return row is not None
 
     @_search_locked
     def resolve_current(self, memory_id: str) -> Memory | None:
