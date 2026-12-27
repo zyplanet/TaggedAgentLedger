@@ -305,6 +305,13 @@ class Entry:
         self.merging = False
         self.merges = 0
         self.rebuilds = 0
+        # batch4 contract 2: prewarm capacity accounting (token-priced model)
+        self.warm_tokens_global = 0
+        self.warm_est_global_ms = 0.0
+        self.warm_est_scopes_ms = 0.0
+        self.warm_over_budget = False
+        self.warm_scope_order: list[str] = []
+        self.warm_over_budget_warned = False
 
 
 class IndexRegistry:
@@ -379,6 +386,11 @@ class IndexRegistry:
             "rebuilds": int(entry.rebuilds),
             "compactions": int(entry.compactions),
             "merging": bool(entry.merging),
+            "warm_tokens_global": int(entry.warm_tokens_global),
+            "warm_est_global_ms": float(entry.warm_est_global_ms),
+            "warm_est_scopes_ms": float(entry.warm_est_scopes_ms),
+            "warm_over_budget": bool(entry.warm_over_budget),
+            "warm_scope_order": list(entry.warm_scope_order),
         }
 
     def stats(self) -> dict[str, dict[str, object]]:

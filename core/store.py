@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
+import math
 import os
 import sqlite3
 import threading
@@ -93,6 +95,24 @@ ENV_SEARCH_DEADLINE_MS = "LEDGER_SEARCH_DEADLINE_MS"
 # every search entry caps it with the entry budget (see ENTRY_BUDGET_MS).
 DEFAULT_WARM_WAIT_MS = 7000.0
 ENV_WARM_WAIT_MS = "LEDGER_WARM_WAIT_MS"
+# batch4 contract 2 - prewarm cost model priced in TOKENS. Calibration constant
+# (machine dependent, NOT a promise): ~0.93-1.35 ms per 1k index tokens on the
+# reference box (bigram, chunked build). Capacity @7000ms warm budget
+# (= min(7000, 7000-400) = 6600ms) is ~4.4M tokens; beyond that the first
+# search degrades by design and the background build self-heals.
+WARM_COST_MS_PER_1K_TOKENS = 1.2
+_LOG = logging.getLogger(__name__)
+
+
+def est_build_ms(tokens: int) -> float:
+    """Estimated cold index build cost for ``tokens`` index tokens.
+
+    ``ceil(tokens / 1000) * WARM_COST_MS_PER_1K_TOKENS``; pure (module constant
+    read at call time so tests can monkeypatch the calibration)."""
+    n = int(tokens or 0)
+    if n <= 0:
+        return 0.0
+    return math.ceil(n / 1000) * WARM_COST_MS_PER_1K_TOKENS
 # Wall-clock budget for ONE search entry (tiered_search / search), measured
 # from the entry call: prepare wait + search-lock wait + per-tier checkpoints
 # all live under it (host joins prefetch for 8s; 7000 leaves ~1s for the rest
@@ -970,6 +990,7 @@ class LedgerStore:
         against the new current. Never bumps ``build_count``; epoch advances
         once per publish; cancel/exception semantics are shared.
         """
+        stop_rearm = False
         try:
             while not entry.cancel.is_set():
                 st = entry.current
@@ -985,7 +1006,8 @@ class LedgerStore:
                 if target is not None:
                     ids = [mid for mid in st.row_order if mid in target.ids]
                     if len(ids) != len(target.ids) or any(mid not in st.tokens for mid in ids):
-                        return  # inconsistent published state; leave it to compaction
+                        stop_rearm = True  # inconsistent state: do not re-arm/spin
+                        return
                     built = retrieval.build_index(
                         [(mid, st.tokens[mid]) for mid in ids],
                         force_branch=self._force_branch,
@@ -1023,7 +1045,8 @@ class LedgerStore:
                 ids = cur_layer.ids | next_layer.ids
                 merged_ids = [mid for mid in st.row_order if mid in ids]
                 if len(merged_ids) != len(ids) or any(mid not in st.tokens for mid in merged_ids):
-                    return  # published state is inconsistent; leave it to compaction
+                    stop_rearm = True  # inconsistent state: do not re-arm/spin
+                    return
                 built = retrieval.build_index(
                     [(mid, st.tokens[mid]) for mid in merged_ids],
                     force_branch=self._force_branch,
@@ -1057,7 +1080,8 @@ class LedgerStore:
                 entry.merging = False
                 now = entry.current
                 rearm = (
-                    not entry.cancel.is_set()
+                    not stop_rearm
+                    and not entry.cancel.is_set()
                     and now is not None
                     and now.index is not None
                     and self._chain_maintenance_needed(now.layers)
@@ -2058,6 +2082,73 @@ class LedgerStore:
 
     # -- background prewarm (P0-3) --------------------------------
 
+    @staticmethod
+    def _warm_budget_ms() -> float:
+        """Budget the global (P1) phase is promised: ``min(warm_wait,
+        entry_budget - ENTRY_GLOBAL_RESERVE_MS)`` - the same deadline prepare
+        uses, so the token model and the waiter talk about one number."""
+        warm_wait = resolve_warm_wait_ms(None)
+        entry_budget = resolve_entry_budget_ms(None)
+        return max(0.0, min(float(warm_wait), float(entry_budget) - ENTRY_GLOBAL_RESERVE_MS))
+
+    @staticmethod
+    def _scope_label(key: tuple) -> str:
+        """Deterministic label for a scope key (stats.warm_scope_order)."""
+        tags_key, kinds_key = key
+        left = ",".join(tags_key or ()) or "*"
+        right = ",".join(kinds_key or ()) or "*"
+        return f"{left}|{right}"
+
+    def _warm_plan(self, order, meta_snap, tok_snap, keys):
+        """Token-priced prewarm plan over an in-memory snapshot (O(rows x keys)).
+
+        Returns ``(tokens_global, est_global_ms, est_scopes_ms, scored)`` with
+        ``scored = [(est_scope_ms, label, key, scope_tokens), ...]`` sorted by
+        ``(est_scope_ms asc, label)`` - the deterministic P2 scope order (small
+        tiers land first, the big ones last; independent of set hash order).
+        """
+        tokens_global = sum(len(tok_snap.get(mid, ())) for mid in order)
+        scored = []
+        for key in keys:
+            if key == (None, None):
+                continue
+            tags_key, kinds_key = key
+            scope_tokens = sum(
+                len(tok_snap.get(mid, ()))
+                for mid in order
+                if mid in meta_snap and self._meta_in_scope(meta_snap[mid], tags_key, kinds_key)
+            )
+            scored.append((est_build_ms(scope_tokens), self._scope_label(key), key, scope_tokens))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        est_global = est_build_ms(tokens_global)
+        est_scopes = float(sum(item[0] for item in scored))
+        return int(tokens_global), est_global, est_scopes, scored
+
+    def _record_warm_stats(self, entry, tokens_global, est_global, est_scopes, scored) -> None:
+        """Store the contract 2 capacity accounting on the registry entry."""
+        budget_ms = self._warm_budget_ms()
+        over = float(est_global) > budget_ms
+        entry.warm_tokens_global = int(tokens_global)
+        entry.warm_est_global_ms = round(float(est_global), 3)
+        entry.warm_est_scopes_ms = round(float(est_scopes), 3)
+        entry.warm_over_budget = bool(over)
+        entry.warm_scope_order = [item[1] for item in scored]
+        if over and not entry.warm_over_budget_warned:
+            entry.warm_over_budget_warned = True
+            _LOG.warning(
+                "ledger prewarm over budget: est_global_ms=%.1f > budget_ms=%.0f "
+                "(tokens_global=%d, est_scopes_ms=%.1f, scopes=%d); background build continues",
+                est_global, budget_ms, tokens_global, est_scopes, len(scored),
+            )
+
+    def _plan_warm(self, entry, order, meta_snap, tok_snap, keys) -> list:
+        """Capacity accounting + deterministic scope order; returns ordered keys."""
+        tokens_global, est_global, est_scopes, scored = self._warm_plan(
+            order, meta_snap, tok_snap, keys
+        )
+        self._record_warm_stats(entry, tokens_global, est_global, est_scopes, scored)
+        return [item[2] for item in scored]
+
     def start_prewarm(
         self,
         scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]] = (),
@@ -2206,7 +2297,12 @@ class LedgerStore:
             pending_scopes = [k for k in entry.warm_scope_keys if k not in (st.scopes if st else {})]
             if not pending_scopes:
                 return True
-            return self._build_scopes_from_snapshot(pending_scopes, entry.current, dv, gen)
+            state_now = entry.current
+            pending_scopes = self._plan_warm(
+                entry, state_now.row_order, state_now.snapshot or {}, state_now.tokens,
+                pending_scopes,
+            )
+            return self._build_scopes_from_snapshot(pending_scopes, state_now, dv, gen)
 
         last_rowid = 0
         snapshot_rows: list[sqlite3.Row] = []
@@ -2259,6 +2355,8 @@ class LedgerStore:
             if recomputed:
                 self._persist_tokens(recomputed)
             rows_map = {m.id: m for m in rows}
+            # contract 2: capacity accounting before ANY index is built
+            self._plan_warm(entry, new_order, new_meta, tokens, entry.warm_scope_keys)
             index = self._build_scope_index(list(new_order), tokens)
             if index is None:
                 return False
@@ -2320,6 +2418,8 @@ class LedgerStore:
         tok_snap = state.tokens
         index_fn, _ = retrieval.tokenizers(self._force_branch)
         order_snap = list(state.row_order)
+        # deterministic P2 order: est_scope_ms asc, label (small tiers first)
+        pending_keys = self._plan_warm(entry, order_snap, meta_snap, tok_snap, pending_keys)
         for key in pending_keys:
             if entry.cancel.is_set():
                 return False
