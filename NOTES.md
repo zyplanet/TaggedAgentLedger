@@ -186,13 +186,20 @@ verdict         : 2 items flagged -> see Q4
 |---|---|---|
 | R1 | 某层 `budget_cut` 占比高 | 抬该层 budget / 调 `min_coverage` |
 | R2 | `low_coverage` 丢弃多，或缺失词里高频模板词 / df=0 词占比高 | query 清洗 / 停用词表 / 词表补词 |
-| R3 | 长 query + 低覆盖，或多行模板 query 零命中 | prefetch query 截取/去模板（取末轮用户文本） |
+| R3 | 长/多行 query 中**未被语义清洗改写**的那些覆盖率低（率 = low/pool，只数 eligible），或多行模板 query 零命中 | prefetch query 截取/去模板（取末轮用户文本） |
 | R4 | 同 session 重复 query 占比高 | 区分“召回问题（zero_hit 高）”与“注入不生效（hit 高、看 ref）” |
 | R5 | 跨层 `duplicate` 占比高 | 去重提前到 merge 前 |
 | R6 | 注入多但 `ref(proxy)` 极低，且 zero_hit 低 | 注入位置 / 条数上限 / 文案长度（`dedup_empty` 高时先查 anchor 与压缩重注入） |
 | R7 | `p95_est` 远超相对基线（前 7 日中位 × 2，或 `HERMES_MEMORY_OBS_R7_MS`） | 最慢层占比最高的层 |
-| R8 | 长期从未被匹配的 live 记忆 | 死记忆候选清单（仅候选，需人工确认） |
+| R8 | 非 `raw_turn` 的 live 记忆里，创建于 ≥3 天前且长期未被匹配的条数/比例超阈值（分母 = 非 raw_turn live 行；分母 < `r8_dead_min` 只记 note 不 flag；`raw_turn` 只作 INFO 行） | 死记忆候选清单（仅候选，需人工确认） |
 | R9 | 注入多次但从未被引用的记忆 | 降权/合并候选清单（仅候选，live 窗口才算） |
+
+**Q4 规则 v2.3（2026-12-27；其余规则、阈值与 `obs_daily` schema 不变）**
+
+- **R3 分桶**：分类集中在 `core/obs/model.py`（`used_flags` 是 `query_used_flags` 的唯一解析入口：CSV → frozenset，去空、忽略未知值；`USED_FLAG_ORDER` 与 `core.query_clean.QUERY_USED_FLAG_ORDER` 同序并有测试钉住）。长/多行 query（`query_len > long_query_chars` 或 `_is_multiline`/`is_template_shape`，判定照旧）分四类：`eligible`（没有任何语义 flag；**只做了空白整理、`used_len < query_len` 但无 flag 的行算 eligible，仍留在 R3 分母**）、`cleaned`（带 `last_user`/`code_block`/`truncated`/`raw_truncated` 任一 flag → 进 cleaned INFO 分组并附 flags 分布，不进 R3 率）、`legacy`（旧行：`query_len > 0 and query_used_len <= 0 and 无 flag`，显式 `query_len > 0`，空 query 不算 → 记 `legacy_events=N`，既不进 cleaned 也不进 R3 分母）、`other`（非长非多行，与 R3 无关）。`long_query_low_cov_rate = low / pool` 只数 eligible；阈值 `r3_long_query_low_cov=0.10`、`r3_multiline_zero_hit=0.40` 不变。
+- **R3 基准是 raw 明细**（`long_query_basis=raw_detail`）：`obs_daily` 没有 `query_used_*` 列，cleaned/legacy 只能从 raw 事件判；30d 窗口里 raw 已过期的 rolled 天无法分类、**整体不进 R3**，由 `long_query_rolled_days_no_raw=N`（health 字段 + 渲染行 `rolled_no_raw=N` + advice note）披露，不静默混入分母。本轮不加 `obs_daily` 列/不改 schema；30d 窗口也要精确计数归观测 schema v2 设计项。新输出：`health` 的 `long_query_pool / long_query_cleaned / long_query_cleaned_flags / long_query_legacy / long_query_basis / long_query_rolled_days_no_raw`，`advice` 的结构化 `r3_split`（与 R3 `measured`、health 同数字）与 notes 的 `R3 cleaned INFO: …` / `legacy_events=N` 行。改完 R3 的有效信号 = “单一用户轮、未被清洗改写、长（600–800 字级）query 覆盖率低”。
+- **R8 死记忆（v2.3）**：候选集 = live 行中 `kind != 'raw_turn'` 且 `created_at <= now − r8_grace_days(3)`（3 天宽限期）；分母 = 非 `raw_turn` 的 live 行数；分母 `< r8_dead_min(30)` 不出 flag 只进 notes（`R8 not flagged: live non-raw_turn=… < r8_dead_min=30`）；`raw_turn` 单独一行 INFO（`raw_turn live=N`，按保留窗口回收，不计入死记忆）；阈值 `r8_dead_min=30 / r8_dead_ratio=0.20` 不变。`MainReader.live_rows()` 未改，kind/created_at 由新增的 `live_rows_detailed()` 读取；`health` 新增 `dead_memories` 块（无 main store 时为 `null`，渲染 `dead_memories   : -`）。
+- **R7 说明（不改算法、不按 `warm_ready=0` 排旧行）**：旧行补的 `warm_ready=0` 与真降级不可区分，所以 R7 不按它过滤。**部署 #11 重启后 7 天内 R7 偏高属预期**（窗口里混着重启前的旧行）；要看重启之后的窗口请用 `--now` 或时间过滤。若要按“代码纪元”分段，需 `recall_event.semantics_epoch` 列（schema v2），列为待定项。
 
 `memory_stats["obs"]` 同时给出 24h 摘要（读 `obs_daily` + `obs_meta`，不扫 raw），平时看一眼 `memory_stats` 就够。
 
@@ -232,7 +239,7 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 会话轮换（压缩后新 session）：`on_session_switch(reason="compression")` 只把 active 的注入台账行搬到新 session（`recall_event.session_id` 不跟着搬，已释放行留在旧 session 作历史）；因此全窗口 join 对账只在同一 `session_id` 内成立，跨轮换的会话按 `memory_id` 对。轮换后迁移来的行按上述折叠语义结算，允许重新注入。
 - carrier 对账观测入口只有 `memory_stats["carrier"]`：`alive_n/carried_n/gone_n/unbound_n/carried_unknown_n/released_n` 是进程/会话内累计，随会话轮换或进程重启归零；`ledger_active_n` 是主库实时在册数。它不进 obs CLI（`health`/`advice` 读 sidecar 的 14 天窗口，口径不含主库台账状态）。
 - `injection_ledger` 的 `carrier_line`/`released_at` 是增量列；旧库首次打开时惰性 `ALTER`，旧行 `released_at IS NULL`（active）、`carrier_line` NULL（无字节可判，按 gone 计 `carried_unknown_n`）。已在加 CHECK 之前迁移过的旧 sidecar 的 `channel` 列没有 CHECK 约束，非法值靠写入侧保证。
-- prefetch 入口清洗（`core/query_clean.py`，纯函数、确定性、幂等）只在 `adapter/provider.py` 的 `queue_prefetch`/`prefetch` 生效：换行归一 → 去围栏代码块（`code_block`，只有代码时回退不删）→ 多角色 transcript 取末轮 user 块（`last_user`，只识别围栏外的角色头）→ 空白整理 → 超 800 字取头 400 + 尾 399 带词边界回退（`truncated`）；单遍结果不是不动点（截断接缝把中段 `User:`/围栏标记顶到行首、或外围空白剥掉后露出 4 空格缩进的角色头）时循环至固定点（每步变化都严格变短，终止性由长度递减保证，无魔法轮数上限；flags 跨轮累积，描述相对原始输入的变化），保证 `clean(clean(x).text).text == clean(x).text`。`core` 的 `search/tiered_search` 与 `memory_search` 工具**不做隐式清洗**（金标对原始输入逐位一致）。判断清洗是否生效看 `query_used_len` 分布与 `query_used_flags`；R3 仍按 raw 的 `query_len/query_lines` 判定，**不改 Q4 规则 v1**。清洗后的 used query 同时是 prefetch 缓存键、`hit_window` 取词与 `last_recall.query` 的来源。
+- prefetch 入口清洗（`core/query_clean.py`，纯函数、确定性、幂等）只在 `adapter/provider.py` 的 `queue_prefetch`/`prefetch` 生效：换行归一 → 去围栏代码块（`code_block`，只有代码时回退不删）→ 多角色 transcript 取末轮 user 块（`last_user`，只识别围栏外的角色头）→ 空白整理 → 超 800 字取头 400 + 尾 399 带词边界回退（`truncated`）；单遍结果不是不动点（截断接缝把中段 `User:`/围栏标记顶到行首、或外围空白剥掉后露出 4 空格缩进的角色头）时循环至固定点（每步变化都严格变短，终止性由长度递减保证，无魔法轮数上限；flags 跨轮累积，描述相对原始输入的变化），保证 `clean(clean(x).text).text == clean(x).text`。`core` 的 `search/tiered_search` 与 `memory_search` 工具**不做隐式清洗**（金标对原始输入逐位一致）。判断清洗是否生效看 `query_used_len` 分布与 `query_used_flags`；R3 的长/多行判定仍按 raw 的 `query_len/query_lines`（规则 v2.3 在这之上按语义 flag 分桶，见 §4.5）。清洗后的 used query 同时是 prefetch 缓存键、`hit_window` 取词与 `last_recall.query` 的来源。
 - 首查等待预算（P2）：`prepare()` 在取 `_search_lock` 之前、两把锁之外等待后台预热/全量重建，预算独立为 `LEDGER_WARM_WAIT_MS`（默认 7000ms，宿主 8s join 内）；等待不是搜索工作量，不计入 `deadline_ms`。`_plan_sync()` 只做增量/干净判定：干净或增量（毫秒级）不等待；需要全量重建（首次加载、物理删除、token branch 切换）时起后台单飞预热线程并只等不建；预算耗尽才降级（全零 `TierTrace` + `deadline_hit=1` + `corpus_missing=()`，`cold_start=1` 由 provider 按"进程内首查"置位）。`memory_search` 工具的等待预算取自身 `_tool_deadline_ms`。
 - 内部截止时间（`tiered_search(deadline_ms=…)`，默认 4000ms）**从各层索引就绪之后起算**：先解析/建好本次要用的层索引（耗时计入 `build_ms` 与 duration，不计入 deadline），再开始计时；只在**每层开始前**检查：`deadline_hit=1` 的唯一条件是“某一层开始前已超时、因而跳过该层（至少一层未执行）”，此时剩余层补零值 `TierTrace`（`kept<=candidates`、`candidates==sum(kept)` 恒等式保持）。四层全部跑完即使总耗时超过预算也不算命中。截止时间不中断已在运行的层（不保证单层上界），`corpus_missing` 与 `deadline_hit` 无联动、总是正常计算返回（唯一例外：后台预热在预算内没完成、全局索引尚未就绪时返回降级空结果且 `corpus_missing=()`）。`outcome` 定义不变（异常→`error`、无注入→`empty`、否则 `ok`）；`deadline_hit`/`build_ms` 落增量列（旧行 `0` = 未观察）；`memory_search` 工具走自己的宽松截止时间（默认 2000ms，见 §4.3）。第一版只进 raw 事件列，不进 `obs_daily`、`health` 文本输出与 Q4 规则。
 - 索引增量维护快路径（P1-cheap）：行级快照不再携带 `tokens` blob（`_meta_rows` 只读 id/kind/tags/token_branch/superseded_by/version；tokens 仅对实际变化的行经 `_fetch_tokens` 分块按 id 取）；`_plan_sync()` 用单条聚合 SQL 探测（`COUNT(*)` + 分支不符行数，5k 行约 15ms）代替整表 meta 扫描，`_sync_index` 每次同步只读一次轻量 meta；外部实例写入后首查 prepare 从 ~100ms 降到 ~15ms 量级（实测 4k 副本：plan 32ms→ 热缓存 15ms、外部写后 tiered 总计 ~95ms、clean 10.9ms）。
@@ -256,6 +263,8 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - obs 归因列 `phase_json TEXT NOT NULL DEFAULT ''`（additive，schema_version 仍 1）：冻结 6 键 `prepare_ms/lock_wait_ms/tiers_ms/other_ms/sync(clean|incremental|full)/dirty(none|local|external|both)`，`other_ms=duration_ms−build_ms−prepare_ms−lock_wait_ms−tiers_ms`；`tiers_json` 单行 ≤8KB（超限从尾部裁 `matched_ids`）。
 - 清洗与截止时间四列 `query_used_trim TEXT NOT NULL DEFAULT ''`、`query_used_len INTEGER NOT NULL DEFAULT 0`、`query_used_flags TEXT NOT NULL DEFAULT ''`、`deadline_hit INTEGER NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1）；旧行读作 `''/0/''/0`（等价于 `query_trim`/`query_len`、未观察），旧 CLI 按列名读取不受新列影响。
 - 索引构建耗时列 `build_ms REAL NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1），旧行读作 `0`（未记录）。
+- `obs_daily.long_query_low_cov` 是**遗留列**：rollup 仍写入，但口径已变成 v2.3 的 eligible（含多行、不含 cleaned/legacy），而 report 已不读取它（R3 走 raw 明细分桶 `_r3_split`，日汇总拿不到分母）；新脚本不要拿它计算 R3 率。
+- 观测规则 v2.3 的两条已知边界（不算缺陷）：① `created_at` 解析不出来时按“老”处理（保守计入 R8 候选集）；② 30d 窗口中 raw 已过期的 rolled 天整体不进 R3（`obs_daily` 不含 `query_used_*` 列），由 `long_query_rolled_days_no_raw=N` 与 note 披露。
 
 ---
 
