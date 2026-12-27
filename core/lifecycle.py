@@ -20,9 +20,20 @@ because each one has a failure mode behind it:
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from core.store import GRAVEYARD_CAP, LedgerStore
+from core.store import (
+    GRAVEYARD_CAP,
+    RAW_TURN_GLOBAL_CAP,
+    RAW_TURN_RETENTION_DAYS,
+    RAW_TURN_SESSION_MAX_BYTES,
+    RAW_TURN_SESSION_MAX_ROWS,
+    RAW_TURN_TRIM_REASON,
+    TOMBSTONE_TTL_DAYS,
+    LedgerStore,
+    session_key_of,
+)
+from core.taxonomy import content_hash
 
 _MEMORY_COLS = (
     "id, kind, text, index_text, tags, project, cwd, profile, session_id, source, "
@@ -46,6 +57,51 @@ def _enforce_graveyard_cap(conn: sqlite3.Connection, cap: int = GRAVEYARD_CAP) -
         " (SELECT grave_seq FROM graveyard ORDER BY grave_seq DESC LIMIT ?)",
         (int(cap),),
     )
+    return cur.rowcount
+
+
+def _insert_tombstones(
+    conn: sqlite3.Connection, row: sqlite3.Row, reason: str, stamp: str
+) -> int:
+    """Write hash-only tombstones for one archived row.
+
+    ``match_kind=0`` is the whole row content hash, ``match_kind=1`` is each
+    ``turn`` line-segment hash (``text.split("\n")``); the tombstone table
+    never stores text. Rows without a session key are not tombstoned (the
+    archiver is session-scoped). Only raw_turn retention and explicit user
+    deletes call this — prune/dedupe/supersede never do.
+    """
+    sid = session_key_of(row["session_id"], row["tags"])
+    if not sid:
+        return 0
+    source = str(row["source"] or "")
+    text = str(row["text"] or "")
+    chash = row["content_hash"] or content_hash(text)
+    entries: list[tuple[str, str, int, str, str, str]] = [
+        (sid, chash, 0, source, reason, stamp)
+    ]
+    if source == "turn":
+        seen: set[str] = {chash}
+        for line in text.split("\n"):
+            seg = line.strip("\n")
+            if not seg.strip():
+                continue
+            sh = content_hash(seg)
+            if sh in seen:
+                continue
+            seen.add(sh)
+            entries.append((sid, sh, 1, source, reason, stamp))
+    conn.executemany(
+        "INSERT OR IGNORE INTO tombstone"
+        " (session_key, content_hash, match_kind, source, reason, created_at)"
+        " VALUES (?,?,?,?,?,?)",
+        entries,
+    )
+    return len(entries)
+
+
+def _prune_tombstones(conn: sqlite3.Connection, cutoff: str) -> int:
+    cur = conn.execute("DELETE FROM tombstone WHERE created_at < ?", (cutoff,))
     return cur.rowcount
 
 
@@ -155,8 +211,19 @@ def unsupersede(store: LedgerStore, old_id: str) -> bool:
 
 
 def delete(store: LedgerStore, memory_id: str, *, reason: str = "manual") -> bool:
+    """Explicit user delete: archive to graveyard AND tombstone its hashes.
+
+    Tombstones are written only for raw_turn retention trims and explicit
+    deletes (never for prune/dedupe/supersede), so the archiver skips exactly
+    the content the user/retention removed.
+    """
     with store.tx() as conn:
+        row = conn.execute(
+            f"SELECT {_MEMORY_COLS} FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
         ok = _archive_row(conn, memory_id, reason)
+        if ok and row is not None:
+            _insert_tombstones(conn, row, reason, _now())
     store.mark_dirty()
     return ok
 
@@ -188,12 +255,34 @@ def restore(
         ).fetchone()
         if exists is not None:
             return 0
+        info = conn.execute(
+            "SELECT session_id, tags, content_hash, source, text"
+            " FROM graveyard WHERE grave_seq = ?",
+            (row["grave_seq"],),
+        ).fetchone()
         conn.execute(
             f"INSERT INTO memories ({_MEMORY_COLS})"
             f" SELECT {_MEMORY_COLS} FROM graveyard WHERE grave_seq = ?",
             (row["grave_seq"],),
         )
         conn.execute("DELETE FROM graveyard WHERE grave_seq = ?", (row["grave_seq"],))
+        if info is not None:
+            # The restored row is live again: drop its tombstones so the
+            # archiver's live_turn_covers / has_session_content take over.
+            sid = session_key_of(info["session_id"], info["tags"])
+            if sid:
+                hashes = {info["content_hash"] or content_hash(str(info["text"] or ""))}
+                if str(info["source"] or "") == "turn":
+                    for line in str(info["text"] or "").split("\n"):
+                        seg = line.strip("\n")
+                        if seg.strip():
+                            hashes.add(content_hash(seg))
+                placeholders = ",".join("?" for _ in hashes)
+                conn.execute(
+                    f"DELETE FROM tombstone WHERE session_key = ?"
+                    f" AND content_hash IN ({placeholders})",
+                    (sid, *hashes),
+                )
     store.mark_dirty()
     return 1
 
@@ -329,6 +418,134 @@ def prune(
         if dry_run:
             return {"error": f"{type(exc).__name__}: {exc}", "dry_run": True}
         raise
+
+
+# -- raw_turn retention window ----------------------------------------------
+
+
+def trim_raw_turns(
+    store: LedgerStore,
+    *,
+    days: int = RAW_TURN_RETENTION_DAYS,
+    per_session: int = RAW_TURN_SESSION_MAX_ROWS,
+    session_bytes: int = RAW_TURN_SESSION_MAX_BYTES,
+    global_cap: int = RAW_TURN_GLOBAL_CAP,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    reason: str = RAW_TURN_TRIM_REASON,
+) -> dict[str, object]:
+    """Layered raw_turn retention: 7 days -> per-session rows -> per-session
+    bytes -> global live-row cap, applied in that order.
+
+    Every trimmed row is archived to ``graveyard`` (restorable) BEFORE it is
+    deleted from ``memories``, inside one transaction; rows are never
+    de-duplicated. Newest rows survive: each stage walks rows newest-first
+    (``created_at DESC, rowid DESC``) and keeps a prefix within its limit.
+
+    Every trimmed row also writes hash-only ``tombstone`` rows (same
+    transaction) so the archiver never re-inserts it; tombstones older than
+    ``TOMBSTONE_TTL_DAYS`` are pruned here, and are never count-evicted.
+
+    NOTE on the global cap: it counts ALL live memories but only ever trims
+    raw_turn rows, so with many non-raw_turn rows ``live_after`` can remain
+    > 5000 — ``<= 5000`` is a soft cap for raw_turn (not a memories-table
+    invariant).
+    """
+    now_dt = now or datetime.now(UTC)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    stamp = now_dt.astimezone(UTC).isoformat(timespec="seconds")
+    cutoff = (now_dt.astimezone(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+    stages = {
+        "expired": 0,
+        "per_session_rows": 0,
+        "per_session_bytes": 0,
+        "global_cap": 0,
+    }
+    with store.tx() as conn:
+        total_live = int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
+        rows = conn.execute(
+            "SELECT rowid AS _rid, id, session_id, tags, text, created_at,"
+            " content_hash, source"
+            " FROM memories WHERE kind = 'raw_turn'"
+            " ORDER BY created_at DESC, rowid DESC"
+        ).fetchall()
+        scanned = len(rows)
+        removed: dict[str, str] = {}
+        survivors: list[sqlite3.Row] = []
+        # Stage 1: age
+        for row in rows:
+            if str(row["created_at"] or "") < cutoff:
+                removed[row["id"]] = "expired"
+            else:
+                survivors.append(row)
+        # Stages 2 + 3: per-session row count and byte budget (newest prefix)
+        kept_rows: list[sqlite3.Row] = []
+        state: dict[str, tuple[int, int]] = {}
+        for row in survivors:
+            sid = session_key_of(row["session_id"], row["tags"])
+            if sid is None:
+                kept_rows.append(row)
+                continue
+            count, used = state.get(sid, (0, 0))
+            size = len(str(row["text"] or "").encode("utf-8"))
+            if count >= int(per_session):
+                removed[row["id"]] = "per_session_rows"
+                continue
+            if used + size > int(session_bytes):
+                removed[row["id"]] = "per_session_bytes"
+                continue
+            state[sid] = (count + 1, used + size)
+            kept_rows.append(row)
+        # Stage 4: global live-row cap (all kinds count; trim oldest raw_turns)
+        excess = max(0, (total_live - len(removed)) - int(global_cap))
+        if excess > 0:
+            for row in reversed(kept_rows):
+                if excess <= 0:
+                    break
+                removed[row["id"]] = "global_cap"
+                excess -= 1
+        for row in rows:
+            stage_name = removed.get(row["id"])
+            if stage_name:
+                stages[stage_name] += 1
+        deleted = 0
+        if not dry_run and removed:
+            for row in rows:
+                mid = row["id"]
+                if mid not in removed:
+                    continue
+                conn.execute(
+                    f"INSERT OR REPLACE INTO graveyard ({_MEMORY_COLS}, deleted_at, reason)"
+                    f" SELECT {_MEMORY_COLS}, ?, ? FROM memories WHERE id = ?",
+                    (stamp, reason, mid),
+                )
+                _insert_tombstones(conn, row, reason, stamp)
+                cur = conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
+                deleted += cur.rowcount
+            if deleted:
+                _enforce_graveyard_cap(conn)
+        if not dry_run:
+            # 90-day TTL pruning (safe: archiver lookback <= 7 days; see
+            # TOMBSTONE_TTL_DAYS comment — raise both together if ever needed).
+            ttl_cutoff = (
+                now_dt.astimezone(UTC) - timedelta(days=TOMBSTONE_TTL_DAYS)
+            ).isoformat(timespec="seconds")
+            _prune_tombstones(conn, ttl_cutoff)
+    removed_n = deleted if not dry_run else len(removed)
+    if not dry_run and deleted:
+        store.mark_dirty()
+    return {
+        "scanned": scanned,
+        "removed": removed_n,
+        "would_remove": len(removed),
+        "stages": stages,
+        "live_before": total_live,
+        "live_after": total_live - removed_n,
+        "raw_turns_after": scanned - removed_n,
+        "dry_run": bool(dry_run),
+        "reason": reason,
+    }
 
 
 # -- reports -----------------------------------------------------------------

@@ -638,6 +638,12 @@ class LedgerProvider(MemoryProvider):
             store = self._store
             if store is not None:
                 store.prune_ledger(days=LEDGER_RETENTION_DAYS)
+                try:
+                    # raw_turn retention window (7d / 200 per session / 2MB /
+                    # global 5000) rides the same session-end hook; fail-open.
+                    store.trim_raw_turns()
+                except Exception:
+                    pass
             self._pending_anchor.pop(self._session_id, None)
             self._prefetch_cache = {}
 

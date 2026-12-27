@@ -12,6 +12,7 @@ EXPECTED_TABLES = {
     "graveyard",
     "injection_ledger",
     "archive_watermark",
+    "tombstone",
     "sqlite_sequence",
 }
 

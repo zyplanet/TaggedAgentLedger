@@ -259,7 +259,8 @@ def test_index_build_time_is_not_charged_to_deadline(store, monkeypatch):
 
     monkeypatch.setattr(store, "_sync_index", slow_sync)
     res = store.tiered_search(
-        "部署脚本 日志 超时报警", session_id="s1", project="p1", profile="dev", deadline_ms=50
+        "部署脚本 日志 超时报警", session_id="s1", project="p1", profile="dev",
+        deadline_ms=50, entry_budget_ms=0,
     )
     assert res.deadline_hit is False
     assert [t.searched for t in res.tiers if t.tier in ("session", "project", "profile")] != []

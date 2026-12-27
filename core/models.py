@@ -62,12 +62,19 @@ class SearchResult:
     evidence: list[Evidence] = field(default_factory=list)
     searched: int = 0
     redirected: int = 0
-    # P1-1: True when the single-scope deadline cut the candidate loop short
-    # (partial results are returned; ``deadline_ms <= 0`` never sets it).
+    # P1-1: True when the single-scope deadline (or the entry wall-clock
+    # budget, ENTRY_BUDGET_MS) cut the candidate loop short; partial results
+    # are returned. ``deadline_ms <= 0`` disables only the search deadline.
     deadline_hit: bool = False
     # Additive (designer 2026-12-27): synchronous index build ms in this call
     # (same meaning as TieredResult.build_ms; 0.0 when the index was ready).
     build_ms: float = 0.0
+    # Diagnostic (in-memory only, NOT recall_event/tiers_json DDL):
+    # candidate_cap > 0 = degraded exit scored only top_k=candidate_cap
+    # candidates (0 = untruncated); deadline_cut = candidates left unscored
+    # because the deadline tripped.
+    candidate_cap: int = 0
+    deadline_cut: int = 0
 
 
 @dataclass(slots=True)
@@ -75,6 +82,8 @@ class TierTrace:
     tier: str
     budget: int
     effective_budget: int
+    # Candidates actually scored (batch2c; was len(index) before): deadline
+    # truncated candidates are counted in ``deadline_cut``, not here.
     searched: int
     candidates: int
     kept: int
@@ -87,6 +96,12 @@ class TierTrace:
     # Candidates dropped because this tier's effective budget was already full
     # (counted in the admit loop, never derived from the other counters).
     budget_cut: int = 0
+    # Diagnostic (in-memory only, NOT recall_event DDL / ADDITIVE_COLUMNS):
+    # candidate_cap > 0 means the degraded exit scored only top_k=candidate_cap
+    # candidates (0 = untruncated); deadline_cut = candidates left unscored by
+    # the deadline. ``searched`` is the number of candidates actually scored.
+    candidate_cap: int = 0
+    deadline_cut: int = 0
 
 
 @dataclass(slots=True)
@@ -107,6 +122,11 @@ class TieredResult:
     # Additive (designer 2026-12-27): True when every index needed for this
     # search was ready before scoring started; False on degraded returns.
     # Invariant: deadline_hit == False implies warm_ready == True.
+    # ``warm_ready=1 with deadline_hit=1`` is a LEGAL combination (all indexes
+    # ready, only the entry wall-clock budget tripped; global-only fallback);
+    # the reverse does not hold (do not assume deadline_hit=1 => warm_ready=0).
+    # Zero evidence is returned ONLY when the global index itself is not
+    # installed (global_ready=False); otherwise global evidence is returned.
     warm_ready: bool = True
     # Pure diagnostic (obs, P0-1): synchronous index build/rebuild time inside
     # this call (incremental maintenance included; prewarm time excluded).
