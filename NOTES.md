@@ -1,0 +1,264 @@
+# NOTES — TaggedAgentLedger 规格与实现笔记
+
+> 面向二次开发与排障的内部规格：核心概念、目录结构、工具契约、环境变量全表、观测字段口径、
+> Q4 规则表、设计原则、以及实现层不变量与历史决策（旧版 README §2–§7）。
+> 面向使用者的概览与快速开始见 [README](README.md)。
+
+## 2. 核心概念
+
+### 2.1 记忆与标签（Tagged）
+
+每条记忆是一个带**种类 + 标签**的文本行：
+
+- `kind`：白名单约束（`fact` / `preference` / `profile` / `project` / `raw_turn` / `decision` / `procedure` / `entity` 等，见 `core/taxonomy.py`）
+- `tags`：至少一个，典型形如 `session:sess-xxx`、`project:proj`、`profile:dev`、`topic:tpot`
+- **标签门控是强制的**：没有标签的写入会被拒绝；召回按作用域（session / project / profile / global）自动过滤，不会把别的项目/别的会话的记忆串进来。
+
+### 2.2 四级分层召回（Tiered retrieval）
+
+```
+session → project → profile → global
+```
+
+- 每层是独立的查询与独立的 BM25 索引（各自 idf），**分数跨层不做归一化**，返回顺序即层级优先级。
+- 每层有预算（默认 `(2, 3, 2, 3)`，最终最多 10 条）；某层没用完的预算默认**顺延**给下一层（`carry_over`）。
+- 去重键 = 解析后的当前记忆 id（被 supersede 的旧行重定向到新 id 但保留命中分数）。
+- 可选 `min_coverage` 准入门槛（默认 0 = 关），每层超预算后先按覆盖度淘汰再占预算。
+- 召回工具：**jieba 可用时走词级分词，否则中文走 bigram 兜底**（同一份代码两条分支，测试双跑）。
+- 英文 query 侧会滤掉闭类虚词（`LEDGER_EN_STOPWORDS`，默认开），保留工程实词（in/on/off/log/max 等）。
+
+### 2.3 生命周期（Ledger semantics）
+
+- `supersede`：版本递增、旧 id 重定向到新 id（保留分数、可追溯）；`delete` 进墓地；`restore` 恢复。
+- `decay` / `prune`：可选的衰减与清理（有保护阈值）。
+- `duplicates`：基于 simhash + 内容哈希的重复候选报告。
+- **注入账本（injection_ledger）**：记录某 session 已经注入过哪条记忆的哪个版本，防止同一会话反复注入同一条。
+- **载体绑定（anchor）**：每批注入带一次性 `ref`；当宿主回传消息列表时，批次绑定到真正落库的那条消息（可观测 `anchor` 率）。
+
+### 2.4 归档（Archiver）
+
+Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无模型、无网络、可重复执行：
+
+- **窗口模式**：rolling（默认 `[now-72h, now)`，覆盖“机器关了一晚”的补跑）或固定日 `--date YYYY-MM-DD`。
+- **幂等**：按 `(profile, session_id)` 维护 `archive_watermark`（最高已处理消息 rowid），重跑不重复插入；已由实时写入覆盖的消息会被跳过并计数。
+- **对账**：每个 session 满足 `candidates == inserted + skipped_*`，报告里逐条给出等式。
+- 自动按 `projects.db` / `project_folders` / cwd 规则推断 `project:` 标签，**live 写入与归档共用同一条命名规则**。
+
+### 2.5 可观测（Observability sidecar）
+
+独立文件 `ledger_obs.db`（与主库同目录，WAL），**四层**：
+
+1. **事件层 `recall_event`**：每次 prefetch 一行——`query_hash/query_trim(≤200字)/query_len/query_lines`、`count/candidates/skipped_ledger`、`coverage_min/max`、`outcome(ok|empty|error)`、`duration_ms/search_ms/search_source(search|cache)`、`origin(live|replay|fixture)`、有界 JSON `tiers_json`（四层漏斗：`budget/effective_budget/carry_in/searched/candidates/kept/dropped_duplicate/dropped_low_coverage/budget_cut/duration_ms/matched_ids`）与 `items_json`（≤30 条：id/ver/tier/score/coverage/missing），外加 `corpus_missing_json`（全库 df=0 的 query 词）与 `missed_json`（未被注入候选的缺词）。增量列描述“实际送去检索的 query”与截止时间/索引构建：`query_used_trim/query_used_len/query_used_flags`（`last_user`/`code_block`/`truncated` 逗号串）、`deadline_hit(0|1)` 与 `build_ms`（本次召回内同步建/重建索引毫秒，含增量维护；预热线程耗时不算）；`query_*` 五列仍描述宿主传进来的**原始** query（`why-query` 回放与跨版本对比不断）。
+2. **代理信号层 `observe_ref`**：`lexical_reuse`（下一轮文本命中上一次注入批 ≥2 个罕见词）与 `searched_again`（刚注入又去搜）。**仅作代理信号（`ref(proxy)`）**，只用于候选清单，**不自动删除/修改任何记忆**。
+3. **派生汇总 `obs_daily` / `obs_memory_day`**（保留 180 天）：按天固定桶直方图（耗时分位 `*_est`、覆盖度、注入条数）、四层漏斗、丢弃原因、top 缺失词/query、模板 query 计数、代理信号计数、`rollup_seq` 幂等序号。
+4. **热分析报告**：`core.obs.cli` 的 4 个问题模板 + 1 个运维子命令（见 §4）。
+
+**生命周期与硬约束**：原始事件保留 **14 天**，sidecar 硬上限 **20MB**（超出时从最旧日整日删 raw，**今天永不删**；仍超则 VACUUM 并在 `obs_meta.cap_overflow` 标记）；`obs_daily`/`obs_memory_day` 保留 180 天；rollup 只收 `origin='live'`（回放数据永不固化进日汇总）；维护跑在现有 3 小时归档 cron 里，每天一个短事务。
+
+---
+
+## 3. 目录结构
+
+```
+core/                    # 纯库：无 Hermes 导入、无网络、无模型
+  paths.py               # ledger.db / ledger_obs.db 路径解析
+  taxonomy.py            # kind 白名单 + 标签门控 + content_hash
+  store.py               # LedgerStore：SQLite WAL、BM25 检索、四级检索、注入账本、统计
+  retrieval.py           # 分词选择（jieba / bigram）+ BM25 打分
+  query_clean.py         # prefetch 入口 query 清洗（纯函数：取末轮 user / 去代码块 / ≤800 截断）
+  lifecycle.py           # supersede / delete / restore / decay / prune / duplicates
+  models.py              # Memory / Evidence / TierTrace / TieredResult
+  _score_hygiene.py      # 可选 facade 卫生层（coverage boost，默认关）
+  obs/                   # 可观测 sidecar（store/api/model/rollup/report/cli）
+adapter/
+  provider.py            # LedgerProvider(MemoryProvider)：prefetch/sync_turn/8 个工具
+  archiver.py            # state.db → ledger 归档（幂等/窗口/对账报表）
+  topics.py              # 确定性 topic 标签与 project 规则
+plugin/
+  install.py             # 安装到 HERMES_HOME/plugins/ledger
+  ledger/__init__.py     # 加载入口 register(ctx) → register_memory_provider
+  ledger/cron/ledger_archive.py  # 零模型 cron 任务体（归档 + obs 维护）
+vendor/brain4agent/      # 逐字节保留的 B4A tokenize.py / simhash.py（Apache-2.0）
+tests/                   # pytest 单元测试 + venv_smoke + e2e 隔离脚本
+NOTICE                   # 第三方归属
+```
+
+---
+
+## 4. 使用指南
+
+### 4.1 安装（作为 Hermes Agent 插件）
+
+```bash
+python plugin/install.py <HERMES_HOME> --allow-real
+# 拷贝 __init__.py + plugin/ledger/ + core/ + adapter/ + vendor/ 到 <HERMES_HOME>/plugins/ledger/
+```
+
+在 `<HERMES_HOME>/config.yaml` 启用 provider 并重启 Hermes：
+
+```yaml
+memory:
+  provider: ledger
+  memory_enabled: true
+```
+
+> `install.py` 只装文件、不改配置；激活是单独一步。装完必须重启宿主进程，运行中的进程不会热加载插件代码。
+
+路径解析（优先级从高到低）：显式参数 > `HERMES_MEMORY_DB`（文件全路径）> `HERMES_MEMORY_HOME`（目录）> 默认 `%LOCALAPPDATA%\hermes-memory\ledger.db`（POSIX：`~/.local/share/...`）。
+
+### 4.2 环境变量（常用）
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `LEDGER_TIER_BUDGETS` | `2,3,2,3` | 四层预算（session,project,profile,global） |
+| `LEDGER_FINAL_LIMIT` | `10` | 单次召回最多注入条数 |
+| `LEDGER_PER_TIER_LIMIT` | `8` | 每层候选上限 |
+| `LEDGER_MIN_COVERAGE` | `0`（关） | 每层准入门槛（0~1）；非法值回退默认并写 `memory_stats.config_warning` |
+| `LEDGER_SEARCH_DEADLINE_MS` | `4000` | `tiered_search` 内部截止时间（ms；`0` 关闭）；非法值回退默认并写 `memory_stats.config_warning` |
+| `LEDGER_WARM_WAIT_MS` | `7000` | 首查等待后台预热/全量重建的**独立**预算（ms；`0` 无限等）；不计入 `deadline_ms`，非法值回退默认并写 `memory_stats.config_warning` |
+| `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` 工具（`search()` 与 `tiers=true` 两条路径）的宽松截止时间（ms；`0` 关闭）；非法值回退默认并写 `memory_stats.config_warning` |
+| `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤；`0` 关闭 |
+| `LEDGER_HYGIENE` | `1` | 卫生层总开关（`0` 关闭 coverage boost） |
+| `HERMES_MEMORY_OBS` | `1` | 观测总开关；`0` 时不建库、不读配置外文件（no-op 壳） |
+| `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | sidecar 路径 |
+| `HERMES_MEMORY_OBS_R7_MS` | 未设 | R7 延迟规则改用绝对阈值（覆盖相对基线） |
+| `LEDGER_ARCHIVE_ROOT` / `_LOOKBACK_HOURS` / `_DATE` / `_REPORT_DIR` / `_DRY_RUN` / `_PROFILES` | — | cron 任务体的归档参数 |
+
+### 4.3 记忆工具（暴露给 Agent 的 8 个工具）
+
+`memory_search`（单作用域检索）、`memory_add`、`memory_supersede`、`memory_delete`、`memory_restore`、`memory_duplicates`、`memory_decay`、`memory_stats`（含 `last_recall` 与 `obs` 窗口摘要）。
+
+`memory_search` 输入契约（P1-1）：`query` 超过 `MAX_TOOL_QUERY_CHARS=2000` 时按确定性“头 1000 + `\n` + 尾 999 + 词边界回退”截断（只用截断，不套 prefetch 清洗的角色头/代码块规则——工具 query 是显式调用原文）；两条路径都使用 `_tool_deadline_ms`（默认 2000ms，`LEDGER_MEMORY_SEARCH_DEADLINE_MS` 可覆写），超时返回已收集的部分结果、不抛错。返回 JSON 在原有 `query/count/results(/tiers)` 之外增量给出 `query_used_len`、`query_truncated`、`deadline_hit`；工具不写 `recall_event`、不扩 `origin`（`outcome` 规则不变）；单 scope `search(deadline_ms=0)` 默认不设限，现有调用方逐位不变。
+
+### 4.4 归档与定时任务
+
+```bash
+# 一次性回填（先大窗口，再注册 cron——watermark 只前进）
+python -m adapter.archiver --hermes-root <HERMES_ROOT> --lookback-hours 168 --report report.md
+
+# 日常（rolling 72h，幂等）
+python -m adapter.archiver --hermes-root <HERMES_ROOT>
+```
+
+以 Hermes 零模型 cron 注册（`no_agent=True`，脚本 `plugin/ledger/cron/ledger_archive.py`，建议每 3 小时一次）：它先归档，再调用 `obs.maintenance()`（rollup + 保留/容量清理）；obs 失败不影响归档结果。
+
+### 4.5 热分析 CLI（观测数据怎么用）
+
+前提：真实数据累积出至少 30 条事件后判断类规则才会触发（否则输出 `insufficient_window`）。
+
+```bash
+# 环境：在插件目录（或把仓库根目录加入 sys.path）
+cd <HERMES_HOME>/plugins/ledger      # 或在源码仓库根目录
+
+python -m core.obs.cli health            # Q1：最近有没有问题（24h 默认，--window 7d|30d）
+python -m core.obs.cli advice            # Q4：下一步改哪里（R1–R9，带实测值/旋钮/证据/复核命令）
+python -m core.obs.cli bad-queries       # Q3：哪类查询效果差（len / multiline / repeat / tier 四维 + worst_cell）
+python -m core.obs.cli why-memory <id>   # Q2：某条记忆为什么没进来/进来了（8 步漏斗：exists→tier→term→relevance→budget→claim→injected→ref）
+python -m core.obs.cli why-query --query "..."   # Q2 另一视图（或 --hash <query_hash>）
+python -m core.obs.cli maintenance       # 手动跑一次 rollup + 保留/容量清理
+```
+
+通用开关：`--json`（与文本同构，便于脚本断言）、`--include-origin replay,fixture`（默认只看 `live`）、`--obs-db`、`--main-db`、`--now <ISO>`（冻结时钟做回放演练）、`--session <sid>`。退出码：0 正常，1 错误/旧 schema，2 无观测数据。
+
+`health` 典型输出（字段口径冻结）：
+
+```
+== Q1 HEALTH window=24h (...) ==
+events          : 42  (ok=30 empty=10 error=2)
+hit_rate        : 0.71   zero_hit=0.24   error_rate=0.05
+latency_ms      : p50_est=11.2  p95_est=48.0  max=233.4 | search_ms p95_est=40.1
+search_source   : cache=0 / search=42
+coverage        : p50_est=0.58  low(<0.4)=0.31
+injected        : 118 rows / 42 events (avg 2.8)
+drop_reason     : already_injected=210  budget=37  low_coverage=19  duplicate=8
+tier_funnel     : session 12/9/7 ... | profile 40/22/18 ...
+top_missing     : 示例词A×9 示例词B×7 ...
+corpus_missing  : ... (n_terms=180)
+zero_hit / dedup_empty : ...
+ref(proxy)      : lexical_reuse=4  searched_again=3  memories_touched=6
+obs_health      : suppressed_writes=0  size=1.8MB  raw_days=14  retention=ok
+verdict         : 2 items flagged -> see Q4
+```
+
+**Q4 的 9 条规则（v1 冻结，阈值集中在 `core/obs/model.py`）**
+
+| 规则 | 触发现象 | 指向旋钮 |
+|---|---|---|
+| R1 | 某层 `budget_cut` 占比高 | 抬该层 budget / 调 `min_coverage` |
+| R2 | `low_coverage` 丢弃多，或缺失词里高频模板词 / df=0 词占比高 | query 清洗 / 停用词表 / 词表补词 |
+| R3 | 长 query + 低覆盖，或多行模板 query 零命中 | prefetch query 截取/去模板（取末轮用户文本） |
+| R4 | 同 session 重复 query 占比高 | 区分“召回问题（zero_hit 高）”与“注入不生效（hit 高、看 ref）” |
+| R5 | 跨层 `duplicate` 占比高 | 去重提前到 merge 前 |
+| R6 | 注入多但 `ref(proxy)` 极低，且 zero_hit 低 | 注入位置 / 条数上限 / 文案长度（`dedup_empty` 高时先查 anchor 与压缩重注入） |
+| R7 | `p95_est` 远超相对基线（前 7 日中位 × 2，或 `HERMES_MEMORY_OBS_R7_MS`） | 最慢层占比最高的层 |
+| R8 | 长期从未被匹配的 live 记忆 | 死记忆候选清单（仅候选，需人工确认） |
+| R9 | 注入多次但从未被引用的记忆 | 降权/合并候选清单（仅候选，live 窗口才算） |
+
+`memory_stats["obs"]` 同时给出 24h 摘要（读 `obs_daily` + `obs_meta`，不扫 raw），平时看一眼 `memory_stats` 就够。
+
+---
+
+## 5. 设计原则（为什么可以放心开）
+
+- **fail-open**：观测路径全部 `try/except`，失败只累加 `suppressed_writes` 并把 `degraded` 置真；写入在调用方热路径锁之外；recall 永远不受影响。
+- **有界**：单事件字段全部限长（query ≤200 字、items ≤30、每项 missing ≤5、matched_ids ≤10、error ≤200 字）；sidecar 20MB 硬上限 + 14 天 raw + 180 天 daily。
+- **只诊断不行动**：报告只给“触发实测值 + 旋钮 + 证据样本 + 复核命令”，不自动改记忆、不自动改配置。
+- **口径可复算**：所有分位以固定桶直方图落库再插值（字段带 `_est`）；跨 rollup 边界 raw 与 daily 不双计；回放数据（`replay/fixture`）不进日汇总。
+- **旧库显式失败**：schema 漂移会得到 `stale obs schema: missing …; delete <path>` 的明确提示并进入只读降级，不会静默丢事件或报 `IndexError`。
+
+---
+
+## 6. 测试
+
+```bash
+python3 -m pytest tests -q          # 249 passed（jieba 分支 + bigram 分支；fresh clone: 247 passed, 2 skipped）
+python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒烟
+```
+
+需要 Python **3.11+**（使用 `datetime.UTC`/`dataclass(slots=True)`）；`pytest` 和 `jieba` 可选（有则跑 jieba 分支与完整用例，无则 bigram 兜底）。部分 `tests/e2e/*` 宿主链路测试需要本机有 Hermes Agent 源码树，缺失时自动跳过。
+
+---
+
+## 7. 已知边界
+
+- 单人、单机、本地 SQLite；并发安全限于单进程多线程（`ObsStore` 全部入口 `RLock`），不是分布式存储。
+- 代理信号（`lexical_reuse` / `searched_again`）是**启发式代理**，不是“模型真的用了这条记忆”的因果判断；死记忆/冗余记忆只给候选清单。
+- `why-memory` / `why-query` 逐事件回放只在 raw 窗口（14 天）内可用；更早只能看 `obs_daily` 汇总。
+- `query_terms` 只作粗量纲（去重 token 数，未做 fuzzy 展开），不与 coverage 分母比较。
+- 极少数情况下 WAL 自动 checkpoint 会让单次观测写入偶发到几十毫秒（在锁外、可接受）；报告不承诺 p99。
+- 事件层的 `channel` 目前恒为 `'recall'`：记忆工具（`memory_search`）的主动查询暂不产生 `recall_event` 行，rollup 只统计 `channel='recall'`。
+- 事件级 `candidates` 是 admit 前口径（各层 `kept` 之和），`tiers_json[].candidates` 是各层 search 在 `limit` 内的原始命中数——同名不同含义；`tiers_json[].budget_cut` 在 admit 循环内计数。
+- 折叠重组（C2）：`on_pre_compress` 只产 carry text（`## ledger carry (pre-compression)`，最多 20 条已锚定 active 行，模板 `{carrier_line} (ledger:{memory_id} v{version})`），不再重注入、不清台账；失效与可重注入资格在折叠后下一次 `sync_turn(messages=…)`（transcript 里必须带 `_compressed_summary` 消息）结算：carrier 已从存活 transcript 消失的条目标 `released_at`（行保留、可重注入）并计 `carried_n`/`gone_n`，unbound 行只在非摘要消息里按 `carrier_line` 补绑（多条命中取最新），找不到则释放。已释放行不再计入“本 session 已注入”。
+- 会话轮换（压缩后新 session）：`on_session_switch(reason="compression")` 只把 active 的注入台账行搬到新 session（`recall_event.session_id` 不跟着搬，已释放行留在旧 session 作历史）；因此全窗口 join 对账只在同一 `session_id` 内成立，跨轮换的会话按 `memory_id` 对。轮换后迁移来的行按上述折叠语义结算，允许重新注入。
+- carrier 对账观测入口只有 `memory_stats["carrier"]`：`alive_n/carried_n/gone_n/unbound_n/carried_unknown_n/released_n` 是进程/会话内累计，随会话轮换或进程重启归零；`ledger_active_n` 是主库实时在册数。它不进 obs CLI（`health`/`advice` 读 sidecar 的 14 天窗口，口径不含主库台账状态）。
+- `injection_ledger` 的 `carrier_line`/`released_at` 是增量列；旧库首次打开时惰性 `ALTER`，旧行 `released_at IS NULL`（active）、`carrier_line` NULL（无字节可判，按 gone 计 `carried_unknown_n`）。已在加 CHECK 之前迁移过的旧 sidecar 的 `channel` 列没有 CHECK 约束，非法值靠写入侧保证。
+- prefetch 入口清洗（`core/query_clean.py`，纯函数、确定性、幂等）只在 `adapter/provider.py` 的 `queue_prefetch`/`prefetch` 生效：换行归一 → 去围栏代码块（`code_block`，只有代码时回退不删）→ 多角色 transcript 取末轮 user 块（`last_user`，只识别围栏外的角色头）→ 空白整理 → 超 800 字取头 400 + 尾 399 带词边界回退（`truncated`）；单遍结果不是不动点（截断接缝把中段 `User:`/围栏标记顶到行首、或外围空白剥掉后露出 4 空格缩进的角色头）时循环至固定点（每步变化都严格变短，终止性由长度递减保证，无魔法轮数上限；flags 跨轮累积，描述相对原始输入的变化），保证 `clean(clean(x).text).text == clean(x).text`。`core` 的 `search/tiered_search` 与 `memory_search` 工具**不做隐式清洗**（金标对原始输入逐位一致）。判断清洗是否生效看 `query_used_len` 分布与 `query_used_flags`；R3 仍按 raw 的 `query_len/query_lines` 判定，**不改 Q4 规则 v1**。清洗后的 used query 同时是 prefetch 缓存键、`hit_window` 取词与 `last_recall.query` 的来源。
+- 首查等待预算（P2）：`prepare()` 在取 `_search_lock` 之前、两把锁之外等待后台预热/全量重建，预算独立为 `LEDGER_WARM_WAIT_MS`（默认 7000ms，宿主 8s join 内）；等待不是搜索工作量，不计入 `deadline_ms`。`_plan_sync()` 只做增量/干净判定：干净或增量（毫秒级）不等待；需要全量重建（首次加载、物理删除、token branch 切换）时起后台单飞预热线程并只等不建；预算耗尽才降级（全零 `TierTrace` + `deadline_hit=1` + `corpus_missing=()`，`cold_start=1` 由 provider 按"进程内首查"置位）。`memory_search` 工具的等待预算取自身 `_tool_deadline_ms`。
+- 内部截止时间（`tiered_search(deadline_ms=…)`，默认 4000ms）**从各层索引就绪之后起算**：先解析/建好本次要用的层索引（耗时计入 `build_ms` 与 duration，不计入 deadline），再开始计时；只在**每层开始前**检查：`deadline_hit=1` 的唯一条件是“某一层开始前已超时、因而跳过该层（至少一层未执行）”，此时剩余层补零值 `TierTrace`（`kept<=candidates`、`candidates==sum(kept)` 恒等式保持）。四层全部跑完即使总耗时超过预算也不算命中。截止时间不中断已在运行的层（不保证单层上界），`corpus_missing` 与 `deadline_hit` 无联动、总是正常计算返回（唯一例外：后台预热在预算内没完成、全局索引尚未就绪时返回降级空结果且 `corpus_missing=()`）。`outcome` 定义不变（异常→`error`、无注入→`empty`、否则 `ok`）；`deadline_hit`/`build_ms` 落增量列（旧行 `0` = 未观察）；`memory_search` 工具走自己的宽松截止时间（默认 2000ms，见 §4.3）。第一版只进 raw 事件列，不进 `obs_daily`、`health` 文本输出与 Q4 规则。
+- 索引增量维护快路径（P1-cheap）：行级快照不再携带 `tokens` blob（`_meta_rows` 只读 id/kind/tags/token_branch/superseded_by/version；tokens 仅对实际变化的行经 `_fetch_tokens` 分块按 id 取）；`_plan_sync()` 用单条聚合 SQL 探测（`COUNT(*)` + 分支不符行数，5k 行约 15ms）代替整表 meta 扫描，`_sync_index` 每次同步只读一次轻量 meta；外部实例写入后首查 prepare 从 ~100ms 降到 ~15ms 量级（实测 4k 副本：plan 32ms→ 热缓存 15ms、外部写后 tiered 总计 ~95ms、clean 10.9ms）。
+- 索引维护与后台预热：任意 `memories` 写入后不重建全量——用 vendor `add_document`/`set_document` 增量维护全局索引（`self._index`，global 层直接复用它，不再建第二份）与各 scope 缓存；单行快照（`id/kind/tags/superseded_by/version/tokens/token_branch`，存内存、不建新表）与 `PRAGMA data_version` 做 diff，`_invalidate` 是唯一失效/增量入口；物理删除（vendor 无 remove）、token branch 切换或首次加载才走全量兜底，且只丢弃受影响的 scope 缓存（不整表清空）。`provider.initialize` 起 daemon 单飞预热线程（`store.start_prewarm`；**调用方契约**：必须把本次 `tiered_search` 会用到的全部 scope 传进预热，provider 已传 session/project/profile；未预热的 scope 首次检索仍会在请求线程懒建，列为 P2 backlog；快照按 `SNAPSHOT_CHUNK=400` 行分块读、块间放 `_conn_lock`，安装前用 `data_version`/`_write_gen` 校验快照未被写穿；GIL 让出在构建/分词/候选循环内按“计数 或 距上次让出 ≥10ms”触发；GC 只在本次 build 内暂停：`gc.collect() → gc.disable() → finally 只 gc.enable()(若原先启用，不做装后全量 collect，避免首查尾部 150–270ms gen2 停顿)`，**禁止 `gc.freeze()`**；构建期不持锁，完成后在锁内原子安装并把此前已缓存的 scope 索引一并重建，期间 DB 有写入则丢弃重试）。**任何全量重建（物理删除、token branch 切换、首次加载）都只在后台单飞预热线程分片执行**，请求线程只经 `prepare()` 在锁外等待 `WARM_WAIT_MS` 或降级，不在请求线程做全量重建（删除后立即 prefetch：`build_ms≈0`，总时长=后台构建时长，期间心跳间隔 <1s）。增量结果与 fresh 全建逐位一致（`tests/test_index_maintenance.py` 随机 add/supersede/delete 差分）。约定：`tx()` 提交不再清索引，但**修改 `memories` 的写路径必须显式 `mark_dirty()`**（置 dirty + 递增 write_gen；遗漏 = 静默陈旧索引）。
+- 维护约定（索引缓存）：`tx()` 提交**不再**兜底清空 BM25 索引/作用域缓存（`claim_injections`/`record_injections`/release/`set_watermark` 等台账写每轮多次提交，清缓存会让下一次检索重付全量建索引）；因此**凡是修改 `memories` 表且影响检索文本/标签/一致性（supersede、delete、restore、access_count/weight 等）的写路径必须显式调用 `mark_dirty()`**，新增写路径漏调 = 静默使用陈旧索引。`store.add`/`batch`/rollback 与 `core/lifecycle.py` 各写路径已覆盖（守卫：`test_memory_writes_update_index_incrementally_and_delete_rebuilds`、`test_incremental_matches_fresh_rebuild_bit_for_bit`）。
+- GIL 分片让出（P2）：`_yield_gil()`（`time.sleep(0)`）只出现在循环边界——单 scope 候选循环每 64 条或距上次 ≥10ms、`_tiered_search_run` 每层开始前、预热分词每 8 行或 ≥10ms、预热建索引每 `PREWARM_CHUNK=8` 条或 ≥10ms；**不改变任何打分/排序/去重/截断逻辑**（9 条金标与增量差分逐位一致）；`deadline_ms` 是墙钟，让出时间计入即可，超时仍走"已收集部分结果"路径。仍不可中断的是 vendor `index.search(query, top_k)` 单次调用（vendor 冻结，不改）。
+- 双锁（P1-2）：`LedgerStore` 用 `_conn_lock`（sqlite 连接 + 写侧状态：`_dirty`/`_write_gen`）与 `_search_lock`（`_ensure_index`/增量与全量重建/候选循环/coverage/`corpus_missing`/索引快照安装）两把锁，锁序只允许 `_search_lock → _conn_lock`；写路径（`add`/supersede/rollback/prune/`claim_injections`/`record_injections`/`set_watermark`…）只拿 `_conn_lock`，长搜索评分阶段不持 `_conn_lock`（一次 `add` 从 658ms 降到 ≤50ms 量级）；并发搜索仍由 `_search_lock` 串行；搜索取定快照后与后续写入隔离（读快照语义，看不到刚提交的行）。
+- 主库 `ledger.db` 与 `ledger_obs.db` 都是 `journal_mode=WAL` + `synchronous=NORMAL`：断电最多丢最近一批提交、不损一致性；台账侧后果是同一条记忆可能重复注入一次，下一轮自愈。
+
+**旧观测库（`ledger_obs.db`）的兼容承诺**（已有 sidecar 的人升级后按这几条兑现）：
+
+- `cold_start`：进程内第一次检索（建索引那一次）标 `cold_start=1`，只进 `cold_start.n/max`，不进时延直方图与 R7；该列出现之前写入的旧行默认 `cold_start=0`，语义是“未知，按 warm 处理”，不追溯修正。
+- 时延直方图 `dur` 固定 17 桶，边界 `1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 60000, 120000`（ms），末桶开口（`p95_est` 取下沿并标 `p95_ms_open=true`）；`obs_daily` 一旦落库，桶边界不再改动（动它就要迁 180 天日汇总）。
+- 结构变更分两类：**增量列**（可空或常量 `DEFAULT`）必须登记在 `core/obs/store.py` 的 `ADDITIVE_COLUMNS` 白名单，打开旧库时幂等 `ALTER TABLE ADD COLUMN` 补齐，`schema_version` 不变（仍为 1）；改名 / 改类型 / 改约束 / 删列 / 改语义属**语义变更**，必须升 `schema_version`。
+- 遇到未知的更高 `schema_version` 的 sidecar：只读降级（不写、不迁移）；缺必需列且不在白名单：明确报 `stale obs schema: missing …; delete <path>`，不静默丢事件。
+- 加列迁移只补列、不改已有行：旧行的取值与统计口径保持不变。
+- 投递段两列 `delivered_at TEXT`（NULL = 未投递/未观察）、`channel TEXT NOT NULL DEFAULT 'recall'` 同属增量列；`obs_meta.delivery_epoch_id` 在首次建库或升级后首次打开时写一次（旧行 `id <= epoch` 视为投递状态未观察），之后不再刷新。
+- 服务化骨架（协议 v0，2026-12-27）：新增 `service/`（`python -m service --port 0 --state-dir <dir>`）——loopback HTTP/1.1、`service.json` 原子写入（protocol/pid/port/token/started_at/server_version）、`GET /v1/health` 免鉴权、其余 `POST /v1/<method>` 需 `Authorization: Bearer <token>`、仅接受 loopback 来源、body ≤1MB、写类方法按 `(instance,id)` 幂等（TTL 10min / LRU 1024）；方法表 = 协议 v0 的 13 个（`instance.initialize/shutdown`、`prefetch`、`queue_prefetch`、`sync_turn`、`session.switch/end/pre_compress`、`memory.write`、`anchor.carrier`、`turn.start`、`tool.call`、`tools.list`）。`adapter/service_client.py` 为 stdlib 薄客户端（线程本地长连接、失败重读 `service.json` 重试一次、`call_degraded`）；`adapter/service_provider.py` 为 `LEDGER_TRANSPORT=service` 时的薄 provider（prefetch 失败→`""`、tool 失败→`{"error": ...}` 字符串、hooks/sync no-op、业务 400→`{"error": message}`）；`plugin/ledger/__init__.py` 按 `LEDGER_TRANSPORT`（默认 `inproc`）选择 provider；`plugin/install.py` 打包 `service/`。已知限制：Windows 硬杀进程不会清理 `service.json`（客户端对失效文件按服务不可用降级），优雅停止/热重启命令属下一批。
+- 单 scope 工具结果补齐 additive 键 `build_ms`（`SearchResult.build_ms`，与 `deadline_hit` 并列；`memory_search` 两条路径返回 `build_ms`）。
+- 入口校验（V1 批次 + #3b，2026-12-27）：`memory_search`/`memory_add` 的 `tags` 上限 **1024**（单 tag 仍 ≤128 字）；**新 `tags/kinds` 组合的 scope BM25 不再在请求线程同步构建**——`tiered_search`/`search` 经 `prepare(scopes=…)` 把所需 scope 并入后台单飞预热（`_warm_scope_keys` 并集；worker 用内存快照分片构建、让 GIL、GC 作用域暂停、安装前 gen/dv 校验），请求线程只在锁外等待 `WARM_WAIT_MS`（`memory_search` 用自身工具预算），超时降级返回空/已得部分并置 `deadline_hit=1`，请求路径 `build_ms=0`；增量 delta 也由 worker 应用；prefetch/queue_prefetch 原始 query 超 `MAX_RAW_QUERY_CHARS=65536` 先截尾并置 `query_used_flags` 末位 `raw_truncated`（不改前三 flag 相对顺序）；`memory_search` 工具参数：args JSON ≤256KB（超限返回 error 字符串）、`tags` ≤1024×128 字、`kind` ≤32、id ≤128；`memory_add` tags 同上限；`sync_turn` 改为截断+warning（user/assistant 各 ≤100k、`messages` 取最后 200 条且 ≤200k 字、turn 文本 ≤100k，不再整条丢弃）；`on_memory_write` content/previous ≤100k 截断+warning；`memory_duplicates` 结果分组 ≤200 并返回 `count/returned/truncated`；`memory_decay` `factor∈(0,1]`/`floor∈[0,1)`/`max_fraction∈(0,1]` 越界回退/clamp + `config_warning`；`anchor_carrier` ids ≤1000 且每 id ≤128、carrier ≤128；`_scope_cache` 加 LRU（`MAX_SCOPE_CACHE=16`，最旧淘汰）。
+- obs 归因列 `phase_json TEXT NOT NULL DEFAULT ''`（additive，schema_version 仍 1）：冻结 6 键 `prepare_ms/lock_wait_ms/tiers_ms/other_ms/sync(clean|incremental|full)/dirty(none|local|external|both)`，`other_ms=duration_ms−build_ms−prepare_ms−lock_wait_ms−tiers_ms`；`tiers_json` 单行 ≤8KB（超限从尾部裁 `matched_ids`）。
+- 清洗与截止时间四列 `query_used_trim TEXT NOT NULL DEFAULT ''`、`query_used_len INTEGER NOT NULL DEFAULT 0`、`query_used_flags TEXT NOT NULL DEFAULT ''`、`deadline_hit INTEGER NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1）；旧行读作 `''/0/''/0`（等价于 `query_trim`/`query_len`、未观察），旧 CLI 按列名读取不受新列影响。
+- 索引构建耗时列 `build_ms REAL NOT NULL DEFAULT 0` 同属增量列（`schema_version` 仍为 1），旧行读作 `0`（未记录）。
+
+---
+
+## 8. 归属
+
+见 [`NOTICE`](NOTICE)：`vendor/brain4agent/` 为 Apache-2.0 的逐字节第三方副本；其余代码为本项目原创。
