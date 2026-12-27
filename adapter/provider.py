@@ -95,18 +95,19 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _window_terms(query: str) -> list[str]:
-    """Query-side tokens for the display window (same tokenizer as retrieval)."""
+def _window_terms(query: str, branch: str | None = None) -> list[str]:
+    """Query-side tokens for the display window (explicit branch, never the
+    interpreter default: jieba presence must not silently switch vocabularies)."""
     try:
         from core import retrieval
 
-        _index_fn, query_fn = retrieval.tokenizers()
+        _index_fn, query_fn = retrieval.tokenizers(branch)
         return [t for t in query_fn(query or "") if t and t.strip()]
     except Exception:
         return []
 
 
-def hit_window(text: str, query: str, limit: int = MAX_ITEM_CHARS) -> str:
+def hit_window(text: str, query: str, limit: int = MAX_ITEM_CHARS, *, branch: str | None = None) -> str:
     """Display snippet: the ``limit``-char window with the densest query hits (D2).
 
     Ruling 30/32 (R3): positions are located **in the original text** with
@@ -126,7 +127,7 @@ def hit_window(text: str, query: str, limit: int = MAX_ITEM_CHARS) -> str:
         return ""
     if len(text) <= limit:
         return text
-    terms = list(dict.fromkeys(t.lower() for t in _window_terms(query) if t and t.strip()))
+    terms = list(dict.fromkeys(t.lower() for t in _window_terms(query, branch) if t and t.strip()))
     positions: set[int] = set()
     for term in terms:
         for hit in re.finditer(re.escape(term), text, re.IGNORECASE):
@@ -1050,7 +1051,10 @@ class LedgerProvider(MemoryProvider):
 
     def _evidence_line(self, ev: Evidence, query: str = "") -> str:
         tier = ev.tier or "global"
-        text = hit_window(ev.content, query)
+        text = hit_window(
+            ev.content, query,
+            branch=getattr(self._store, "branch", None) if self._store is not None else None,
+        )
         return f"- [{tier}] ({ev.kind}) {self._author_label(ev, tier)}{text}"
 
     def _assemble(
