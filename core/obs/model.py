@@ -73,6 +73,7 @@ THRESHOLDS: dict[str, float] = {
     "r6_dedup_empty_note": 0.30,  # E6: note when dedup_empty_n / events >= this
     "r8_dead_min": 30,
     "r8_dead_ratio": 0.20,
+    "r8_grace_days": 3,  # v2.3: rows younger than this are never dead candidates
     "r9_injected_min": 5,
     "r9_redundant_min": 10,
     "low_coverage_flag": 0.40,
@@ -601,6 +602,64 @@ def is_template_shape(query_lines: int, query_trim: str) -> bool:
     if int(query_lines or 0) >= need:
         return True
     return len([ln for ln in (query_trim or "").splitlines() if ln.strip()]) >= need
+
+
+# -- obs rules v2.3: R3 grouping + R8 dead-memory eligibility --------------- #
+# Frozen order, mirrors core.query_clean.QUERY_USED_FLAG_ORDER (a unit test pins
+# the two tuples equal). A flag here means the query text actually searched
+# differs from the raw user query in a *semantic* way (last user turn kept, code
+# block stripped, truncation) -- whitespace-only tidy sets no flag.
+USED_FLAG_ORDER = (FLAG_LAST_USER, FLAG_CODE_BLOCK, FLAG_TRUNCATED, FLAG_RAW_TRUNCATED) = (
+    "last_user", "code_block", "truncated", "raw_truncated",
+)
+_KNOWN_USED_FLAGS = frozenset(USED_FLAG_ORDER)
+
+
+def used_flags(event: Any) -> frozenset[str]:
+    """Parse ``query_used_flags`` (CSV) into a flag set; unknown values ignored.
+
+    The single parser for R3 cleaned/legacy decisions and the cleaned INFO flag
+    distribution -- never split the string inline elsewhere.
+    """
+    raw = getattr(event, "query_used_flags", "") or ""
+    return frozenset(f.strip() for f in raw.split(",") if f.strip() in _KNOWN_USED_FLAGS)
+
+
+def is_long_or_multiline(event: Any) -> bool:
+    """R3 population predicate: long query OR template-shaped (multiline)."""
+    return (
+        int(getattr(event, "query_len", 0) or 0) > THRESHOLDS["long_query_chars"]
+        or is_template_shape(event.query_lines, event.query_trim)
+    )
+
+
+def r3_bucket(event: Any) -> str:
+    """R3 classification of one event: ``cleaned`` / ``legacy`` / ``eligible`` / ``other``.
+
+    * ``other``    -- not long and not multiline (never part of R3);
+    * ``cleaned``  -- carries a semantic used flag -> cleaned INFO group, out of the R3 rate;
+    * ``legacy``   -- old row (``query_len > 0 and query_used_len <= 0 and no flags``)
+      -> neither cleaned nor in the R3 rate, counted as ``legacy_events``;
+    * ``eligible`` -- the R3 rate numerator/denominator population.
+    """
+    if not is_long_or_multiline(event):
+        return "other"
+    if used_flags(event):
+        return "cleaned"
+    if int(getattr(event, "query_len", 0) or 0) > 0 and int(getattr(event, "query_used_len", 0) or 0) <= 0:
+        return "legacy"
+    return "eligible"
+
+
+def r3_low_cov(event: Any) -> bool:
+    """R3 low-coverage predicate (unchanged): zero hits or coverage below the flag edge."""
+    return bool(
+        int(getattr(event, "count", 0) or 0) == 0
+        or (
+            event.coverage_max is not None
+            and event.coverage_max < THRESHOLDS["low_coverage_flag"]
+        )
+    )
 
 
 def window_bounds(now: datetime, window: str) -> tuple[str, str, float]:
