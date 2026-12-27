@@ -259,6 +259,26 @@ def run(db_src, strict_2x=False):
     res["info"]["single_vendor_call_1x_ms"] = v1
     bench("bench:single_vendor_call_1x", f"{v1} ms (V5 trigger >{V5_VENDOR_TRIGGER_MS})",
           target_ok=v1 <= V5_VENDOR_TRIGGER_MS)
+
+    # INFO bench (batch4 contract 1): long-doc overlay publish cost. Per-publish
+    # work is O(|touched|) on the layer chain, not O(overlay size); recorded only,
+    # no hard gate. 100 x 8k raw_turn writes first, then 10 timed single adds.
+    long_text = (BASE * 100)[:8000]
+    long_tags = [f"session:{sid}", f"project:{proj}", "profile:default"]
+    for i in range(100):
+        s.add(kind="raw_turn", tags=long_tags, text=long_text, source="turn", session_id=sid)
+    pub_ms = []
+    for i in range(10):
+        t0 = time.perf_counter()
+        s.add(kind="raw_turn", tags=long_tags, text=long_text, source="turn", session_id=sid)
+        pub_ms.append(round((time.perf_counter() - t0) * 1000, 1))
+    res["info"]["overlay_long_add_publish_ms"] = {
+        "adds": pub_ms, "p50": pct(pub_ms, 0.5), "p95": pct(pub_ms, 0.95), "max": max(pub_ms),
+        "warm_overlay_writes": 100,
+    }
+    bench("bench:overlay_long_add_publish",
+          f"p50 {pct(pub_ms, 0.5)} p95 {pct(pub_ms, 0.95)} max {max(pub_ms)} ms over 10 x 8k raw_turn adds "
+          f"(after 100 warm-up writes; per-add includes tokenize+insert+publish)")
     s.close()
 
     # ---------------- 2x: benchmark (recorded; targets tracked) ------------
