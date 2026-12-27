@@ -801,8 +801,9 @@ class LedgerProvider(MemoryProvider):
             return
         with self._obs_df_lock:
             try:
+                branch = getattr(store, "branch", None)
                 rows = store.live_rows()
-                df = _obs_api.build_df(m.text for m in rows)
+                df = _obs_api.build_df_from_store(store, branch=branch)
                 self._obs_df = df
                 self._obs_df_rows = len(rows)
             except Exception:  # cache miss -> no proxy signals, never a failed turn
@@ -919,7 +920,8 @@ class LedgerProvider(MemoryProvider):
                 try:
                     items = {
                         ev.memory_id: _obs_api.rare_terms(
-                            ev.content or "", self._obs_df, _obs_api.RARE_TERMS_PER_MEMORY
+                            ev.content or "", self._obs_df, _obs_api.RARE_TERMS_PER_MEMORY,
+                            branch=getattr(self._store, "branch", None),
                         )
                         for ev in selected[:30]
                     }

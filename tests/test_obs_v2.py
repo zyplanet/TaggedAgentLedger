@@ -489,17 +489,17 @@ def test_obs_df_build_waits_for_index_prewarm(tmp_path, monkeypatch):
         seed.add(kind="fact", tags=["project:alpha"], text=f"部署 脚本 日志 超时 预热门控 第 {i} 条")
     seed.close()
     monkeypatch.setattr(LedgerProvider, "OBS_DF_SYNC_ROWS", 0)
-    orig = obs_api.build_df
+    orig = obs_api.build_df_from_store
     seen = {"df_started": False}
 
-    def spy_df(texts):
+    def spy_df(store, **kw):
         # must be called only after ledger-index-prewarm finished
         st = getattr(p, "_store", None)
         assert st is not None and st.wait_warm(timeout=0) is True, "df started before prewarm finished"
         seen["df_started"] = True
-        return orig(texts)
+        return orig(store, **kw)
 
-    monkeypatch.setattr(obs_api, "build_df", spy_df)
+    monkeypatch.setattr(obs_api, "build_df_from_store", spy_df)
     p = _init(LedgerProvider())
     try:
         end = __import__("time").time() + 10
@@ -532,3 +532,22 @@ def test_immediate_prefetch_after_initialize_is_not_degraded(tmp_path, monkeypat
         assert any(int(t.get("candidates", 0)) > 0 for t in tiers), tiers
     finally:
         p.shutdown()
+
+
+
+def test_df_from_store_equals_full_build_df_with_branch(tmp_path):
+    from core.obs import api as obs_api
+    from core.store import LedgerStore
+
+    st = LedgerStore(tmp_path / "dfeq.db", force_branch="bigram")
+    try:
+        for i in range(25):
+            st.add(kind="fact", tags=["project:alpha"],
+                   text=f"部署 脚本 日志 超时报警 gateway timeout 第 {i} 条 Gateway")
+        a = obs_api.build_df_from_store(st, branch="bigram")
+        b = obs_api.build_df((m.text for m in st.live_rows()), branch="bigram")
+        assert a == b, "reused-tokens df must equal full build_df key-by-key"
+        assert st.branch == "bigram"
+        assert obs_api._doc_tokens("部署 Gateway 部署", "bigram") == obs_api._doc_tokens("部署 Gateway 部署", "bigram")
+    finally:
+        st.close()
