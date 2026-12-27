@@ -253,7 +253,7 @@ def test_reader_writer_stress_no_torn_state_or_mixed_epochs(tmp_path):
             for i in range(160):
                 A.add(kind="fact", tags=["project:p"], text=f"压力 并发 测试 初始 行 {i}")
         _warm(A)
-        captured: list[tuple[IndexState, list[str]]] = []
+        captured: list[tuple[int, IndexState, list[str]]] = []
         errors: list[BaseException] = []
         stop = threading.Event()
         orig_sr = B._search_run
@@ -262,7 +262,7 @@ def test_reader_writer_stress_no_torn_state_or_mixed_epochs(tmp_path):
             st = getattr(B._tls, "read_state", None)
             res = orig_sr(*args, **kwargs)
             if st is not None:
-                captured.append((st, [e.memory_id for e in res.evidence]))
+                captured.append((threading.get_ident(), st, [e.memory_id for e in res.evidence]))
             return res
 
         B._search_run = spy  # type: ignore[method-assign]
@@ -313,10 +313,14 @@ def test_reader_writer_stress_no_torn_state_or_mixed_epochs(tmp_path):
         B._search_run = orig_sr  # type: ignore[method-assign]
         assert not errors, errors[:3]
         assert captured, "reader produced no samples"
-        epochs = [st.epoch for st, _ids in captured]
-        assert epochs == sorted(epochs)  # published epochs never go backwards
+        by_thread: dict[int, list[int]] = {}
+        for tid, st, _ids in captured:
+            by_thread.setdefault(tid, []).append(st.epoch)
+        for tid, eps in by_thread.items():
+            assert eps == sorted(eps), f"thread {tid}: published epochs went backwards"
+        epochs = [st.epoch for _tid, st, _ids in captured]
         nonempty = 0
-        for st, ids in captured:
+        for _tid, st, ids in captured:
             assert isinstance(st, IndexState)
             for mid in ids:
                 # every returned evidence id belongs to the ONE captured
@@ -325,7 +329,7 @@ def test_reader_writer_stress_no_torn_state_or_mixed_epochs(tmp_path):
             if ids:
                 nonempty += 1
         assert nonempty > 0
-        assert epochs[-1] >= epochs[0]
+        assert max(epochs) >= min(epochs)
     finally:
         A.close()
         B.close()
@@ -356,5 +360,126 @@ def test_external_contract_phase_and_obs_columns_unchanged(tmp_path):
         assert set(r.phase) == set(obs_model.PHASE_KEYS)
         assert r.deadline_hit is False
         assert r.evidence
+    finally:
+        st.close()
+
+def test_tiered_search_one_call_one_frozen_state(tmp_path):
+    """batch3c: one tiered_search binds ONE IndexState at entry; a concurrent
+    publish from another store mid-call must not tear the four tier views."""
+    db = tmp_path / "onecall.db"
+    A = LedgerStore(db, force_branch="bigram")
+    B = LedgerStore(db, force_branch="bigram")
+    try:
+        with A.batch():
+            for i in range(40):
+                A.add(
+                    kind="fact",
+                    tags=["session:s1", "project:p", "profile:dev"],
+                    text=f"部署 脚本 日志 冻结 快照 行 {i}",
+                )
+        A.start_prewarm(scopes=[(["session:s1"], None), (["project:p"], None), (["profile:dev"], None)])
+        assert A.wait_warm(timeout=20)
+        r0 = A.tiered_search(
+            "部署 脚本 日志", session_id="s1", project="p", profile="dev",
+            deadline_ms=0, entry_budget_ms=0,
+        )
+        assert r0.evidence
+        old_state = A._entry.current
+        old_ids = set(old_state.rows)
+        new_ids: list[str] = []
+
+        orig_run = A._search_run
+        fired = {"n": 0}
+
+        def spy(*args, **kwargs):
+            fired["n"] += 1
+            if fired["n"] == 1:
+                m = B.add(
+                    kind="fact",
+                    tags=["session:s1", "project:p", "profile:dev"],
+                    text="量子香蕉 新 纪元 部署 脚本 日志",
+                )
+                new_ids.append(m.id)
+            return orig_run(*args, **kwargs)
+
+        A._search_run = spy  # type: ignore[method-assign]
+        try:
+            res = A.tiered_search(
+                "部署 脚本 日志", session_id="s1", project="p", profile="dev",
+                deadline_ms=0, entry_budget_ms=0,
+            )
+        finally:
+            A._search_run = orig_run  # type: ignore[method-assign]
+        assert new_ids and new_ids[0] not in old_ids
+        assert A._entry.current.epoch > old_state.epoch  # the publish happened
+        assert res.evidence
+        matched_all: list[str] = []
+        for trace in res.tiers:
+            matched_all.extend(trace.matched_ids)
+            for mid in trace.matched_ids:
+                assert mid in old_ids
+                assert mid != new_ids[0]
+        assert matched_all, "all four tiers should have matched ids for the fixture"
+        for ev in res.evidence:
+            assert ev.memory_id in old_ids
+            assert ev.memory_id != new_ids[0]
+    finally:
+        A.close()
+        B.close()
+
+
+def test_concurrent_vendor_search_equals_serial(tmp_path):
+    """batch3c: shared immutable BM25 is safe for concurrent readers: 8
+    threads x index.search(top_k=1500) equal the serial result bit-for-bit."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    db = tmp_path / "conc_read.db"
+    st = LedgerStore(db, force_branch="bigram")
+    try:
+        with st.batch():
+            for i in range(240):
+                st.add(kind="fact", tags=["project:p"], text=f"并发 读取 共享 索引 行 {i} 日志")
+        _warm(st)
+        state = st._entry.current
+        assert isinstance(state, IndexState)
+        index = state.index
+        query = "并发 读取 共享 索引 日志"
+        serial = index.search(query, top_k=1500)
+        assert serial
+
+        def one_run(_i: int):
+            out = index.search(query, top_k=1500)
+            assert out == serial
+            return len(out)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            counts = list(pool.map(one_run, range(8 * 3)))
+        assert counts and all(c == len(serial) for c in counts)
+    finally:
+        st.close()
+
+
+def test_no_published_state_is_the_only_zero_evidence_case(tmp_path, monkeypatch):
+    """batch3c: with entry.current is None (never published) even a ready
+    prepare cannot score -> zero evidence; only state absence yields empty."""
+    from core.store import PrepareOutcome
+
+    db = tmp_path / "nostate.db"
+    st = LedgerStore(db, force_branch="bigram")
+    try:
+        assert st._entry.current is None
+
+        def ready_prepare(warm_wait_ms=None, scopes=(), *, entry_deadline=None, detail=False):
+            return PrepareOutcome(True, frozenset(), (), False, 0.0)
+
+        monkeypatch.setattr(st, "prepare", ready_prepare)
+        res = st.tiered_search(
+            "部署 脚本", session_id="s1", project="p", profile="dev",
+            deadline_ms=0, entry_budget_ms=0,
+        )
+        assert res.evidence == []
+        assert res.deadline_hit is True and res.warm_ready is False
+        assert res.phase["lock_wait_ms"] == 0.0
+        assert all(t.searched == 0 and t.kept == 0 for t in res.tiers)
     finally:
         st.close()

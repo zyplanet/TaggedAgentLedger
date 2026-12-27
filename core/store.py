@@ -372,22 +372,6 @@ def _locked(method):
     return wrapper
 
 
-def _search_locked(method):
-    """Serialise the search path (index cache + scoring) on the SEARCH lock.
-
-    Lock order is always search -> conn: search methods take the connection
-    lock only inside ``_ensure_index`` / row-fetch helpers and never while
-    scoring candidates. Two searches still serialise on this lock.
-    """
-
-    @wraps(method)
-    def wrapper(self, *args, **kwargs):
-        with self._search_lock:
-            return method(self, *args, **kwargs)
-
-    return wrapper
-
-
 def _yield_gil() -> None:
     """Hand the GIL to waiting threads at a loop boundary (P2).
 
@@ -481,12 +465,10 @@ class LedgerStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._force_branch = force_branch
         self._coverage_boost = coverage_boost
-        # P1-2: two locks. ``_conn_lock`` guards the sqlite connection and the
-        # write-side catalog; ``_search_lock`` guards the search path (index
-        # caches, snapshot install, scoring). Lock order is strictly
-        # search -> conn; write paths never take the search lock.
+        # batch3c: the only shared lock is the per-key ``entry.build_lock``
+        # (publish/refresh); readers score from a frozen IndexState with NO
+        # lock. ``_conn_lock`` only guards this store's sqlite connection.
         self._conn_lock = threading.RLock()
-        self._search_lock = threading.RLock()
         self._lock = self._conn_lock  # backward-compat alias (connection lock)
         self._tx_depth = 0
         self.conn = sqlite3.connect(
@@ -532,6 +514,7 @@ class LedgerStore:
         else:
             self._entry = _index_registry.attach(self.path, self._branch)
         self._synced_epoch = 0
+        self._last_state: IndexState | None = None
         self._dv_seen = self.conn.execute("PRAGMA data_version").fetchone()[0]
 
     # -- connection / transactions ------------------------------------------
@@ -551,12 +534,11 @@ class LedgerStore:
         if self._closed:
             return
         self._closed = True
-        with self._search_lock:
-            with self._conn_lock:
-                try:
-                    self.conn.close()
-                except Exception:
-                    pass
+        with self._conn_lock:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
         entry = self._entry
         if entry is not None:
             _index_registry.release(entry)
@@ -656,6 +638,7 @@ class LedgerStore:
         entry.last_publish_kind = kind
         entry.last_writer = self._writer_token
         self._synced_epoch = epoch
+        self._last_state = state
         return state
 
     def _full_state_from_db(self, new_order, new_meta, build_ms_seed: float = 0.0):
@@ -975,20 +958,20 @@ class LedgerStore:
         """
         entry = self._entry
         entry.write_gen += 1
-        with entry.build_lock:
-            with self._conn_lock:
-                dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-            hint_ok = False
-            if (added or changed or removed) and self._publish_hint_delta(added, changed, removed):
-                hint_ok = True
-            if not hint_ok:
-                with self._conn_lock:
+        # lock order everywhere: connection lock -> entry.build_lock
+        with self._conn_lock:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            with entry.build_lock:
+                hint_ok = False
+                if (added or changed or removed) and self._publish_hint_delta(added, changed, removed):
+                    hint_ok = True
+                if not hint_ok:
                     meta_rows = self._meta_rows()
-                self._publish_from_meta(meta_rows, dv, reason="local")
-            self._store_dirty = False
-            self._synced_epoch = entry.epoch
-            self._pending_sync_kind = "full" if entry.last_publish_kind == "full" else "incremental"
-            self._pending_dirty_kind = "local"
+                    self._publish_from_meta(meta_rows, dv, reason="local")
+                self._store_dirty = False
+                self._synced_epoch = entry.epoch
+                self._pending_sync_kind = "full" if entry.last_publish_kind == "full" else "incremental"
+                self._pending_dirty_kind = "local"
         self._dv_seen = dv
 
     def backup_paths(self) -> list[str]:
@@ -1159,6 +1142,8 @@ class LedgerStore:
 
         ``build_sink`` (list) receives the synchronous build/rebuild ms.
         """
+        if getattr(self._tls, "skip_sync", False):
+            return
         st = self._entry.current
         if st is None or st.index is None:
             self._prewarm_once([])
@@ -1407,15 +1392,6 @@ class LedgerStore:
         result = self._prepare_wait(warm_wait_ms, scopes, entry_deadline=entry_deadline)
         return result if detail else bool(result)
 
-    def _acquire_search_lock(self, timeout: float | None) -> tuple[bool, float]:
-        """Acquire ``_search_lock`` with an optional timeout; returns (ok, wait_ms)."""
-        t0 = time.perf_counter()
-        if timeout is None:
-            ok = self._search_lock.acquire()
-        else:
-            ok = self._search_lock.acquire(timeout=max(0.0, float(timeout)))
-        return bool(ok), (time.perf_counter() - t0) * 1000.0
-
     def _entry_bounds(
         self, started: float, entry_budget_ms: float | None
     ) -> tuple[float | None, float]:
@@ -1426,7 +1402,7 @@ class LedgerStore:
         reserve_ms = min(ENTRY_GLOBAL_RESERVE_MS, budget / 2.0)
         return started + budget / 1000.0, reserve_ms / 1000.0
 
-    def _sync_index(self) -> float:
+    def _sync_index(self, *, lock_held: bool = False) -> float:
         """Adopt/refresh the published IndexState; never mutates a state."""
         entry = self._entry
         with self._conn_lock:
@@ -1438,6 +1414,7 @@ class LedgerStore:
             and dv == self._dv_seen
             and not self._store_dirty
         ):
+            self._last_state = st
             if self._pending_sync_kind is not None:
                 self._last_sync_kind = self._pending_sync_kind
                 self._last_dirty_kind = self._pending_dirty_kind or "none"
@@ -1458,6 +1435,7 @@ class LedgerStore:
             )
             self._synced_epoch = st.epoch
             self._dv_seen = dv
+            self._last_state = st
             self._pending_sync_kind = None
             self._pending_dirty_kind = None
             ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
@@ -1469,7 +1447,7 @@ class LedgerStore:
         with self._conn_lock:
             dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
             meta_rows = self._meta_rows()
-        with entry.build_lock:
+        if lock_held:
             was_local = self._store_dirty
             self._publish_from_meta(meta_rows, dv, reason="local" if was_local else "external")
             self._store_dirty = False
@@ -1480,10 +1458,75 @@ class LedgerStore:
             self._pending_sync_kind = None
             self._pending_dirty_kind = None
             self._synced_epoch = entry.epoch
+            self._last_state = entry.current
+        else:
+            with entry.build_lock:
+                was_local = self._store_dirty
+                self._publish_from_meta(meta_rows, dv, reason="local" if was_local else "external")
+                self._store_dirty = False
+                self._last_dirty_kind = "local" if was_local else "external"
+                self._last_sync_kind = (
+                    "incremental" if entry.last_publish_kind in ("incremental", "overlay") else "full"
+                )
+                self._pending_sync_kind = None
+                self._pending_dirty_kind = None
+                self._synced_epoch = entry.epoch
+                self._last_state = entry.current
         self._dv_seen = dv
         ms = max(0.001, (time.perf_counter() - t0) * 1000.0)
         self._build_ms_carry += ms
         return ms
+
+    def _refresh_read_state(self, entry_deadline, hard_deadline):
+        """Refresh this store's read state, waiting on entry.build_lock.
+
+        Returns (stale_state, lock_wait_ms, zero_evidence):
+          * clean published state: no lock, (None, 0, False);
+          * refresh needed: acquire entry.build_lock with the remaining entry
+            budget (minus the scoring quota), adopt/publish, release;
+          * lock timeout with a previously observed state: use that STALE
+            frozen state (caller forces deadline_hit=1, warm_ready=0);
+          * lock timeout and never observed any state: zero evidence.
+        """
+        entry = self._entry
+        # lock order: conn lock -> entry.build_lock (same as mark_dirty)
+        with self._conn_lock:
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            st = entry.current
+            if st is None:
+                return None, 0.0, True
+            needs_refresh = (
+                st.epoch != self._synced_epoch or dv != self._dv_seen or self._store_dirty
+            )
+            if not needs_refresh:
+                self._last_state = st
+                return None, 0.0, False
+            timeout = 0.0
+            if entry_deadline is not None:
+                hard = hard_deadline if hard_deadline is not None else entry_deadline
+                timeout = max(
+                    0.0, hard - time.perf_counter() - DEGRADED_SCORE_QUOTA_MS / 1000.0
+                )
+            t0 = time.perf_counter()
+            if timeout > 0.0:
+                ok = entry.build_lock.acquire(timeout=timeout)
+            else:
+                ok = entry.build_lock.acquire(blocking=False)
+            wait_ms = (time.perf_counter() - t0) * 1000.0
+            if ok:
+                try:
+                    self._sync_index(lock_held=True)
+                    chosen = entry.current or self._last_state
+                    if chosen is not None:
+                        self._last_state = chosen
+                    return None, wait_ms, chosen is None
+                finally:
+                    entry.build_lock.release()
+            stale = self._last_state or entry.current
+            if stale is None:
+                return None, wait_ms, True
+            self._tls.skip_sync = True
+            return stale, wait_ms, False
 
     def _fetch_rows(self, ids: Sequence[str]) -> dict[str, Memory]:
         out: dict[str, Memory] = {}
@@ -1800,8 +1843,7 @@ class LedgerStore:
         """Start the background single-flight prewarm (global index + scopes)."""
         arg_keys = self._normalize_scope_keys(scopes)
         entry = self._entry
-        with self._search_lock:
-            entry.warm_scope_keys.update(arg_keys)
+        entry.warm_scope_keys.update(arg_keys)
         with self._conn_lock:
             gen = entry.write_gen
 
@@ -1830,8 +1872,15 @@ class LedgerStore:
             entry.warm_threads += 1
             return thread
 
-        with entry.build_lock:
+        # never block the request/prepare thread on build_lock: if another
+        # thread holds it (publish/compaction), skip starting here and let
+        # _prepare_wait's slice loop retry within its budget.
+        if not entry.build_lock.acquire(blocking=False):
+            return
+        try:
             thread = _try_start()
+        finally:
+            entry.build_lock.release()
         if thread is not None:
             thread.start()
 
@@ -1855,21 +1904,18 @@ class LedgerStore:
                 if entry is not None and entry.cancel.is_set():
                     return  # cancelled: never publish a state into a dead entry
                 if not self._prewarm_once(scopes):
-                    continue
-                with self._search_lock:
-                    missing = [k for k in self._warm_scope_keys if k not in self._scope_cache]
+                    break
+                missing = [k for k in self._warm_scope_keys if k not in self._scope_cache]
                 if not missing:
                     break
                 scopes = []
         except Exception:
             pass
         finally:
-            with self._search_lock:
-                entry = self._entry
-                if entry is not None:
-                    entry.warming = False
-                    if entry.warm_done is not None:
-                        entry.warm_done.set()
+            if entry is not None:
+                entry.warming = False
+                if entry.warm_done is not None:
+                    entry.warm_done.set()
 
     def _delta_incremental(self, meta_rows) -> bool:
         """True when snapshot -> meta_rows is an append/changed-only delta."""
@@ -2173,34 +2219,30 @@ class LedgerStore:
         if not outcome.ready(scope_key):
             return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
         late = False
-        if entry_deadline is None:
-            acquired, _lock_wait_ms = self._acquire_search_lock(None)
-        else:
-            remaining = entry_deadline - time.perf_counter()
-            acquired = False
-            _lock_wait_ms = 0.0
-            if remaining > 0.0:
-                acquired, _lock_wait_ms = self._acquire_search_lock(remaining)
-            if not acquired:
-                # Entry budget spent: still score with the ready index inside
-                # the reserve, keeping the scoring quota out of the lock wait.
-                late = True
-                timeout = (
-                    max(0.0, hard_deadline - time.perf_counter() - DEGRADED_SCORE_QUOTA_MS / 1000.0)
-                    if hard_deadline
-                    else 0.0
-                )
-                acquired, _lock_wait_ms = self._acquire_search_lock(timeout)
-        if not acquired:
-            return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
+        nested = getattr(self._tls, "read_state", None) is not None
+        prev_state = getattr(self._tls, "read_state", None)
+        stale_state = None
+        stale = False
+        if not nested:
+            stale_state, _lock_wait_ms, zero = self._refresh_read_state(
+                entry_deadline, hard_deadline
+            )
+            if zero:
+                return SearchResult(query=query, evidence=[], searched=0, deadline_hit=True)
+            stale = stale_state is not None
         depth = getattr(self._tls, "search_depth", 0)
         self._tls.search_depth = depth + 1
-        prev_state = getattr(self._tls, "read_state", None)
+        prev_skip = getattr(self._tls, "skip_sync", False)
+        if prev_state is None:
+            self._tls.read_state = (
+                stale_state if stale_state is not None else self._entry.current
+            )
+        if stale:
+            self._tls.skip_sync = True
         try:
             sync_sink: list[float] = []
-            self._ensure_index(build_sink=sync_sink)
-            if prev_state is None:
-                self._tls.read_state = self._entry.current
+            if not stale:
+                self._ensure_index(build_sink=sync_sink)
             expired = entry_deadline is not None and time.perf_counter() >= entry_deadline
             res = self._search_run(
                 query,
@@ -2209,19 +2251,19 @@ class LedgerStore:
                 limit=limit,
                 include_superseded=include_superseded,
                 deadline_ms=deadline_ms,
-                entry_deadline=hard_deadline if (late or expired) else entry_deadline,
+                entry_deadline=hard_deadline if (late or expired or stale) else entry_deadline,
                 candidate_cap=_candidate_cap,
                 floor_candidates=_floor_candidates,
             )
             if sync_sink and res.build_ms == 0.0:
                 res.build_ms = round(sum(sync_sink), 3)
-            if late or expired:
+            if late or expired or stale:
                 res.deadline_hit = True
             return res
         finally:
+            self._tls.skip_sync = prev_skip
             self._tls.read_state = prev_state
             self._tls.search_depth = depth
-            self._search_lock.release()
 
     def _search_run(
         self,
@@ -2236,7 +2278,7 @@ class LedgerStore:
         candidate_cap: int = 0,
         floor_candidates: int = 0,
     ) -> SearchResult:
-        """Score one scope index (caller holds ``_search_lock``).
+        """Score one scope index (scoring never holds a lock).
 
         ``searched`` counts candidates actually scored (loop visits before a
         deadline break), ``deadline_cut`` counts candidates left unscored by
@@ -2355,7 +2397,6 @@ class LedgerStore:
         result.deadline_cut = max(0, len(raw) - scored) if result.deadline_hit else 0
         return result
 
-    @_search_locked
     def corpus_missing(
         self, query: str, *, terms: Sequence[str] | None = None
     ) -> tuple[str, ...]:
@@ -2553,38 +2594,43 @@ class LedgerStore:
             prepare_ms=prepare_ms, outcome=outcome, hard_deadline=hard_deadline,
         )
         lock_wait_ms = 0.0
-        if entry_deadline is None:
-            acquired, lock_wait_ms = self._acquire_search_lock(None)
-        else:
-            remaining = entry_deadline - time.perf_counter()
-            acquired = False
-            if remaining > 0.0:
-                acquired, lock_wait_ms = self._acquire_search_lock(remaining)
-            if not acquired:
-                # Entry budget spent waiting for the lock: global-only fallback
-                # inside the reserve (hard ceiling entry + reserve).
-                return self._global_only_tiered(lock_wait_ms=lock_wait_ms, **fallback_kwargs)
-        if not acquired:
-            return self._degraded_tiered(
-                query, tiers, budgets, carry_over,
-                started=started, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
-                warm_ready=bool(outcome),
+        nested = getattr(self._tls, "read_state", None) is not None
+        prev_state = getattr(self._tls, "read_state", None)
+        stale_state = None
+        stale = False
+        if not nested:
+            stale_state, lock_wait_ms, zero = self._refresh_read_state(
+                entry_deadline, hard_deadline
             )
+            if zero:
+                return self._degraded_tiered(
+                    query, tiers, budgets, carry_over,
+                    started=started, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
+                    warm_ready=False,
+                )
+            stale = stale_state is not None
         depth = getattr(self._tls, "search_depth", 0)
         self._tls.search_depth = depth + 1
+        prev_skip = getattr(self._tls, "skip_sync", False)
+        if prev_state is None:
+            # one call = one frozen IndexState: nested search() inherits it
+            self._tls.read_state = (
+                stale_state if stale_state is not None else self._entry.current
+            )
+        if stale:
+            self._tls.skip_sync = True
         try:
             expired = entry_deadline is not None and time.perf_counter() >= entry_deadline
             need_hard = bool(
                 late_prepare
                 or expired
+                or stale
                 or (
                     entry_deadline is not None
                     and time.perf_counter() >= entry_deadline - reserve_s
                 )
             )
             if expired:
-                # Lock acquired after entry expiry: score global-only within the
-                # reserve while already holding the lock.
                 result = self._tiered_search_run(
                     query,
                     tiers=tiers,
@@ -2618,82 +2664,14 @@ class LedgerStore:
                     entry_deadline=hard_deadline if need_hard else entry_deadline,
                     degraded_global=need_hard,
                 )
+            if stale:
+                result.deadline_hit = True
+                result.warm_ready = False
         finally:
+            self._tls.skip_sync = prev_skip
+            self._tls.read_state = prev_state
             self._tls.search_depth = depth
-            self._search_lock.release()
         return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms)
-
-    def _global_only_tiered(
-        self,
-        *,
-        query: str,
-        tiers: Sequence[tuple[str, list[str] | None]],
-        budgets: Sequence[int],
-        kinds: Sequence[str] | None,
-        deadline: float,
-        per_tier_limit: int,
-        final_limit: int,
-        carry_over: bool,
-        min_coverage: float,
-        started: float,
-        prepare_ms: float,
-        outcome: PrepareOutcome,
-        hard_deadline: float | None,
-        lock_wait_ms: float,
-    ) -> TieredResult:
-        """Global-only fallback when the entry budget was exhausted but the
-        global index is ready (the zero-evidence case is global-not-ready only).
-
-        Scores just the global tier inside ``hard_deadline`` (= entry deadline +
-        ENTRY_GLOBAL_RESERVE_MS, nominally 7400ms from entry) with a
-        deterministic candidate cap: it unconditionally scores the first
-        ``min(top_k, DEGRADED_GLOBAL_FLOOR_CANDIDATES)`` candidates, only then
-        may the deadline truncate the rest; the keep/slice segment never checks
-        the deadline, so scored candidates survive. Every other tier gets a
-        zero-value ``TierTrace`` with carry-over rollover, ``deadline_hit=1``
-        and ``warm_ready=all_ready``.
-        """
-        timeout = None
-        if hard_deadline is not None:
-            # Lock waiting and the scoring quota are separate: never let the
-            # retry consume the time reserved for scoring.
-            timeout = max(
-                0.0, hard_deadline - time.perf_counter() - DEGRADED_SCORE_QUOTA_MS / 1000.0
-            )
-        acquired, wait_ms = self._acquire_search_lock(timeout)
-        total_lock_wait = lock_wait_ms + wait_ms
-        if not acquired:
-            # Pathological: another search held the lock past the hard ceiling;
-            # nothing can be scored safely. Report the degraded shape.
-            return self._degraded_tiered(
-                query, tiers, budgets, carry_over,
-                started=started, prepare_ms=prepare_ms, lock_wait_ms=total_lock_wait,
-                warm_ready=bool(outcome),
-            )
-        depth = getattr(self._tls, "search_depth", 0)
-        self._tls.search_depth = depth + 1
-        try:
-            result = self._tiered_search_run(
-                query,
-                tiers=tiers,
-                budgets=budgets,
-                kinds=kinds,
-                deadline=deadline,
-                per_tier_limit=per_tier_limit,
-                final_limit=final_limit,
-                carry_over=carry_over,
-                min_coverage=min_coverage,
-                started=started,
-                outcome=outcome,
-                entry_deadline=hard_deadline,
-                ready_scopes=frozenset(),
-                force_deadline_hit=True,
-                degraded_global=True,
-            )
-        finally:
-            self._tls.search_depth = depth
-            self._search_lock.release()
-        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=total_lock_wait)
 
     def _degraded_tiered(
         self,
@@ -2764,7 +2742,7 @@ class LedgerStore:
         force_deadline_hit: bool = False,
         degraded_global: bool = False,
     ) -> TieredResult:
-        """Search phase of ``tiered_search`` (caller holds ``_search_lock``).
+        """Search phase of ``tiered_search`` (scoring never holds a lock).
 
         ``ready_scopes`` defaults to the outcome's ready scopes; the global-only
         fallback passes an empty set so every non-global tier degrades to a
@@ -3407,7 +3385,6 @@ class LedgerStore:
         ).fetchone()
         return row is not None
 
-    @_search_locked
     def resolve_current(self, memory_id: str) -> Memory | None:
         """The unified resolved exit: matched id -> supersede chain -> current row.
 
