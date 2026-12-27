@@ -37,6 +37,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -184,7 +185,67 @@ def _concurrent_add_run(store, q8k, sid, proj, n=20):
             "heartbeat_max_gap_ms": round(max(gaps) * 1000, 1) if gaps else 0.0}
 
 
-def run(db_src, strict_2x=False):
+def _service_mode_probe(work, db_src, sid, proj, q8k):
+    """INFO item (contract 3 §6.10): one service-transport pass on a fresh 1x
+    copy: spawn `python -m service run`, initialize via the thin client, time
+    10 tools.list IPC calls and 3 warm 8k prefetch RPCs. Never blocks the gate:
+    any failure is recorded in the info dict instead of raising."""
+    out: dict = {"ok": False}
+    p = str(work / "gate_svc.db")
+    out["rows"] = _copy_db(db_src, p)
+    state = work / "svc_state"
+    agent_dir = os.environ.get("HERMES_AGENT_DIR") or str(
+        Path(os.environ.get("LOCALAPPDATA", "")) / "hermes" / "hermes-agent"
+    )
+    env = {**os.environ, "HERMES_MEMORY_DB": p}
+    env["PYTHONPATH"] = os.pathsep.join(
+        [x for x in (env.get("PYTHONPATH"), agent_dir) if x]
+    )  # the service process imports agent.memory_provider like the tests do
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "service", "run", "--port", "0", "--state-dir", str(state)],
+        cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        sj = state / "service.json"
+        deadline = time.time() + 30
+        while time.time() < deadline and not sj.is_file():
+            time.sleep(0.05)
+        from adapter.service_client import ServiceClient
+
+        client = ServiceClient(json_path=sj)
+        t0 = time.perf_counter()
+        res = client.call("instance.initialize", params={"session_id": sid, "project": proj, "profile": "default"},
+                          timeout=10.0)
+        inst = str(res.get("instance_id") or "")
+        out["init_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        ipc = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            client.call("tools.list", inst, {}, timeout=5.0)
+            ipc.append(round((time.perf_counter() - t0) * 1000, 2))
+        warm = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            client.call("prefetch", inst, {"query": q8k, "session_id": sid, "budget_ms": 7600}, timeout=7.6)
+            warm.append(round((time.perf_counter() - t0) * 1000, 1))
+        out.update({"ok": True, "ipc_p50_ms": pct(ipc, 0.5), "ipc_p95_ms": pct(ipc, 0.95),
+                    "warm_8k_prefetch_ms": warm})
+        client.call_degraded("instance.shutdown", inst, {}, timeout=2.0)
+    except Exception as exc:  # INFO item only: never fail the gate here
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return out
+
+
+def run(db_src, strict_2x=False, transport="inproc"):
     work = Path(tempfile.mkdtemp(prefix="ledger_release_gate_"))
     res_work = str(work)
     res = {"hard_fail": [], "hard": [], "targets": [], "info": {"workdir": res_work}}
@@ -385,6 +446,10 @@ def run(db_src, strict_2x=False):
           target_ok=(c2["adds"]["median"] <= ADD_MEDIAN_MAX_MS and c2["adds"]["max"] <= ADD_MAX_MAX_MS
                      and c2["heartbeat_max_gap_ms"] <= HEARTBEAT_MAX_MS))
     s2.close()
+    if transport == "service":
+        svc_info = _service_mode_probe(work, db_src, sid, proj, q8k)
+        res["info"]["service_mode"] = svc_info
+        bench("bench:service_mode", json.dumps(svc_info, ensure_ascii=False))
     return res
 
 
@@ -394,11 +459,13 @@ def main():
     ap.add_argument("--db", default=default_db, help="source ledger.db (copied, never written)")
     ap.add_argument("--json", default="", help="write the result JSON here")
     ap.add_argument("--strict-2x", action="store_true", help="also exit-fail on 2x benchmark targets")
+    ap.add_argument("--transport", choices=["inproc", "service"], default="inproc",
+                    help="service = also run one INFO service-transport pass (contract 3 §6.10)")
     a = ap.parse_args()
     if not os.path.exists(a.db):
         print("release_gate: source db not found:", a.db)
         return 2
-    res = run(a.db, strict_2x=a.strict_2x)
+    res = run(a.db, strict_2x=a.strict_2x, transport=a.transport)
     for h in res["hard"]:
         print(("PASS " if h["ok"] else "FAIL ") + h["name"] + "  " + h["detail"])
     for t in res["targets"]:

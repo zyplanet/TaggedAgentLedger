@@ -417,7 +417,8 @@ def test_cli_health_and_maintenance_json(tmp_path, capsys):
 
 
 def test_cron_script_runs_obs_maintenance(tmp_path, monkeypatch):
-    """plugin/ledger/cron/ledger_archive.py: obs maintenance is wired and fail-open."""
+    """batch4 contract 3 §3.1: the cron script is a thin client (no obs/db write
+    path of its own); obs maintenance now runs inside the service process."""
     import importlib.util
     from pathlib import Path
 
@@ -426,23 +427,27 @@ def test_cron_script_runs_obs_maintenance(tmp_path, monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(mod)
+    assert not hasattr(mod, "_obs_maintenance")  # moved to the service process
+    text = script.read_text(encoding="utf-8")
+    assert "ObsStore" not in text and "LedgerStore(" not in text and "sqlite3" not in text
+
+    from service import server as srv
 
     obs_db = tmp_path / "ledger_obs.db"
     store = ObsStore(obs_db)
     _seed_store(store, [_event(BASE - timedelta(days=1), injected=1)])
     store.close()
     monkeypatch.setenv("HERMES_MEMORY_OBS_DB", str(obs_db))
-    note = mod._obs_maintenance(dry_run=False)
-    assert "obs rolled=1" in note
+    note = srv._server_obs_maintenance()
+    assert "obs maintenance ok" in note
     check = ObsStore(obs_db)
     try:
         assert check.daily_row(model.local_day(BASE - timedelta(days=1)))["events"] == 1
         assert check.get_meta("last_cleanup_at")
     finally:
         check.close()
-    assert mod._obs_maintenance(dry_run=True) == "obs skipped (dry_run)"
     monkeypatch.setenv("HERMES_MEMORY_OBS_DB", str(tmp_path / "missing" / "none.db"))
-    assert "obs skipped (no sidecar)" in mod._obs_maintenance(dry_run=False)
+    assert "obs" in srv._server_obs_maintenance()
 
 
 def test_obs_df_never_blocks_initialize_on_large_store(tmp_path, monkeypatch):
