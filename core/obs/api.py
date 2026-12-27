@@ -22,38 +22,78 @@ RARE_REUSE_MIN = 2
 MAX_BATCH_CACHE = 64
 DF_REFRESH_SYNC_TURNS = 200
 DF_REFRESH_ROW_DELTA = 0.10
+DF_BUILD_YIELD_EVERY = 64
+DF_BACKGROUND_NAME = "ledger-obs-df"
 
 _WORD = re.compile(r"[0-9a-z_]+|\w")
 
 
-def _doc_tokens(text: str) -> list[str]:
-    """Document tokens from the active tokenizer branch (lowercased, deduped)."""
+def _doc_tokens(text: str, branch: str | None = None) -> list[str]:
+    """Document tokens for an explicit tokenizer branch (lowercased, deduped).
+
+    The branch must come from the store (single source of truth); never rely
+    on the interpreter default (jieba presence changes it silently).
+    """
     try:
         from core import retrieval
 
-        index_fn, _query_fn = retrieval.tokenizers()
+        index_fn, _query_fn = retrieval.tokenizers(branch)
         raw = [str(t).lower() for t in index_fn(text or "") if str(t).strip()]
     except Exception:
         raw = [str(t).lower() for t in (text or "").split() if str(t).strip()]
     return list(dict.fromkeys(raw))
 
 
-def build_df(texts: Iterable[str]) -> dict[str, int]:
-    """Document frequency table over live memory texts (one pass, no index build)."""
+def build_df(texts: Iterable[str], *, branch: str | None = None) -> dict[str, int]:
+    """Document frequency table over live memory texts (one pass, no index build).
+
+    Yields the GIL every DF_BUILD_YIELD_EVERY documents so a background build
+    on a large store never stalls the host event loop for seconds.
+    """
+    import time as _time
+
     df: dict[str, int] = {}
-    for text in texts:
-        for token in _doc_tokens(text):
+    for n, text in enumerate(texts):
+        for token in _doc_tokens(text, branch):
             df[token] = df.get(token, 0) + 1
+        if (n + 1) % DF_BUILD_YIELD_EVERY == 0:
+            _time.sleep(0)
     return df
 
 
-def rare_terms(text: str, df: Mapping[str, int], n: int = RARE_TERMS_PER_MEMORY) -> list[str]:
+def build_df_from_store(store: Any, *, branch: str | None = None) -> dict[str, int]:
+    """df table reusing the stored ``tokens`` column when row-compatible.
+
+    Per-row rule (designer): reuse only when ``token_branch == branch`` and
+    ``index_text`` is empty (tokens were index_fn(text)); otherwise fall back
+    to ``_doc_tokens(text, branch)``. Keys must match build_df() exactly.
+    """
+    branch = branch if branch is not None else getattr(store, "branch", None)
+    df: dict[str, int] = {}
+    rows = store.live_rows_exact() if hasattr(store, "live_rows_exact") else None
+    if rows is None:
+        with store._conn_lock:
+            rows = store.conn.execute(
+                "SELECT text, tokens, token_branch, index_text FROM memories"
+            ).fetchall()
+    for r in rows:
+        tokens_raw = r["tokens"] if isinstance(r, dict) or hasattr(r, "keys") else None
+        if r["token_branch"] == branch and not (r["index_text"] or "").strip() and (r["tokens"] or "").strip():
+            toks = list(dict.fromkeys(str(r["tokens"]).split()))
+        else:
+            toks = _doc_tokens(r["text"], branch)
+        for t in toks:
+            df[t] = df.get(t, 0) + 1
+    return df
+
+
+def rare_terms(text: str, df: Mapping[str, int], n: int = RARE_TERMS_PER_MEMORY, *, branch: str | None = None) -> list[str]:
     """Top-n rarest tokens by idf (E4); unknown tokens count as df=0."""
     import math
 
     total = len(df) if df else 0
     scored: list[tuple[float, str]] = []
-    for token in _doc_tokens(text):
+    for token in _doc_tokens(text, branch):
         d = int(df.get(token, 0))
         idf = math.log(1.0 + (max(total, 1) - d + 0.5) / (d + 0.5))
         scored.append((idf, token))
@@ -61,11 +101,12 @@ def rare_terms(text: str, df: Mapping[str, int], n: int = RARE_TERMS_PER_MEMORY)
     return [tok for _idf, tok in scored[:n]]
 
 
-def rare_terms_from_main(main_store: Any, text: str, n: int = RARE_TERMS_PER_MEMORY) -> list[str]:
+def rare_terms_from_main(main_store: Any, text: str, n: int = RARE_TERMS_PER_MEMORY, *, branch: str | None = None) -> list[str]:
     """Ad-hoc rare terms for report traces (builds a df table from the main store)."""
+    b = branch if branch is not None else getattr(main_store, "branch", None)
     rows = main_store.live_rows()
-    df = build_df(row.text for row in rows)
-    return rare_terms(text, df, n)
+    df = build_df((row.text for row in rows), branch=b)
+    return rare_terms(text, df, n, branch=b)
 
 
 def obs_enabled(env: dict[str, str] | None = None) -> bool:

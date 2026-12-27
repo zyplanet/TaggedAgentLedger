@@ -327,13 +327,23 @@ def test_proxy_ref_signals_and_summary(tmp_path, monkeypatch):
     try:
         text = "决策：检索召回使用 tiered_search 四层漏斗，预算 12/12 并保留 carry_over 续传机制"
         _call(p, "memory_add", {"kind": "decision", "tags": ["project:alpha"], "text": text})
+        import time as _pt2
+
+        _end2 = _pt2.time() + 5
+        while not p._obs_df and _pt2.time() < _end2:
+            _pt2.sleep(0.02)  # df builds in the background after initialize
         query = "检索召回 tiered_search 四层漏斗 预算 carry_over"
         out = p.prefetch(query, session_id="s1")
         assert out
         obs = ObsStore(tmp_path / "ledger_obs.db")
         try:
             ev = obs.all_events()[0]
-            assert p._obs_df, "df cache must be built at initialize"
+            import time as _pt
+
+            _end = _pt.time() + 5
+            while not p._obs_df and _pt.time() < _end:
+                _pt.sleep(0.02)
+            assert p._obs_df, "df cache built in background after initialize"
             # lexical_reuse: a new turn reusing >=2 rare words of the injected item
             p.sync_turn(text, "好的", session_id="s1")
             refs = obs.raw_refs_between("2026-01-01", "2026-12-31")
@@ -433,3 +443,111 @@ def test_cron_script_runs_obs_maintenance(tmp_path, monkeypatch):
     assert mod._obs_maintenance(dry_run=True) == "obs skipped (dry_run)"
     monkeypatch.setenv("HERMES_MEMORY_OBS_DB", str(tmp_path / "missing" / "none.db"))
     assert "obs skipped (no sidecar)" in mod._obs_maintenance(dry_run=False)
+
+
+def test_obs_df_never_blocks_initialize_on_large_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_MEMORY_OBS", "1")
+    from adapter.provider import LedgerProvider
+    from core.obs import api as obs_api
+
+    monkeypatch.setattr(LedgerProvider, "OBS_DF_SYNC_ROWS", 0)
+    orig = obs_api.build_df
+
+    def slow_df(texts):
+        import time as _t
+
+        _t.sleep(1.0)
+        return orig(texts)
+
+    monkeypatch.setattr(obs_api, "build_df", slow_df)
+    import time as _t
+
+    p = LedgerProvider()
+    try:
+        t0 = _t.perf_counter()
+        p.initialize("s1", hermes_home=str(tmp_path), cwd="C:/work/alpha")
+        dt = _t.perf_counter() - t0
+        assert dt < 0.7, f"initialize must not wait for df build (took {dt:.3f}s)"
+        assert p._obs_df_thread is not None and p._obs_df_thread.name == "ledger-obs-df"
+        end = _t.time() + 5
+        while not p._obs_df and _t.time() < end:
+            _t.sleep(0.02)
+    finally:
+        p.shutdown()
+
+
+def test_obs_df_build_waits_for_index_prewarm(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_MEMORY_DB", str(tmp_path / "seq.db"))
+    monkeypatch.setenv("HERMES_MEMORY_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_MEMORY_OBS", "1")
+    from core.obs import api as obs_api
+    from core.store import LedgerStore
+
+    # seed enough rows so prewarm is real work
+    seed = LedgerStore(tmp_path / "seq.db", force_branch="bigram")
+    for i in range(150):
+        seed.add(kind="fact", tags=["project:alpha"], text=f"部署 脚本 日志 超时 预热门控 第 {i} 条")
+    seed.close()
+    monkeypatch.setattr(LedgerProvider, "OBS_DF_SYNC_ROWS", 0)
+    orig = obs_api.build_df_from_store
+    seen = {"df_started": False}
+
+    def spy_df(store, **kw):
+        # must be called only after ledger-index-prewarm finished
+        st = getattr(p, "_store", None)
+        assert st is not None and st.wait_warm(timeout=0) is True, "df started before prewarm finished"
+        seen["df_started"] = True
+        return orig(store, **kw)
+
+    monkeypatch.setattr(obs_api, "build_df_from_store", spy_df)
+    p = _init(LedgerProvider())
+    try:
+        end = __import__("time").time() + 10
+        while not seen["df_started"] and __import__("time").time() < end:
+            __import__("time").sleep(0.02)
+        assert seen["df_started"]
+        assert p._obs_df is not None
+    finally:
+        p.shutdown()
+
+
+def test_immediate_prefetch_after_initialize_is_not_degraded(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_MEMORY_DB", str(tmp_path / "imm.db"))
+    monkeypatch.setenv("HERMES_MEMORY_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_MEMORY_OBS", "1")
+    from core.store import LedgerStore
+
+    seed = LedgerStore(tmp_path / "imm.db", force_branch="bigram")
+    for i in range(120):
+        seed.add(kind="fact", tags=["project:alpha"], text=f"部署 脚本 日志 超时报警 连接池 参数 第 {i} 条 gateway timeout")
+    seed.close()
+    p = _init(LedgerProvider())
+    try:
+        out = p.prefetch("部署 脚本 日志 超时报警 连接池", session_id="s1")
+        assert isinstance(out, str) and out.strip(), "immediate prefetch after initialize must not degrade to empty"
+        lr = p._last_recall or {}
+        assert not lr.get("deadline_hit")
+        tiers = lr.get("tiers") or []
+        assert len(tiers) == 4, "all four tiers must execute (no zero-trace degradation)"
+        assert any(int(t.get("candidates", 0)) > 0 for t in tiers), tiers
+    finally:
+        p.shutdown()
+
+
+
+def test_df_from_store_equals_full_build_df_with_branch(tmp_path):
+    from core.obs import api as obs_api
+    from core.store import LedgerStore
+
+    st = LedgerStore(tmp_path / "dfeq.db", force_branch="bigram")
+    try:
+        for i in range(25):
+            st.add(kind="fact", tags=["project:alpha"],
+                   text=f"部署 脚本 日志 超时报警 gateway timeout 第 {i} 条 Gateway")
+        a = obs_api.build_df_from_store(st, branch="bigram")
+        b = obs_api.build_df((m.text for m in st.live_rows()), branch="bigram")
+        assert a == b, "reused-tokens df must equal full build_df key-by-key"
+        assert st.branch == "bigram"
+        assert obs_api._doc_tokens("部署 Gateway 部署", "bigram") == obs_api._doc_tokens("部署 Gateway 部署", "bigram")
+    finally:
+        st.close()

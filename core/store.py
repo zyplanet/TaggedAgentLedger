@@ -553,6 +553,11 @@ class LedgerStore:
     def count(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
 
+    @property
+    def branch(self) -> str:
+        """Active tokenizer branch (single source of truth for obs df too)."""
+        return self._branch
+
     def _select_rows(self) -> list[Memory]:
         rows = self.conn.execute(
             f"SELECT {_MEMORY_COLS} FROM memories ORDER BY rowid"

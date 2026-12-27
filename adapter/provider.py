@@ -95,18 +95,19 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _window_terms(query: str) -> list[str]:
-    """Query-side tokens for the display window (same tokenizer as retrieval)."""
+def _window_terms(query: str, branch: str | None = None) -> list[str]:
+    """Query-side tokens for the display window (explicit branch, never the
+    interpreter default: jieba presence must not silently switch vocabularies)."""
     try:
         from core import retrieval
 
-        _index_fn, query_fn = retrieval.tokenizers()
+        _index_fn, query_fn = retrieval.tokenizers(branch)
         return [t for t in query_fn(query or "") if t and t.strip()]
     except Exception:
         return []
 
 
-def hit_window(text: str, query: str, limit: int = MAX_ITEM_CHARS) -> str:
+def hit_window(text: str, query: str, limit: int = MAX_ITEM_CHARS, *, branch: str | None = None) -> str:
     """Display snippet: the ``limit``-char window with the densest query hits (D2).
 
     Ruling 30/32 (R3): positions are located **in the original text** with
@@ -126,7 +127,7 @@ def hit_window(text: str, query: str, limit: int = MAX_ITEM_CHARS) -> str:
         return ""
     if len(text) <= limit:
         return text
-    terms = list(dict.fromkeys(t.lower() for t in _window_terms(query) if t and t.strip()))
+    terms = list(dict.fromkeys(t.lower() for t in _window_terms(query, branch) if t and t.strip()))
     positions: set[int] = set()
     for term in terms:
         for hit in re.finditer(re.escape(term), text, re.IGNORECASE):
@@ -441,6 +442,8 @@ class LedgerProvider(MemoryProvider):
         self._obs_df: dict[str, int] = {}
         self._obs_df_rows = 0
         self._obs_df_sync = 0
+        self._obs_df_lock = threading.RLock()
+        self._obs_df_thread: threading.Thread | None = None
         self._search_warm = False  # E30-2: first search in this process is a cold start
         self._seen: set[tuple[str, str]] = set()
         self._sync_calls = 0
@@ -540,8 +543,11 @@ class LedgerProvider(MemoryProvider):
                     self._init_error = f"{type(exc).__name__}: {exc}"
                     self._store = None
             self._init_obs()
-            self._refresh_obs_df()
             self._start_prewarm()
+            # df build is serialized AFTER the index prewarm (see _obs_df_worker):
+            # both retokenise the whole corpus; df only feeds rare-term proxies
+            # and must never steal the GIL from the recall prewarm.
+            self._refresh_obs_df_async()
 
     def _start_prewarm(self) -> None:
         """Kick the store's background single-flight index prewarm (P0-3).
@@ -786,19 +792,72 @@ class LedgerProvider(MemoryProvider):
         except Exception:
             self._obs = None
 
+    OBS_DF_SYNC_ROWS = 200  # <= rows: inline df build; larger: background thread
+
     def _refresh_obs_df(self) -> None:
         """Build the df table once per initialize / refresh (E4); fail-open."""
         obs = self._obs
         store = self._store
         if obs is None or not obs.enabled or store is None:
             return
+        with self._obs_df_lock:
+            try:
+                branch = getattr(store, "branch", None)
+                rows = store.live_rows()
+                df = _obs_api.build_df_from_store(store, branch=branch)
+                self._obs_df = df
+                self._obs_df_rows = len(rows)
+            except Exception:  # cache miss -> no proxy signals, never a failed turn
+                self._obs_df = {}
+                self._obs_df_rows = 0
+
+    def _obs_df_worker(self) -> None:
+        """Background df build: wait for the index prewarm to finish first.
+
+        Serialization (designer ruling): prewarm on a 1x/2x store is the recall
+        critical path (2.1s/7-9s); the df retokenisation is ~30s of pure CPU on
+        the same GIL. Running both at once stretched prewarm from 2.1s to >40s
+        and the first prefetch degraded to an empty result. So this thread
+        blocks on wait_warm() first, and only then builds the df table.
+        """
+        store = self._store
         try:
-            rows = store.live_rows()
-            self._obs_df = _obs_api.build_df(m.text for m in rows)
-            self._obs_df_rows = len(rows)
-        except Exception:  # cache miss -> no proxy signals, never a failed turn
-            self._obs_df = {}
-            self._obs_df_rows = 0
+            if store is not None:
+                store.wait_warm(timeout=180.0)
+        except Exception:
+            pass
+        self._refresh_obs_df()
+
+    def _refresh_obs_df_async(self, *, only_if_empty: bool = False) -> bool:
+        """Background df refresh: initialize/first recall never block on 30s of
+        tokenisation (6274 rows ~33s); the table fills in on a daemon thread
+        and rare-term proxies resume once it lands. Single-flight per provider.
+        """
+        obs = self._obs
+        if obs is None or not obs.enabled or self._store is None:
+            return False
+        with self._obs_df_lock:
+            if only_if_empty and self._obs_df:
+                return False
+            try:
+                limit = int(self.OBS_DF_SYNC_ROWS)
+                small = limit > 0 and self._store.count() <= limit
+            except Exception:
+                small = False
+            if small:
+                # tiny stores: build inline (milliseconds, deterministic for tests)
+                self._refresh_obs_df()
+                return True
+            if self._obs_df_thread is not None and self._obs_df_thread.is_alive():
+                return True
+            t = threading.Thread(
+                target=self._obs_df_worker,
+                name=_obs_api.DF_BACKGROUND_NAME,
+                daemon=True,
+            )
+            self._obs_df_thread = t
+            t.start()
+            return True
 
     def _record_obs(
         self,
@@ -856,12 +915,14 @@ class LedgerProvider(MemoryProvider):
             # empty cache is rebuilt once here (0 rows = one cheap scan), and a
             # still-missing cache simply produces no proxy signal.
             if selected and not self._obs_df:
-                self._refresh_obs_df()
+                # background build only: request path never blocks on df
+                self._refresh_obs_df_async(only_if_empty=True)
             if row_id is not None and selected and self._obs_df:
                 try:
                     items = {
                         ev.memory_id: _obs_api.rare_terms(
-                            ev.content or "", self._obs_df, _obs_api.RARE_TERMS_PER_MEMORY
+                            ev.content or "", self._obs_df, _obs_api.RARE_TERMS_PER_MEMORY,
+                            branch=getattr(self._store, "branch", None),
                         )
                         for ev in selected[:30]
                     }
@@ -890,7 +951,7 @@ class LedgerProvider(MemoryProvider):
                 if due or grew or (not self._obs_df and rows):
                     if due:
                         self._obs_df_sync = 0
-                    self._refresh_obs_df()
+                    self._refresh_obs_df_async()
         except Exception:
             pass
 
@@ -990,7 +1051,10 @@ class LedgerProvider(MemoryProvider):
 
     def _evidence_line(self, ev: Evidence, query: str = "") -> str:
         tier = ev.tier or "global"
-        text = hit_window(ev.content, query)
+        text = hit_window(
+            ev.content, query,
+            branch=getattr(self._store, "branch", None) if self._store is not None else None,
+        )
         return f"- [{tier}] ({ev.kind}) {self._author_label(ev, tier)}{text}"
 
     def _assemble(
