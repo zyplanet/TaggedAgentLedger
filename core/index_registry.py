@@ -149,7 +149,11 @@ class Entry:
         self.refs = 0
         self.epoch = 0
         self.build_count = 0
-        self.warm_threads = 0
+        # warm_workers_spawned: cumulative worker spawns (diagnostic, not an
+        # invariant); warm_workers_active: currently alive prewarm workers
+        # (invariant <= 1, enforced under build_lock).
+        self.warm_workers_spawned = 0
+        self.warm_workers_active = 0
         self.build_lock = threading.Lock()
         self.cancel = threading.Event()
         self.warm_thread: threading.Thread | None = None
@@ -196,10 +200,11 @@ class IndexRegistry:
             if entry.refs > 0:
                 return
             entry.cancel.set()
+            entry.warming = False
+            entry.warm_workers_active = 0
             if self._entries.get(entry.key) is entry:
                 self._entries.pop(entry.key, None)
                 self._history[entry.key] = self._stat(entry)
-            entry.warming = False
             if entry.warm_done is not None:
                 entry.warm_done.set()
 
@@ -221,7 +226,8 @@ class IndexRegistry:
             "db_path": key[0],
             "branch": key[1],
             "build_count": int(entry.build_count),
-            "warm_threads": int(entry.warm_threads),
+            "warm_workers_spawned": int(entry.warm_workers_spawned),
+            "warm_workers_active": int(entry.warm_workers_active),
             "epoch": int(entry.epoch),
             "refs": int(entry.refs),
             "warming": bool(entry.warming),

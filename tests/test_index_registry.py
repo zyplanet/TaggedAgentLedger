@@ -79,7 +79,8 @@ def test_single_flight_four_instances_share_one_build(tmp_path):
         assert not errs, errs
         st = _stats_for(db)
         assert st["build_count"] == 1
-        assert st["warm_threads"] == 1
+        assert st["warm_workers_spawned"] == 1
+        assert st["warm_workers_active"] == 0
         assert st["epoch"] >= 1
     finally:
         for s in stores:
@@ -483,3 +484,72 @@ def test_no_published_state_is_the_only_zero_evidence_case(tmp_path, monkeypatch
         assert all(t.searched == 0 and t.kept == 0 for t in res.tiers)
     finally:
         st.close()
+
+def test_scope_only_requests_keep_warm_workers_active_le_1(tmp_path, monkeypatch):
+    """batch3d: scope-only rebuilds share the single active prewarm worker;
+    concurrent scope requests never spawn a second worker (peak active <= 1)."""
+    import time as _t
+
+    db = tmp_path / "scope_sf.db"
+    A = LedgerStore(db, force_branch="bigram")
+    try:
+        with A.batch():
+            for i in range(40):
+                A.add(
+                    kind="fact",
+                    tags=["session:s0", "project:p0", "profile:dev"],
+                    text=f"单飞 作用域 重建 行 {i}",
+                )
+        _warm(A)
+        entry = _entry_for(db)
+        assert entry is not None
+        orig_once = A._prewarm_once
+        gate = threading.Event()
+
+        def slow_once(scopes):
+            gate.wait(2.0)
+            return orig_once(scopes)
+
+        monkeypatch.setattr(A, "_prewarm_once", slow_once)
+        barrier = threading.Barrier(6)
+        errs: list[BaseException] = []
+
+        def requester(i: int) -> None:
+            try:
+                barrier.wait(5)
+                A.start_prewarm(scopes=[([f"session:s{i}"], None), (["project:p0"], None)])
+            except BaseException as exc:  # pragma: no cover
+                errs.append(exc)
+
+        ths = [threading.Thread(target=requester, args=(i,)) for i in range(6)]
+        for t in ths:
+            t.start()
+        # let the single worker block on the gate, then sample active workers
+        for _ in range(50):
+            st = _stats_for(db)
+            if st.get("warm_workers_active") == 1:
+                break
+            _t.sleep(0.005)
+        assert _stats_for(db).get("warm_workers_active") == 1
+        gate.set()
+        peak = 0
+        for _ in range(100):
+            peak = max(peak, int(_stats_for(db).get("warm_workers_active", 0)))
+            if not A._warming:
+                break
+            _t.sleep(0.005)
+        for t in ths:
+            t.join(10)
+        assert not errs, errs
+        assert peak <= 1
+        assert A.wait_warm(timeout=20)
+        state = entry.current
+        assert state is not None
+        for i in range(6):
+            assert (("session:s" + str(i),), None) in state.scopes
+        st_final = _stats_for(db)
+        assert st_final["build_count"] == 1
+        assert st_final["warm_workers_active"] == 0
+        assert st_final["warm_workers_spawned"] >= 1
+    finally:
+        A.close()

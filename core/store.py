@@ -1848,8 +1848,12 @@ class LedgerStore:
             gen = entry.write_gen
 
         def _try_start() -> threading.Thread | None:
-            # entry.build_lock held; must not wait on any store lock here
-            if entry.warming:
+            # entry.build_lock held; must not wait on any store lock here.
+            # Single-flight covers scope-only rebuilds too: if a worker is
+            # active (warming) the requested scope keys were already merged
+            # into entry.warm_scope_keys above and that worker picks them up;
+            # never spawn a second worker concurrently.
+            if entry.warming or entry.warm_workers_active > 0:
                 return None
             st = entry.current
             if st is not None and st.index is not None:
@@ -1861,6 +1865,8 @@ class LedgerStore:
                     return None
             entry.warming = True
             entry.warm_done = threading.Event()
+            entry.warm_workers_active += 1
+            entry.warm_workers_spawned += 1
             self._warm_write_gen = gen
             thread = threading.Thread(
                 target=self._prewarm_worker,
@@ -1869,7 +1875,6 @@ class LedgerStore:
                 daemon=True,
             )
             entry.warm_thread = thread
-            entry.warm_threads += 1
             return thread
 
         # never block the request/prepare thread on build_lock: if another
@@ -1900,11 +1905,14 @@ class LedgerStore:
     ) -> None:
         entry = self._entry
         try:
-            for _attempt in range(4):
+            for _attempt in range(8):
                 if entry is not None and entry.cancel.is_set():
                     return  # cancelled: never publish a state into a dead entry
                 if not self._prewarm_once(scopes):
-                    break
+                    continue
+                # keep the SAME worker alive while any requested scope key is
+                # still missing (new scope requests arriving meanwhile only
+                # merge into entry.warm_scope_keys; no second worker spawns)
                 missing = [k for k in self._warm_scope_keys if k not in self._scope_cache]
                 if not missing:
                     break
@@ -1913,9 +1921,12 @@ class LedgerStore:
             pass
         finally:
             if entry is not None:
-                entry.warming = False
-                if entry.warm_done is not None:
-                    entry.warm_done.set()
+                with entry.build_lock:
+                    entry.warming = False
+                    if entry.warm_workers_active > 0:
+                        entry.warm_workers_active -= 1
+                    if entry.warm_done is not None:
+                        entry.warm_done.set()
 
     def _delta_incremental(self, meta_rows) -> bool:
         """True when snapshot -> meta_rows is an append/changed-only delta."""
