@@ -595,7 +595,18 @@ class LedgerStore:
     SMALL_STATE_REBUILD_ROWS = 128  # <= this many rows: publish a fresh base
     OVERLAY_COMPACT_MIN = 1000
     OVERLAY_COMPACT_FRAC = 0.10
-    OVERLAY_MAX_LAYERS = 8  # above this the background worker merges adjacent layers
+
+    @staticmethod
+    def _mergeable(layers) -> bool:
+        """Single merge predicate (contract 1 addendum): some adjacent pair is
+        eligible - older layer at most twice the newer one (old -> new).
+
+        Used by ALL three control points: publish trigger, worker loop exit and
+        the worker's lock-guarded re-arm. No ``len(layers) > N`` trigger."""
+        return any(
+            2 * len(layers[i + 1].ids) >= len(layers[i].ids)
+            for i in range(len(layers) - 1)
+        )
 
     def _publish_locked(
         self,
@@ -775,8 +786,9 @@ class LedgerStore:
         """Schedule away-from-write-path maintenance (entry.build_lock held).
 
         Compaction (fresh base) when overlay/removed grow past the threshold,
-        layer merge when the overlay chain grows past OVERLAY_MAX_LAYERS; both
-        are single-flight daemon workers that publish atomically later.
+        layer merge when ``_mergeable(layers)`` (some adjacent pair has
+        2*|newer| >= |older|); both are single-flight daemon workers that
+        publish atomically later.
         """
         overlay_n = len(state.overlay_ids)
         removed_n = len(state.removed_ids)
@@ -786,7 +798,7 @@ class LedgerStore:
             threading.Thread(
                 target=self._compact_entry, args=(entry,), name="ledger-index-compact", daemon=True
             ).start()
-        elif len(state.layers) > self.OVERLAY_MAX_LAYERS and not entry.merging:
+        elif self._mergeable(state.layers) and not entry.merging:
             entry.merging = True
             threading.Thread(
                 target=self._merge_entry, args=(entry,), name="ledger-index-merge", daemon=True
@@ -907,18 +919,16 @@ class LedgerStore:
         shadow = set(touched) | removed_set
         layers: list[OverlayLayer] = []
         for layer in old.layers:
-            kept = layer.ids - shadow
-            if not kept:
-                continue
-            layers.append(
-                layer if len(kept) == len(layer.ids)
-                else OverlayLayer(ids=frozenset(kept), index=layer.index, epoch=layer.epoch)
-            )
+            # shadow() keeps the same object when nothing hit (merge identity
+            # checks depend on it); otherwise it adjusts the ACTIVE stats only
+            kept = layer.shadow(shadow)
+            if kept is not None:
+                layers.append(kept)
         if touched:
             built = retrieval.build_index(
                 [(i, tokens_map[i]) for i in touched], force_branch=self._force_branch
             )
-            layers.append(OverlayLayer(ids=frozenset(touched), index=built, epoch=old.epoch + 1))
+            layers.append(OverlayLayer.fresh(touched, built, old.epoch + 1))
         overlay_ids = frozenset().union(*(layer.ids for layer in layers)) if layers else frozenset()
         # - touched (added ∪ changed): a re-added/changed id is never both in
         # overlay_ids and removed_ids (invariant overlay_ids ∩ removed_ids == ∅)
@@ -940,7 +950,7 @@ class LedgerStore:
         try:
             while not entry.cancel.is_set():
                 st = entry.current
-                if st is None or st.index is None or len(st.layers) < 2:
+                if st is None or st.index is None or not self._mergeable(st.layers):
                     return
                 pick = None
                 for i in range(len(st.layers) - 2, -1, -1):
@@ -970,7 +980,7 @@ class LedgerStore:
                     if not (any(l is cur_layer for l in now.layers)
                             and any(l is next_layer for l in now.layers)):
                         continue  # shadowed while building -> retry on the new current
-                    merged = OverlayLayer(ids=frozenset(merged_ids), index=built, epoch=now.epoch + 1)
+                    merged = OverlayLayer.fresh(merged_ids, built, now.epoch + 1)
                     new_layers: list[OverlayLayer] = []
                     for layer in now.layers:
                         if layer is cur_layer:
@@ -1004,7 +1014,7 @@ class LedgerStore:
                     not entry.cancel.is_set()
                     and now is not None
                     and now.index is not None
-                    and len(now.layers) > self.OVERLAY_MAX_LAYERS
+                    and self._mergeable(now.layers)
                 )
                 if rearm:
                     entry.merging = True
