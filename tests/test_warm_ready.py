@@ -159,47 +159,86 @@ def test_entry_budget_constant_and_env(monkeypatch):
 
 
 def test_entry_budget_lock_wait_is_recorded(tmp_path):
+    """batch3c: a clean published state scores WITHOUT waiting on build_lock;
+    a stale store waits for build_lock within the entry budget and falls back
+    to its last frozen state (deadline_hit=1, warm_ready=0, lock_wait recorded).
+    """
     import threading
     import time as _t
 
-    st = LedgerStore(tmp_path / "lock.db", force_branch="bigram")
+    db = tmp_path / "lock.db"
+    st = LedgerStore(db, force_branch="bigram")
+    other = LedgerStore(db, force_branch="bigram")
     try:
         st.add(kind="fact", tags=["project:alpha"], text="部署脚本 日志 超时报警")
         st.tiered_search("部署 日志", session_id="s1", project="alpha", profile="dev")
+
+        # --- clean state: holding build_lock does not block the reader -------
         held = threading.Event()
         release = threading.Event()
 
         def holder():
-            st._search_lock.acquire()
-            try:
+            with st._entry.build_lock:
                 held.set()
                 release.wait(2.0)
-            finally:
-                st._search_lock.release()
 
         th = threading.Thread(target=holder)
         th.start()
         assert held.wait(2.0)
         try:
-            res = st.tiered_search(
+            clean = st.tiered_search(
                 "部署 日志", session_id="s1", project="alpha", profile="dev",
-                entry_budget_ms=60,
+                entry_budget_ms=1000,
             )
-            assert res.deadline_hit is True and res.evidence == []
-            assert res.phase["lock_wait_ms"] >= 40
-            sres = st.search("部署 日志", limit=5, entry_budget_ms=60)
-            assert sres.deadline_hit is True and sres.evidence == []
+            assert clean.deadline_hit is False and clean.warm_ready is True
+            assert clean.evidence
+            assert clean.phase["lock_wait_ms"] < 20.0
         finally:
             release.set()
             th.join(2.0)
-        # after the lock is free the same call succeeds
-        ok = st.tiered_search(
-            "部署 日志", session_id="s1", project="alpha", profile="dev",
-            entry_budget_ms=60,
+
+        # --- manufacture stale via another store, then hold build_lock ------
+        new = other.add(
+            kind="fact", tags=["project:alpha"], text="量子香蕉 陈旧 快照 词条"
         )
-        assert ok.deadline_hit is False and ok.evidence
+        held2 = threading.Event()
+        release2 = threading.Event()
+
+        def holder2():
+            with st._entry.build_lock:
+                held2.set()
+                release2.wait(3.0)
+
+        th2 = threading.Thread(target=holder2)
+        th2.start()
+        assert held2.wait(2.0)
+        try:
+            t0 = _t.perf_counter()
+            stale = st.tiered_search(
+                "部署 日志", session_id="s1", project="alpha", profile="dev",
+                entry_budget_ms=800,
+            )
+            elapsed_ms = (_t.perf_counter() - t0) * 1000.0
+            assert stale.deadline_hit is True and stale.warm_ready is False
+            assert stale.evidence, "stale frozen snapshot must still produce evidence"
+            assert new.id not in [e.memory_id for e in stale.evidence]
+            # entry 800 + reserve 400 = 1200ms hard ceiling; prepare consumes
+            # ~entry-reserve (400ms), wait stops at hard - now - quota (~600ms)
+            assert stale.phase["lock_wait_ms"] >= 400.0
+            assert elapsed_ms < 1600.0
+        finally:
+            release2.set()
+            th2.join(2.0)
+        # once the lock is free the same call refreshes and sees the new row
+        ok = st.tiered_search(
+            "量子香蕉", session_id="s1", project="alpha", profile="dev",
+            entry_budget_ms=1000,
+        )
+        assert ok.deadline_hit is False
+        assert new.id in [e.memory_id for e in ok.evidence]
     finally:
         st.close()
+        other.close()
 
 
 def test_entry_budget_caps_prepare_wait(tmp_path, monkeypatch):
@@ -290,9 +329,8 @@ def test_prepare_wait_shrinks_with_entry_remaining(tmp_path, monkeypatch):
 
 
 def test_global_only_fallback_when_lock_times_out(tmp_path):
-    """Entry budget spent on the search lock but global index is ready:
-    global-only scoring inside the reserve (deadline_hit=1, warm_ready=1,
-    zero traces + carry_over rollover for the other tiers)."""
+    """batch3c: holding build_lock with a clean published state does not
+    block readers; no silent global-only degradation and lock_wait ~ 0."""
     import threading
     import time as _t
 
@@ -303,44 +341,34 @@ def test_global_only_fallback_when_lock_times_out(tmp_path):
         held = threading.Event()
 
         def holder():
-            st._search_lock.acquire()
-            try:
+            with st._entry.build_lock:
                 held.set()
-                _t.sleep(1.05)
-            finally:
-                st._search_lock.release()
+                _t.sleep(0.5)
 
         th = threading.Thread(target=holder)
         th.start()
         assert held.wait(2.0)
         t0 = _t.perf_counter()
-        try:
-            res = st.tiered_search(
-                "部署 日志", session_id="s1", project="alpha", profile="dev",
-                deadline_ms=4000, entry_budget_ms=1000,
-            )
-            elapsed_ms = (_t.perf_counter() - t0) * 1000.0
-        finally:
-            th.join(2.0)
-        assert res.deadline_hit is True and res.warm_ready is True
-        assert res.evidence, "global evidence must survive an entry-budget lock timeout"
+        res = st.tiered_search(
+            "部署 日志", session_id="s1", project="alpha", profile="dev",
+            deadline_ms=4000, entry_budget_ms=1000,
+        )
+        elapsed_ms = (_t.perf_counter() - t0) * 1000.0
+        th.join(2.0)
+        assert res.deadline_hit is False and res.warm_ready is True
+        assert res.evidence
+        assert res.phase["lock_wait_ms"] < 20.0
+        assert elapsed_ms < 400.0
         traces = {t.tier: t for t in res.tiers}
-        for name in ("session", "project", "profile"):
-            assert traces[name].searched == 0 and traces[name].kept == 0
-            assert traces[name].duration_ms == 0.0
-        assert [traces[n].effective_budget for n in ("session", "project", "profile", "global")] == [2, 5, 7, 10]
-        assert traces["global"].searched > 0 and traces["global"].kept > 0
-        assert res.phase["lock_wait_ms"] >= 900.0
-        assert elapsed_ms < 1500.0  # entry 1000 + reserve 400 hard ceiling
-        assert res.corpus_missing == st.corpus_missing("部署 日志")
+        assert traces["global"].searched > 0
     finally:
         st.close()
 
 
 def test_global_only_after_prepare_timeout_and_lock_timeout(tmp_path, monkeypatch):
-    """prepare timed out with global ready, then the first lock acquisition
-    also timed out: the reserve retry still returns global evidence."""
-    import threading
+    """prepare timed out with global ready: clean state scores immediately
+    (lock_wait ~ 0, no search lock); non-global tiers degrade to zero traces
+    with carry-over rollover and warm_ready=False."""
     import time as _t
 
     from core.store import PrepareOutcome
@@ -355,45 +383,28 @@ def test_global_only_after_prepare_timeout_and_lock_timeout(tmp_path, monkeypatc
             out = orig_prepare(warm_wait_ms, scopes, entry_deadline=entry_deadline, detail=True)
             assert isinstance(out, PrepareOutcome)
             if detail:
-                # global installed, requested scopes not ready, prepare timed out
                 return PrepareOutcome(True, frozenset(), out.requested, True, 1.0)
             return False
 
         monkeypatch.setattr(st, "prepare", partial_prepare)
-        held = threading.Event()
-
-        def holder():
-            st._search_lock.acquire()
-            try:
-                held.set()
-                _t.sleep(1.05)
-            finally:
-                st._search_lock.release()
-
-        th = threading.Thread(target=holder)
-        th.start()
-        assert held.wait(2.0)
-        try:
-            res = st.tiered_search(
-                "部署 日志", session_id="s1", project="alpha", profile="dev",
-                deadline_ms=4000, entry_budget_ms=1000,
-            )
-        finally:
-            th.join(2.0)
+        t0 = _t.perf_counter()
+        res = st.tiered_search(
+            "部署 日志", session_id="s1", project="alpha", profile="dev",
+            deadline_ms=4000, entry_budget_ms=1000,
+        )
+        elapsed_ms = (_t.perf_counter() - t0) * 1000.0
         assert res.deadline_hit is True and res.warm_ready is False
-        assert res.evidence, "global evidence must survive prepare+lock timeouts"
+        assert res.evidence, "global evidence must survive prepare timeout"
         traces = {t.tier: t for t in res.tiers}
         for name in ("session", "project", "profile"):
             assert traces[name].searched == 0 and traces[name].kept == 0
             assert traces[name].duration_ms == 0.0
         assert [traces[n].effective_budget for n in ("session", "project", "profile", "global")] == [2, 5, 7, 10]
         assert traces["global"].searched > 0 and traces["global"].kept > 0
-        assert res.phase["lock_wait_ms"] >= 900.0
+        assert res.phase["lock_wait_ms"] < 20.0
+        assert elapsed_ms < 1200.0
     finally:
         st.close()
-
-
-# -- batch2c: prepare budget discipline / searched semantics / floor quota ----
 
 
 def test_prepare_loop_deadline_bounded_by_wait_slice(tmp_path, monkeypatch):
@@ -574,21 +585,13 @@ def test_degraded_floor_bounds_cost_at_hard_deadline(tmp_path, monkeypatch):
             return False
 
         monkeypatch.setattr(st, "prepare", timed_out_prepare)
-        recorded: list = []
-        orig_acquire = st._acquire_search_lock
-
-        def spy_acquire(timeout):
-            recorded.append(timeout)
-            return orig_acquire(timeout)
-
-        monkeypatch.setattr(st, "_acquire_search_lock", spy_acquire)
         res = st.tiered_search(
             "部署脚本 日志", session_id="s1", project="alpha", profile="dev",
             warm_wait_ms=6000, entry_budget_ms=1000,
         )
-        # global-only lock retry timeout = max(0, hard - now - quota) = 0
-        assert recorded and recorded[0] is not None
-        assert recorded[0] <= 0.001
+        # batch3c: scoring no longer waits on a search lock; the clean state
+        # is used directly (lock_wait_ms == 0) and the wall only cuts candidates
+        assert res.phase["lock_wait_ms"] == 0.0
         assert res.duration_ms <= 7500.0
         assert res.deadline_hit is True and res.warm_ready is False
         assert res.evidence

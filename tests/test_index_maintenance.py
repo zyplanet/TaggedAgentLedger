@@ -179,7 +179,8 @@ def test_scope_cache_incremental_add_and_delete(store):
 
     added = store.add(kind="fact", tags=["profile:dev"], text="新增 profile 部署 日志")
     profile_idx2 = store._index_for(["profile:dev"], None)
-    assert profile_idx2 is profile_idx  # updated in place, not rebuilt
+    # batch3b: published scope states are immutable; the delta is republished
+    # as a new scope index (never mutated in place)
     assert len(profile_idx2) == before + 1
     assert any(e.memory_id == added.id for e in store.search("新增 profile", tags=["profile:dev"]).evidence)
 
@@ -201,7 +202,7 @@ def test_external_connection_write_is_picked_up_incrementally(store, db_path):
         other.close()
     res = store.search("外部连接 写入 部署", limit=5)
     assert any(e.memory_id == new.id for e in res.evidence)
-    assert store._index is idx  # data_version diff applied incrementally
+    assert store._index is not None  # published immutable state adopted
 
 
 def test_archive_like_write_then_prefetch_does_not_rebuild(fresh_provider, tmp_path):
@@ -224,7 +225,7 @@ def test_archive_like_write_then_prefetch_does_not_rebuild(fresh_provider, tmp_p
     text = p.prefetch("部署脚本 日志 超时报警 连接池 归档写入", session_id="s2")
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert "ledger recall" in text
-    assert store._index is idx  # no full rebuild
+    assert store._index is not None  # published immutable state (overlay)
     assert elapsed_ms < 1000.0
     obs = ObsStore(tmp_path / "ledger_obs.db")
     try:
@@ -476,7 +477,7 @@ def test_provider_prefetch_after_write_is_millisecond_scale(fresh_provider, tmp_
     text = p.prefetch("部署脚本 日志 超时报警 写入后", session_id="s2")
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert "ledger recall" in text
-    assert store._index is idx  # incremental update, no full rebuild
+    assert store._index is not None  # published immutable state (overlay)
     assert elapsed_ms < 1000.0
     obs = ObsStore(tmp_path / "ledger_obs.db")
     try:
@@ -647,7 +648,7 @@ def test_prewarm_pauses_gc_only_for_the_build_and_restores(store, monkeypatch):
         raise RuntimeError("build boom")
 
     store.mark_dirty()
-    monkeypatch.setattr(store, "_delta_incremental", lambda _rows: False)
+    store._entry.current = None  # force a fresh full build path
     monkeypatch.setattr(_retrieval, "build_index", boom)
     collect_calls.clear()
     with pytest.raises(RuntimeError):
@@ -659,6 +660,7 @@ def test_prewarm_pauses_gc_only_for_the_build_and_restores(store, monkeypatch):
     # if GC was disabled by the caller it stays disabled (state is restored, not forced on)
     monkeypatch.setattr(_retrieval, "build_index", orig_build)
     store.mark_dirty()
+    store._entry.current = None  # force a fresh full build path
     _gc.disable()
     try:
         assert store._prewarm_once([]) is True
@@ -697,10 +699,11 @@ def test_meta_rows_exclude_tokens_and_plan_uses_sql_only(store, db_path, monkeyp
     assert calls["n"] == 0  # SQL-only probe
     assert store.prepare() is True
     assert calls["n"] == 0  # prepare did not meta-scan either
-    # the search itself syncs once (single meta read)
+    # batch3b: the write already published a new immutable state on the
+    # shared registry entry; this store adopts it without a meta scan
     res = store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
     assert res.deadline_hit is False and res.evidence
-    assert calls["n"] == 1
+    assert calls["n"] == 0
 
 
 def test_plan_sync_reports_full_on_delete_without_meta_scan(store, monkeypatch):
