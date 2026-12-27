@@ -295,7 +295,8 @@ def test_tiered_search_deadline_zero_disables(store, monkeypatch):
     clock = _install_fake_clock(monkeypatch)
     _advance_after_first_search(store, monkeypatch, clock, jump=100.0)
     res = store.tiered_search(
-        q, session_id="s1", project="p1", profile="dev", deadline_ms=0
+        q, session_id="s1", project="p1", profile="dev", deadline_ms=0,
+        entry_budget_ms=0,
     )
     assert res.deadline_hit is False
     assert all(t.searched > 0 for t in res.tiers if t.tier in ("session", "project"))
@@ -335,12 +336,16 @@ def test_tiered_search_deadline_reads_env(store, monkeypatch):
     _advance_after_first_search(store, monkeypatch, clock, jump=10.0)
 
     monkeypatch.setenv(ENV_SEARCH_DEADLINE_MS, "50")  # 50ms < 10s jump -> hits
-    res = store.tiered_search(q, session_id="s1", project="p1", profile="dev")
+    res = store.tiered_search(
+        q, session_id="s1", project="p1", profile="dev", entry_budget_ms=0
+    )
     assert res.deadline_hit is True
 
     clock.t = 0.0
     monkeypatch.setenv(ENV_SEARCH_DEADLINE_MS, "30000")  # 30s > 10s jump -> no hit
-    res2 = store.tiered_search(q, session_id="s1", project="p1", profile="dev")
+    res2 = store.tiered_search(
+        q, session_id="s1", project="p1", profile="dev", entry_budget_ms=0
+    )
     assert res2.deadline_hit is False
 
 

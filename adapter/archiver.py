@@ -26,7 +26,9 @@ live turn row of the same session (exact hash or full-line segment of the
 "user\\nassistant" turn text). Session matching is the 4-way boundary tag
 match, so ``session:sess-short`` never matches ``session:sess-short-extension``.
 The lookup is fail-open: a store error archives the message rather than
-silently dropping it, and bumps ``fail_open_errors``.
+silently dropping it, and bumps ``fail_open_errors``. The same coverage check
+runs against graveyard tombstones (``graveyard_covers``), so a raw_turn row
+trimmed by retention is never re-inserted by a later run.
 
 Reconciliation
 --------------
@@ -298,6 +300,10 @@ def _archive_session_inner(
             continue
         try:
             covered = store.live_turn_covers(session_id, str(content))
+            if not covered:
+                # Rows trimmed by raw_turn retention (or deleted) live on as
+                # graveyard tombstones: never re-insert them on the next run.
+                covered = store.graveyard_covers(session_id, str(content))
         except Exception:  # fail-open: archive rather than drop
             covered = False
             fail_open_errors += 1
@@ -459,6 +465,13 @@ def archive(
         finally:
             if conn is not None:
                 conn.close()
+    if not dry_run:
+        try:
+            # Nightly home of the raw_turn retention window: archive first,
+            # then trim (graveyard tombstones keep the next run idempotent).
+            report["retention"] = store.trim_raw_turns()
+        except Exception as exc:  # retention failure must not fail the archive run
+            report["retention"] = {"error": f"{type(exc).__name__}: {exc}"}
     report["promotion_candidates"] = store.topic_stats()[:10]
     return report
 
