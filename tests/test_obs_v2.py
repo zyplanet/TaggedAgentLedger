@@ -474,3 +474,61 @@ def test_obs_df_never_blocks_initialize_on_large_store(tmp_path, monkeypatch):
             _t.sleep(0.02)
     finally:
         p.shutdown()
+
+
+def test_obs_df_build_waits_for_index_prewarm(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_MEMORY_DB", str(tmp_path / "seq.db"))
+    monkeypatch.setenv("HERMES_MEMORY_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_MEMORY_OBS", "1")
+    from core.obs import api as obs_api
+    from core.store import LedgerStore
+
+    # seed enough rows so prewarm is real work
+    seed = LedgerStore(tmp_path / "seq.db", force_branch="bigram")
+    for i in range(150):
+        seed.add(kind="fact", tags=["project:alpha"], text=f"部署 脚本 日志 超时 预热门控 第 {i} 条")
+    seed.close()
+    monkeypatch.setattr(LedgerProvider, "OBS_DF_SYNC_ROWS", 0)
+    orig = obs_api.build_df
+    seen = {"df_started": False}
+
+    def spy_df(texts):
+        # must be called only after ledger-index-prewarm finished
+        st = getattr(p, "_store", None)
+        assert st is not None and st.wait_warm(timeout=0) is True, "df started before prewarm finished"
+        seen["df_started"] = True
+        return orig(texts)
+
+    monkeypatch.setattr(obs_api, "build_df", spy_df)
+    p = _init(LedgerProvider())
+    try:
+        end = __import__("time").time() + 10
+        while not seen["df_started"] and __import__("time").time() < end:
+            __import__("time").sleep(0.02)
+        assert seen["df_started"]
+        assert p._obs_df is not None
+    finally:
+        p.shutdown()
+
+
+def test_immediate_prefetch_after_initialize_is_not_degraded(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_MEMORY_DB", str(tmp_path / "imm.db"))
+    monkeypatch.setenv("HERMES_MEMORY_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_MEMORY_OBS", "1")
+    from core.store import LedgerStore
+
+    seed = LedgerStore(tmp_path / "imm.db", force_branch="bigram")
+    for i in range(120):
+        seed.add(kind="fact", tags=["project:alpha"], text=f"部署 脚本 日志 超时报警 连接池 参数 第 {i} 条 gateway timeout")
+    seed.close()
+    p = _init(LedgerProvider())
+    try:
+        out = p.prefetch("部署 脚本 日志 超时报警 连接池", session_id="s1")
+        assert isinstance(out, str) and out.strip(), "immediate prefetch after initialize must not degrade to empty"
+        lr = p._last_recall or {}
+        assert not lr.get("deadline_hit")
+        tiers = lr.get("tiers") or []
+        assert len(tiers) == 4, "all four tiers must execute (no zero-trace degradation)"
+        assert any(int(t.get("candidates", 0)) > 0 for t in tiers), tiers
+    finally:
+        p.shutdown()

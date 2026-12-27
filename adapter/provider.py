@@ -542,8 +542,11 @@ class LedgerProvider(MemoryProvider):
                     self._init_error = f"{type(exc).__name__}: {exc}"
                     self._store = None
             self._init_obs()
-            self._refresh_obs_df_async()
             self._start_prewarm()
+            # df build is serialized AFTER the index prewarm (see _obs_df_worker):
+            # both retokenise the whole corpus; df only feeds rare-term proxies
+            # and must never steal the GIL from the recall prewarm.
+            self._refresh_obs_df_async()
 
     def _start_prewarm(self) -> None:
         """Kick the store's background single-flight index prewarm (P0-3).
@@ -806,6 +809,23 @@ class LedgerProvider(MemoryProvider):
                 self._obs_df = {}
                 self._obs_df_rows = 0
 
+    def _obs_df_worker(self) -> None:
+        """Background df build: wait for the index prewarm to finish first.
+
+        Serialization (designer ruling): prewarm on a 1x/2x store is the recall
+        critical path (2.1s/7-9s); the df retokenisation is ~30s of pure CPU on
+        the same GIL. Running both at once stretched prewarm from 2.1s to >40s
+        and the first prefetch degraded to an empty result. So this thread
+        blocks on wait_warm() first, and only then builds the df table.
+        """
+        store = self._store
+        try:
+            if store is not None:
+                store.wait_warm(timeout=180.0)
+        except Exception:
+            pass
+        self._refresh_obs_df()
+
     def _refresh_obs_df_async(self, *, only_if_empty: bool = False) -> bool:
         """Background df refresh: initialize/first recall never block on 30s of
         tokenisation (6274 rows ~33s); the table fills in on a daemon thread
@@ -829,7 +849,7 @@ class LedgerProvider(MemoryProvider):
             if self._obs_df_thread is not None and self._obs_df_thread.is_alive():
                 return True
             t = threading.Thread(
-                target=self._refresh_obs_df,
+                target=self._obs_df_worker,
                 name=_obs_api.DF_BACKGROUND_NAME,
                 daemon=True,
             )
