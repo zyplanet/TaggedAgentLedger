@@ -19,8 +19,8 @@ memory provider 插件：每条记忆是一行带**种类（kind）+ 标签（ta
 
 ## 看它跑起来
 
-下面是**干净临时库现场跑**的真实输出（`tests/acceptance/readme_demo/readme_demo2.py`，
-不含任何线上数据，路径与 id 已缩短）：
+下面是**干净临时库现场跑**的真实输出节选（`tests/acceptance/readme_demo/readme_demo2.py`，
+不含任何线上数据，路径与 id 已缩短；脚本还会打印 `memory_add` 与 `memory_stats` 节选）：
 
 ```text
 $ python tests/acceptance/readme_demo/readme_demo2.py
