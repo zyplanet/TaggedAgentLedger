@@ -13,8 +13,9 @@ Agent 跨会话要记事：用户偏好、项目背景、做过的决定。全�
 
 TaggedAgentLedger 是 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的一个
 memory provider 插件。每条记忆是一行带**种类（kind）+ 标签（tags）**的文本，存在本地 SQLite；
-召回按**会话 → 项目 → 画像 → 全局**四层做 BM25 检索，每次最多注入 10 条，不会把别的项目、
-别的会话的记忆串进来。每次召回还会在旁边的 `ledger_obs.db` 里留一条结构化事件：命中了哪几层、
+召回按**会话 → 项目 → 画像 → 全局**四层做 BM25 检索，每次最多注入 10 条。前三层按
+会话 / 项目 / 画像严格门控，第四层 `global` 是不分作用域的全库兜底（默认最多占 3 条）——
+跨项目、跨会话的记忆只从 global 层来。每次召回还会在旁边的 `ledger_obs.db` 里留一条结构化事件：命中了哪几层、
 丢了多少候选、耗时多少——出了问题能直接回答“为什么这条没召回”“哪类查询总落空”“该拧哪个旋钮”。
 
 整套东西纯本地运行：无网络、无 embedding、无 LLM 调用；打开或关闭观测，召回结果逐位一致（有测试守着）。
@@ -23,13 +24,14 @@ memory provider 插件。每条记忆是一行带**种类（kind）+ 标签（ta
 
 - **四级分层召回**：`session → project → profile → global` 各建独立 BM25 索引，每层有预算
   （默认 `(2, 3, 2, 3)`），没用完的顺延给下一层；`jieba` 可用时中文走词级分词，否则 bigram 兜底。
-- **标签门控是强制的**：没有标签写不进去；召回只在自己作用域里找。
+- **标签门控是强制的**：没有标签写不进去；前三层（会话 / 项目 / 画像）只在各自作用域里找，
+  第四层 `global` 是全库兜底（默认最多 3 条），跨项目记忆只从这里来。
 - **生命周期完整**：`supersede`（版本递增、旧 id 重定向）/ `delete`（进墓地）/ `restore` /
   `decay` / `prune` / `duplicates`（simhash + 内容哈希的重复候选）。
 - **注入账本**：记住某个会话已经注入过哪条记忆的哪个版本，同一个会话不会反复收到同一条；
   压缩折叠后会按载体行（carrier line）重新对账。
 - **归档器**：把 Hermes `state.db` 里的历史会话消息确定性归档成记忆。滚动窗口（默认 72 小时）
-  或固定某一天，幂等水位线，逐会话对账等式；由每 3 小时一次的零模型 cron 任务触发。
+  或固定某一天，幂等水位线，逐会话对账等式；由零模型 cron 注册（本机每 3 小时一次）。
 - **可观测 sidecar + 热分析 CLI**：`recall_event` 事件保留 14 天，日汇总保留 180 天，
   文件硬上限 20MB；`health / advice / bad-queries / why-memory / why-query / trace` 直接出结论。
 - **冷启动有预算**：首次查询最多等后台预热 7 秒（两段式：全局索引先就绪），等不到就降级返回，
@@ -103,7 +105,7 @@ memory:
 | 工具 | 作用 |
 |---|---|
 | `memory_search` | 主动检索：`query`（超 2000 字按头尾截断）、可选 `tags` / `kind` / `tiers=true`（四层）；默认 2s 宽松截止，超时返回已得部分 |
-| `memory_add` | 写入一条记忆：`kind` + 至少一个 `tag` + `text`（≤100k 字） |
+| `memory_add` | 写入一条记忆：`kind` + 至少一个 `tag` + `text`（≤100k 字，超限报错） |
 | `memory_supersede` | 用新版本替换旧记忆，旧 id 重定向到新 id |
 | `memory_delete` | 移入墓地（记墓碑，次日归档不会把它插回来） |
 | `memory_restore` | 从墓地按 id 原样恢复 |
@@ -152,6 +154,10 @@ verdict         : 2 items flagged -> see Q4
 
 ## 配置（常用环境变量）
 
+四个时间预算各管一段、实际生效取当时最紧的那个：**工具层 2s 宽松截止**（`memory_search`）/
+**入口 7s 整通墙钟**（含预热等待，超时降级）/ **单次 `tiered_search` 内部 4s 截止** /
+**预热等待 ≤7s 且被入口剩余时间封顶**。
+
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `LEDGER_TIER_BUDGETS` | `2,3,2,3` | 四层预算（session,project,profile,global） |
@@ -181,16 +187,16 @@ python -m adapter.archiver --hermes-root <HERMES_ROOT> --lookback-hours 168 --re
 python -m adapter.archiver --hermes-root <HERMES_ROOT>
 ```
 
-cron 任务体是 `plugin/ledger/cron/ledger_archive.py`，由 Hermes 的零模型 cron 每 3 小时触发一次：
+cron 任务体是 `plugin/ledger/cron/ledger_archive.py`，由 Hermes 的零模型 cron 注册（本机每 3 小时一次）：
 先归档，再顺手做 obs 的 rollup 与保留/容量清理（obs 失败不影响归档结果）。
 窗口模式是 `[now-Nh, now)`；也可以 `--date YYYY-MM-DD` 补固定某天。
 
 ## 设计原则
 
 - **fail-open**：观测全部 try/except，失败只累加 `suppressed_writes`，召回永远不受影响。
-- **有界**：事件字段限长、sidecar 20MB 硬上限、14 天 raw / 180 天 daily、单次召回 7s 墙钟。
+- **有界**：事件字段限长、sidecar 20MB 硬上限、观测原始事件 14 天 / 日汇总 180 天、单次召回 7s 墙钟。
 - **只诊断不行动**：报告只给“实测值 + 旋钮 + 证据 + 复核命令”，不自动改记忆、不改配置。
-- **口径可复算**：分位由固定桶直方图落库后插值（带 `_est`），raw 与 daily 不双计。
+- **口径可复算**：分位由固定桶直方图落库后插值（带 `_est`），观测原始事件与日汇总不双计。
 - **旧库显式失败**：schema 漂移会明确报 `stale obs schema: missing …`，不静默丢事件。
 
 ## 测试
@@ -209,7 +215,7 @@ python tests/venv_smoke.py      # 仅标准库环境（bigram 分支）冒烟
 - 单人、单机、本地 SQLite（WAL）；并发安全限于单进程多线程，不是分布式存储或多租户服务。
 - 不是向量库：召回基于 BM25 + 标签门控，不做 embedding、不调用模型。
 - 代理信号（`lexical_reuse` / `searched_again`）是启发式代理，不是因果判断；死记忆/冗余记忆只给候选清单。
-- `why-memory` / `why-query` 的逐事件回放只在 14 天 raw 窗口内可用；更早只能看日汇总。
+- `why-memory` / `why-query` 的逐事件回放只在 14 天观测窗口内可用；更早只能看日汇总。
 - 多个 provider 实例同时冷启动时共享索引/进程内快照的改造（`IndexRegistry`）还在进行中；
   当前默认 `inproc`，每个 provider 实例各自预热。
 - `LEDGER_TRANSPORT=service` 的服务化骨架已就位但默认不启用，协议兼容与 2× 库预热仍在推进。
