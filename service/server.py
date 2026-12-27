@@ -28,12 +28,18 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 SERVER_VERSION = "0.1.0-skeleton"
-MAX_BODY_CHARS = 1_048_576
+# contract 3 §4 resource bounds (stdlib only, tested one each)
+MAX_BODY_CHARS = 4 * 1024 * 1024  # Content-Length cap; 413 without reading the body
+MAX_QUERY_CHARS = 200_000  # prefetch.query raw length checked BEFORE cleaning/tokenising
+MAX_TOOL_ARGS_CHARS = 1_048_576  # tool.call args serialised JSON cap
+MAX_INFLIGHT = 16  # in-flight requests (incl. those already abandoned by the client) -> 503
+MAX_INSTANCES = 32  # LRU eviction calls the victim's shutdown() (releases its registry ref)
 IDEM_TTL_S = 600.0
 IDEM_MAX = 1024
 WRITE_METHODS = frozenset(
     {"sync_turn", "tool.call", "anchor.carrier", "memory.write", "session.end"}
 )
+READ_ONLY_MAINTENANCE = frozenset({"maintenance.archive"})
 DRAIN_TIMEOUT_S = 5.0
 METHODS = frozenset(
     {
@@ -50,6 +56,7 @@ METHODS = frozenset(
         "turn.start",
         "tool.call",
         "tools.list",
+        "maintenance.archive",
         "service.stop",
     }
 )
@@ -89,6 +96,8 @@ class ServiceState:
         self.port: int = 0
         self.lock = threading.RLock()
         self.instances: dict[str, Any] = {}
+        self.instance_order: list[str] = []  # LRU: oldest first (MAX_INSTANCES eviction)
+        self.inflight = threading.BoundedSemaphore(MAX_INFLIGHT)
         self._idem: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._idem_order: list[tuple[str, str]] = []
         self.service_json = self.state_dir / "service.json"
@@ -179,9 +188,16 @@ class ServiceState:
     def provider(self, instance: str):
         with self.lock:
             provider = self.instances.get(instance)
+            if provider is not None and instance in self.instance_order:
+                self.instance_order.remove(instance)
+                self.instance_order.append(instance)  # LRU touch
         if provider is None:
             raise ProtocolError(400, "bad_request", f"unknown instance {instance!r}")
         return provider
+
+    def _drop_instance_locked(self, instance_id: str):
+        self.instance_order = [i for i in self.instance_order if i != instance_id]
+        return self.instances.pop(instance_id, None)
 
     def close_all(self) -> None:
         with self.lock:
@@ -198,6 +214,52 @@ def _make_provider():
     from adapter.provider import LedgerProvider  # service process only
 
     return LedgerProvider()
+
+
+def _maintenance_archive(params: dict[str, Any]) -> dict[str, Any]:
+    """Contract 3 §3.1 single writer: the SERVICE process runs the archiver.
+
+    The cron script becomes a thin HTTP client (no DB write connection of its
+    own). The store opened here lives in the service process, same as every
+    other writer; obs rollup/retention run right after (own try/except).
+    """
+    from adapter.archiver import archive, render_markdown
+    from core.store import LedgerStore
+
+    store = LedgerStore()  # service process = the single DB writer
+    try:
+        report = archive(
+            store,
+            str(params.get("hermes_root") or ""),
+            since=float(params.get("since") or 0.0),
+            until=float(params.get("until") or 0.0),
+            dry_run=bool(params.get("dry_run") or False),
+            profiles=list(params.get("profiles") or []) or None,
+            window_mode=str(params.get("window_mode") or "date"),
+            lookback_hours=params.get("lookback_hours"),
+            warning=params.get("warning"),
+        )
+        db_path = str(store.path)
+        markdown = render_markdown(report)
+    finally:
+        store.close()
+    obs_note = "obs skipped (dry_run)" if bool(params.get("dry_run") or False) else _server_obs_maintenance()
+    return {"report": report, "markdown": markdown, "db_path": db_path, "obs_note": obs_note}
+
+
+def _server_obs_maintenance() -> str:
+    try:
+        from core.obs.rollup import maintenance as obs_maintenance
+        from core.obs.store import ObsStore
+
+        obs = ObsStore()
+        try:
+            out = obs_maintenance(obs)
+        finally:
+            obs.close()
+        return f"obs maintenance ok (rolled={len(out.get('rolled_days') or [])})"
+    except Exception as exc:  # noqa: BLE001 - never affects the archive result
+        return f"obs maintenance failed: {type(exc).__name__}: {exc}"
 
 
 def _dispatch(state: ServiceState, method: str, instance: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -223,8 +285,20 @@ def _dispatch(state: ServiceState, method: str, instance: str, params: dict[str,
         provider = _make_provider()
         provider.initialize(session_id, **kwargs)
         instance_id = uuid.uuid4().hex[:16]
+        evicted: list[Any] = []
         with state.lock:
+            while len(state.instances) >= MAX_INSTANCES and state.instance_order:
+                victim = state.instance_order[0]
+                gone = state._drop_instance_locked(victim)
+                if gone is not None:
+                    evicted.append(gone)
             state.instances[instance_id] = provider
+            state.instance_order.append(instance_id)
+        for gone in evicted:  # outside the lock: shutdown closes the store / releases ref
+            try:
+                gone.shutdown()
+            except Exception:
+                pass
         return {
             "instance_id": instance_id,
             "tool_schemas": provider.get_tool_schemas(),
@@ -242,7 +316,7 @@ def _dispatch(state: ServiceState, method: str, instance: str, params: dict[str,
         }
     if method == "instance.shutdown":
         with state.lock:
-            provider = state.instances.pop(instance or str(params.get("instance_id") or ""), None)
+            provider = state._drop_instance_locked(instance or str(params.get("instance_id") or ""))
         if provider is not None:
             try:
                 provider.shutdown()
@@ -252,15 +326,26 @@ def _dispatch(state: ServiceState, method: str, instance: str, params: dict[str,
     if method == "tools.list":
         schemas = state.provider(instance).get_tool_schemas() if instance else []
         return {"schemas": schemas}
+    if method == "maintenance.archive":
+        return _maintenance_archive(params)
     if method == "service.stop":
         state.request_stop()
         return {"ok": True, "stopping": True, "pid": state.pid}
 
     provider = state.provider(instance)
     if method == "prefetch":
-        query = str(params.get("query") or "")
+        query = params.get("query")
+        query = "" if query is None else str(query)
+        if len(query) > MAX_QUERY_CHARS:
+            raise ProtocolError(400, "bad_request", f"prefetch.query over {MAX_QUERY_CHARS} chars")
+        budget_raw = params.get("budget_ms")
+        budget_ms: int | None = None
+        if budget_raw is not None:
+            if isinstance(budget_raw, bool) or not isinstance(budget_raw, (int, float)):
+                raise ProtocolError(400, "bad_request", "prefetch.budget_ms must be a number")
+            budget_ms = int(budget_raw)
         sid = str(params.get("session_id") or "")
-        text = provider.prefetch(query, session_id=sid)
+        text = provider.prefetch(query, session_id=sid, budget_ms=budget_ms, service_budget=True)
         lr = dict(getattr(provider, "_last_recall", None) or {})
         from core.query_clean import clean_prefetch_query
 
@@ -327,6 +412,8 @@ def _dispatch(state: ServiceState, method: str, instance: str, params: dict[str,
     if method == "tool.call":
         tool = str(params.get("tool") or "")
         args = params.get("args")
+        if len(json.dumps(args if isinstance(args, dict) else {}, ensure_ascii=False)) > MAX_TOOL_ARGS_CHARS:
+            raise ProtocolError(400, "bad_request", f"tool.call args over {MAX_TOOL_ARGS_CHARS} chars")
         out = provider.handle_tool_call(tool, args if isinstance(args, dict) else {})
         return {"content": out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)}
     raise ProtocolError(404, "unknown_method", f"unknown method {method!r}")
@@ -381,6 +468,9 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         state: ServiceState = self.server.state  # type: ignore[attr-defined]
         state.enter_request()
         try:
+            if self.path.split("?", 1)[0].startswith("/v2"):
+                self._error(400, "unsupported_version", "server speaks protocol v1; /v2 is not supported")
+                return
             if self.path.split("?", 1)[0].rstrip("/") == "/v1/health":
                 self._send(200, {"id": "", "ok": True, "result": state.health_payload()})
                 return
@@ -401,6 +491,9 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             return
         state: ServiceState = self.server.state  # type: ignore[attr-defined]
         path = self.path.split("?", 1)[0]
+        if path.startswith("/v2"):
+            self._error(400, "unsupported_version", "server speaks protocol v1; /v2 is not supported")
+            return
         if not path.startswith("/v1/"):
             self._error(404, "unknown_method", f"unknown path {path!r}")
             return
@@ -438,6 +531,10 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             if cached is not None:
                 self._send(200, {"id": req_id, "ok": True, "result": cached})
                 return
+        if not state.inflight.acquire(blocking=False):
+            self._error(503, "overloaded", f"more than {MAX_INFLIGHT} requests in flight",
+                        retryable=True, req_id=req_id)
+            return
         try:
             result = _dispatch(state, method, instance, params)
         except ProtocolError as exc:
@@ -451,6 +548,8 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                 log.exception("method %s failed", method)
                 self._error(500, "internal", f"{name}: {exc}", req_id=req_id)
             return
+        finally:
+            state.inflight.release()
         if method in WRITE_METHODS:
             state.idem_store(instance or str(params.get("instance_id") or ""), req_id, result)
         self._send(200, {"id": req_id, "ok": True, "result": result})

@@ -2808,6 +2808,7 @@ class LedgerStore:
         deadline_ms: float | None = None,
         warm_wait_ms: float | None = None,
         entry_budget_ms: float | None = None,
+        phase_extra: Mapping[str, Any] | None = None,
     ) -> TieredResult:
         """Four-tier search: session → project → profile → global.
 
@@ -2911,7 +2912,7 @@ class LedgerStore:
             return self._degraded_tiered(
                 query, tiers, budgets, carry_over,
                 started=started, prepare_ms=prepare_ms, lock_wait_ms=0.0,
-                warm_ready=False,
+                warm_ready=False, extra=phase_extra,
             )
         # batch2c: a timed-out prepare (or an observed crossing of entry -
         # reserve) runs under the hard deadline (entry + reserve) and marks the
@@ -2939,7 +2940,7 @@ class LedgerStore:
                 return self._degraded_tiered(
                     query, tiers, budgets, carry_over,
                     started=started, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
-                    warm_ready=False,
+                    warm_ready=False, extra=phase_extra,
                 )
             stale = stale_state is not None
         depth = getattr(self._tls, "search_depth", 0)
@@ -3004,7 +3005,8 @@ class LedgerStore:
             self._tls.skip_sync = prev_skip
             self._tls.read_state = prev_state
             self._tls.search_depth = depth
-        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms)
+        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
+                                  extra=phase_extra)
 
     def _degraded_tiered(
         self,
@@ -3017,6 +3019,7 @@ class LedgerStore:
         prepare_ms: float,
         lock_wait_ms: float,
         warm_ready: bool,
+        extra: Mapping[str, Any] | None = None,
     ) -> TieredResult:
         """Zero-evidence return for an entry/prepare checkpoint timeout."""
         duration = round((time.perf_counter() - started) * 1000.0, 3)
@@ -3030,10 +3033,16 @@ class LedgerStore:
             warm_ready=bool(warm_ready),
             build_ms=0.0,
         )
-        return self._finish_phase(res, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms)
+        return self._finish_phase(res, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
+                                  extra=extra)
 
-    def _finish_phase(self, res: TieredResult, *, prepare_ms: float, lock_wait_ms: float) -> TieredResult:
-        """Attach the frozen phase attribution (phase_json keys)."""
+    def _finish_phase(self, res: TieredResult, *, prepare_ms: float, lock_wait_ms: float,
+                      extra: Mapping[str, Any] | None = None) -> TieredResult:
+        """Attach the frozen phase attribution (phase_json keys).
+
+        ``extra`` carries the optional contract 3 budget keys
+        (``budget_source`` / ``client_budget_ms``); inproc callers that pass
+        nothing keep exactly the six frozen keys."""
         pm = round(float(prepare_ms), 3)
         lm = round(float(lock_wait_ms), 3)
         tiers_ms = round(sum(float(t.duration_ms or 0.0) for t in res.tiers), 3)
@@ -3046,7 +3055,7 @@ class LedgerStore:
         other = round(
             max(0.0, float(res.duration_ms) - float(res.build_ms) - pm - lm - tiers_ms), 3
         )
-        res.phase = {
+        phase = {
             "prepare_ms": pm,
             "lock_wait_ms": lm,
             "tiers_ms": tiers_ms,
@@ -3054,6 +3063,9 @@ class LedgerStore:
             "sync": sync,
             "dirty": dirty,
         }
+        if extra:
+            phase.update(dict(extra))
+        res.phase = phase
         return res
 
     def _tiered_search_run(

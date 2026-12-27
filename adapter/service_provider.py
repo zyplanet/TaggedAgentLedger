@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from typing import Any, Optional
 
 from agent.memory_provider import MemoryProvider, RecallStatus
@@ -15,6 +16,11 @@ from agent.memory_provider import MemoryProvider, RecallStatus
 from adapter.service_client import ServiceClient, ServiceError
 
 PROVIDER_LABEL = "ledger"
+# contract 3 §3.2 budget chain: host join 8000 > adapter client timeout 7600
+# (= server nominal entry ceiling 7400 + 200ms RPC/scheduling) > server
+# effective entry <= 7000. Timeouts are NOT retried; only a connection reset
+# before any response byte is retried once (in ServiceClient.call).
+PREFETCH_TIMEOUT_S = 7.6
 
 
 class ServiceLedgerProvider(MemoryProvider):
@@ -91,11 +97,13 @@ class ServiceLedgerProvider(MemoryProvider):
         instance = self._instance
         if not instance:
             return ""
+        started = time.monotonic()
+        budget_ms = int(max(0.0, PREFETCH_TIMEOUT_S * 1000.0 - (time.monotonic() - started) * 1000.0))
         res = self._client.call_degraded(
             "prefetch",
             instance,
-            {"query": query or "", "session_id": session_id or ""},
-            timeout=7.0,
+            {"query": query or "", "session_id": session_id or "", "budget_ms": budget_ms},
+            timeout=PREFETCH_TIMEOUT_S,
             default=None,
         )
         if not isinstance(res, dict):

@@ -656,7 +656,8 @@ class LedgerProvider(MemoryProvider):
             "profile": self._profile,
         }
 
-    def _run_search(self, query: str, session_id: str) -> TieredResult:
+    def _run_search(self, query: str, session_id: str, *,
+                    entry_budget_ms: float | None = None) -> TieredResult:
         assert self._store is not None
         cold = not self._search_warm
         self._search_warm = True
@@ -669,6 +670,7 @@ class LedgerProvider(MemoryProvider):
             min_coverage=self._min_coverage,
             deadline_ms=self._deadline_ms,
             warm_wait_ms=self._warm_wait_ms,
+            entry_budget_ms=entry_budget_ms,
         )
         try:
             result.cold_start = cold  # E30-2 diagnostic: first search builds the index
@@ -706,9 +708,26 @@ class LedgerProvider(MemoryProvider):
         cached_query, result = entry
         return result if cached_query == query else None
 
-    def prefetch(self, query: str, *, session_id: str = "") -> str:
+    def prefetch(self, query: str, *, session_id: str = "", budget_ms: int | None = None,
+                 service_budget: bool = False) -> str:
+        """Prefetch. ``budget_ms`` (contract 3 §3.2, additive, service transport):
+        client remaining wall clock; effective entry budget =
+        min(ENTRY_BUDGET_MS, budget_ms - 200), clamped to 0 (= degrade at once).
+        ``service_budget=True`` records the two additive phase keys even when no
+        client budget was sent (``budget_source="default"``)."""
         sid = session_id or self._session_id
         store = self._store
+        entry_budget: float | None = None
+        phase_extra: dict[str, Any] | None = None
+        if budget_ms is not None or service_budget:
+            from core.store import ENTRY_BUDGET_MS
+
+            if budget_ms is not None:
+                b = int(budget_ms)
+                entry_budget = float(max(0, min(ENTRY_BUDGET_MS, b - 200)))
+                phase_extra = {"budget_source": "client", "client_budget_ms": max(0, b)}
+            else:
+                phase_extra = {"budget_source": "default", "client_budget_ms": 0}
         cleaned = clean_prefetch_query(query)
         used = cleaned.text
         used_flags = cleaned.flags
@@ -728,7 +747,9 @@ class LedgerProvider(MemoryProvider):
             if cached_result is not None:
                 result, cached = cached_result, True
             else:
-                result = self._run_search(used, sid)
+                result = self._run_search(used, sid, entry_budget_ms=entry_budget)
+            if phase_extra is not None and result is not None:
+                result.phase = {**(result.phase or {}), **phase_extra}
             # Render every candidate line BEFORE the ledger write: a formatting error
             # must leave no ledger row behind (P1-7).
             line_for = {ev.memory_id: self._evidence_line(ev, used) for ev in result.evidence}

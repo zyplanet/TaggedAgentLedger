@@ -1,0 +1,23 @@
+{
+ "id": "<uuid>",
+ "ok": true,
+ "result": {
+  "instance_id": "<16 hex>",
+  "tool_schemas": [
+   "<schemas>"
+  ],
+  "system_prompt_block": "<text>",
+  "backup_paths": [
+   "<path>"
+  ],
+  "protocol": 1,
+  "capabilities": [
+   "prefetch",
+   "queue_prefetch",
+   "sync_turn",
+   "tools",
+   "anchor",
+   "sessions"
+  ]
+ }
+}
