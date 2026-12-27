@@ -49,6 +49,7 @@ from core.taxonomy import (
     normalize_tags,
 )
 from core.models import Evidence, Memory, SearchResult, TieredResult, TierTrace
+from core.index_registry import SharedState, registry as _index_registry
 
 MAX_CONTENT_CHARS = 100_000
 # Raised from 1000 so one retention trim pass (global cap 5000) leaves every
@@ -117,6 +118,10 @@ DEGRADED_GLOBAL_FLOOR_CANDIDATES = 100
 # Escalate 1500 -> 3000 only when enough wall time remains before the hard
 # deadline to fit the second scoring pass.
 DEGRADED_ESCALATION_MIN_REMAINING_MS = 450.0
+# Degraded floor pass only: score against at most this many present query
+# terms (most selective first) so the vendor search's candidate loop stays
+# bounded under GIL contention; normal path always uses the full query.
+DEGRADED_QUERY_TERMS = 6
 
 
 def parse_deadline_ms(
@@ -467,6 +472,13 @@ class LedgerStore:
         busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
         in_memory: bool = False,
     ) -> None:
+        # Shared-index state is proxied through properties on the class; start
+        # with a private bundle, then adopt the registry Entry's shared state
+        # once the key (realpath(db_path), branch) is known.
+        object.__setattr__(self, "_state", SharedState())
+        object.__setattr__(self, "_entry", None)
+        self._writer_token = id(self)
+        self._closed = False
         self._in_memory = bool(in_memory)
         if in_memory:
             self.path = Path(":memory:")  # A14: dry-run must not create file or directory
@@ -540,6 +552,15 @@ class LedgerStore:
         # re-entrancy marker: >0 while this thread holds ``_search_lock`` in
         # search/tiered_search (nested prepare calls skip waiting)
         self._tls = threading.local()
+        # batch3: attach to the process-wide IndexRegistry so every store on
+        # the same (realpath(db_path), branch) shares ONE index state / prewarm.
+        if not self._in_memory:
+            entry = _index_registry.attach(self.path, self._branch)
+            object.__setattr__(self, "_entry", entry)
+            object.__setattr__(self, "_state", entry.state)
+        # per-connection last seen PRAGMA data_version (data_version is a
+        # per-connection signal, never comparable across connections)
+        self._dv_seen = self.conn.execute("PRAGMA data_version").fetchone()[0]
 
     # -- connection / transactions ------------------------------------------
 
@@ -550,9 +571,24 @@ class LedgerStore:
         self.close()
 
     def close(self) -> None:
+        """Close the connection and release this store's registry reference.
+
+        Idempotent. Closing store A never affects store B on the same key; the
+        last release cancels a warming worker and drops the registry entry.
+        """
+        if self._closed:
+            return
+        self._closed = True
         with self._search_lock:
             with self._conn_lock:
-                self.conn.close()
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+        entry = self._entry
+        self._entry = None
+        if entry is not None:
+            _index_registry.release(entry)
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -576,6 +612,7 @@ class LedgerStore:
                     # wholesale scope-cache clear here).
                     self._dirty = True
                     self._write_gen += 1
+                    self._state.last_writer = self._writer_token
                 raise
             else:
                 self._tx_depth -= 1
@@ -599,6 +636,11 @@ class LedgerStore:
         with self._conn_lock:
             self._dirty = True
             self._write_gen += 1
+            self._state.last_writer = self._writer_token
+            entry = self._entry
+            if entry is not None:
+                # a write publishes a new epoch (registry.stats().epoch)
+                entry.epoch += 1
 
     def backup_paths(self) -> list[str]:
         from core.paths import backup_paths
@@ -862,7 +904,7 @@ class LedgerStore:
         """
         with self._conn_lock:
             dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-            if self._index is not None and not self._dirty and dv == self._data_version:
+            if self._index is not None and not self._dirty and dv == self._dv_seen:
                 return "clean"
             if self._index is None or self._snapshot is None:
                 return "full"
@@ -1049,7 +1091,7 @@ class LedgerStore:
         with self._search_lock:
             with self._conn_lock:
                 dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                if self._index is not None and not self._dirty and dv == self._data_version:
+                if self._index is not None and not self._dirty and dv == self._dv_seen:
                     # leave _last_sync_kind/_last_dirty_kind as the last real
                     # sync outcome so a multi-tier call still reports why it
                     # had to sync on the first tier
@@ -1057,6 +1099,7 @@ class LedgerStore:
                 t0 = time.perf_counter()
                 meta_rows = self._meta_rows()
             self._invalidate(meta_rows, dv)
+            self._dv_seen = dv
             return (time.perf_counter() - t0) * 1000.0
 
     def _fetch_rows(self, ids: Sequence[str]) -> dict[str, Memory]:
@@ -1143,8 +1186,13 @@ class LedgerStore:
         new_meta = {r["id"]: self._meta_key(r) for r in meta_rows}
         old_meta = self._snapshot
         old_order = self._row_order
-        local_dirty = self._write_gen != self._synced_gen
-        external_dirty = self._data_version is not None and dv != self._data_version
+        pending = self._write_gen != self._synced_gen
+        writer = getattr(self._state, "last_writer", None)
+        local_dirty = pending and (writer is None or writer == self._writer_token)
+        external_dirty = (
+            (pending and writer is not None and writer != self._writer_token)
+            or (self._data_version is not None and dv != self._data_version)
+        )
         self._last_dirty_kind = (
             "both" if local_dirty and external_dirty
             else "local" if local_dirty
@@ -1368,43 +1416,58 @@ class LedgerStore:
     ) -> None:
         """Start the background single-flight prewarm (global index + scopes).
 
-        Scope requests are UNIONED across calls (idempotent): provider B's
-        initialize merges its session/project/profile scopes into a shared
-        store's prewarm instead of losing them. Any search path goes through
-        ``prepare`` which requests its scopes here and waits/degrade, so the
-        request thread never builds a scope BM25 synchronously (#3b).
+        Scope requests are UNIONED across calls (idempotent) into the shared
+        registry entry, so four provider instances on the same db+branch share
+        ONE worker / ONE build (``build_count == 1``). Any search path goes
+        through ``prepare`` which requests its scopes here and waits/degrade,
+        so the request thread never builds a scope BM25 synchronously (#3b).
 
         The worker snapshots SQLite, builds the global index (and the requested
         scope caches) in chunks with vendor ``add_document`` yielding the GIL
         between chunks without holding a lock, then installs atomically if the
-        DB did not change meanwhile. Requests wait on ``self._warm_done``
-        (``wait_warm``) instead of competing with it.
+        DB did not change meanwhile. Requests wait on the shared
+        ``_warm_done`` event (``wait_warm``) instead of competing with it.
         """
         arg_keys = self._normalize_scope_keys(scopes)
-        with self._search_lock:
-            self._warm_scope_keys.update(arg_keys)
-            with self._conn_lock:
-                gen = self._write_gen
-            if self._warming:
-                return  # the running worker picks the union up
-            if self._index is not None and not self._dirty:
-                pending = [k for k in self._warm_scope_keys if k not in self._scope_cache]
-                if not pending:
-                    ev = threading.Event()
-                    ev.set()
-                    self._warm_done = ev
-                    return
-            self._warming = True
-            self._warm_done = threading.Event()
-            self._warm_write_gen = gen
-            thread = threading.Thread(
-                target=self._prewarm_worker,
-                args=(list(scopes),),
-                name="ledger-index-prewarm",
-                daemon=True,
-            )
-            self._warm_thread = thread
-        thread.start()
+        entry = self._entry
+
+        def _try_start() -> threading.Thread | None:
+            with self._search_lock:
+                self._warm_scope_keys.update(arg_keys)
+                with self._conn_lock:
+                    gen = self._write_gen
+                if self._warming:
+                    return None  # the running worker picks the union up
+                if self._index is not None and not self._dirty:
+                    pending = [k for k in self._warm_scope_keys if k not in self._scope_cache]
+                    if not pending:
+                        ev = threading.Event()
+                        ev.set()
+                        self._warm_done = ev
+                        return None
+                self._warming = True
+                self._warm_done = threading.Event()
+                self._warm_write_gen = gen
+                thread = threading.Thread(
+                    target=self._prewarm_worker,
+                    args=(list(scopes),),
+                    name="ledger-index-prewarm",
+                    daemon=True,
+                )
+                self._warm_thread = thread
+                if entry is not None:
+                    entry.warm_threads += 1
+                    entry.warm_thread = thread
+                return thread
+
+        if entry is not None:
+            # single-flight across all attached stores (G3 build_count == 1)
+            with entry.build_lock:
+                thread = _try_start()
+        else:
+            thread = _try_start()
+        if thread is not None:
+            thread.start()
 
     def wait_warm(self, timeout: float | None = None) -> bool:
         """Wait for the background prewarm; True when no prewarm is pending."""
@@ -1420,8 +1483,11 @@ class LedgerStore:
     def _prewarm_worker(
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
     ) -> None:
+        entry = self._entry
         try:
             for _attempt in range(4):
+                if entry is not None and entry.cancel.is_set():
+                    return  # cancelled: never publish a state into a dead entry
                 if not self._prewarm_once(scopes):
                     continue
                 with self._search_lock:
@@ -1448,10 +1514,17 @@ class LedgerStore:
         return not info["branch_switch"] and not info["removed"] and info["order_ok"]
 
     def _build_scope_index(self, members: list[str], tokens_map) -> object:
-        """Chunked, GIL-yielding BM25 build over ``members`` (private object)."""
+        """Chunked, GIL-yielding BM25 build over ``members`` (private object).
+
+        Returns None when the registry entry was cancelled mid-build (the
+        cancelled build must never be published).
+        """
+        entry = self._entry
         idx = retrieval.build_index([], force_branch=self._force_branch)
         last_y = time.perf_counter()
         for n, mid in enumerate(members):
+            if (n + 1) % self.PREWARM_CHUNK == 0 and entry is not None and entry.cancel.is_set():
+                return None
             idx.add_document(mid, tokens_map[mid])
             if (n + 1) % self.PREWARM_CHUNK == 0 or time.perf_counter() - last_y >= self.YIELD_INTERVAL_S:
                 _yield_gil()
@@ -1481,6 +1554,9 @@ class LedgerStore:
         into the permanent generation).
         """
         arg_keys = self._normalize_scope_keys(scopes)
+        entry = self._entry
+        if entry is not None and entry.cancel.is_set():
+            return False
         with self._search_lock:
             self._warm_scope_keys.update(arg_keys)
             with self._conn_lock:
@@ -1494,6 +1570,7 @@ class LedgerStore:
                 # (never in the request thread) so the clean fast path below
                 # can build any missing scopes without a full global rebuild
                 self._invalidate(meta_rows, dv)
+                self._dv_seen = dv
                 idx = self._index
                 dirty = self._dirty
             pending_scopes = [k for k in self._warm_scope_keys if k not in self._scope_cache]
@@ -1509,6 +1586,8 @@ class LedgerStore:
         snapshot_rows: list[sqlite3.Row] = []
         rows: list[Memory] = []
         while True:
+            if entry is not None and entry.cancel.is_set():
+                return False
             with self._conn_lock:
                 chunk = self.conn.execute(
                     f"SELECT {_MEMORY_COLS}, token_branch, rowid AS _rid FROM memories"
@@ -1543,6 +1622,8 @@ class LedgerStore:
             recomputed: list[tuple[str, list[str]]] = []
             last_yield = time.perf_counter()
             for n, mem in enumerate(rows):
+                if (n + 1) % 8 == 0 and entry is not None and entry.cancel.is_set():
+                    return False
                 meta = new_meta[mem.id]
                 tok_str, tok_branch = tokens_by_id.get(mem.id, ("", ""))
                 if tok_str and tok_branch == self._branch:
@@ -1560,6 +1641,8 @@ class LedgerStore:
             rows_map = {m.id: m for m in rows}
 
             index = self._build_scope_index(list(new_order), tokens)
+            if index is None:  # cancelled while building
+                return False
         finally:
             # restore GC only for the scope of this build; even on exception.
             # No explicit full gc.collect() here (designer ruling): gen0
@@ -1567,35 +1650,49 @@ class LedgerStore:
             if gc_was_enabled:
                 gc.enable()
 
-        # Phase 1: atomic install of the GLOBAL index only.
-        with self._search_lock:
-            with self._conn_lock:
-                dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
-                gen2 = self._write_gen
-                dirty2 = self._dirty
-            if dv2 != dv or gen2 != gen:
-                return False  # DB moved while building: drop and retry
-            if self._index is not None and not dirty2:
-                return True  # someone else already synced
-            # A full rebuild invalidates every cached scope (idf changes);
-            # phase 2 rebuilds the union of previously cached + warm-requested
-            # scopes from the installed snapshot.
-            self._clear_scopes()
-            self._rows = rows_map
-            self._tokens = tokens
-            self._index = index
-            self._row_order = new_order
-            self._snapshot = new_meta
-            self._data_version = dv
-            self._dirty = False
-            self._last_sync_kind = "full"
-            self._synced_gen = self._write_gen
-            pending_scope_keys: list[tuple] = []
-            seen_keys: set[tuple] = set()
-            for key in [*cached_keys, *scope_union, *self._warm_scope_keys]:
-                if key != (None, None) and key not in seen_keys:
-                    seen_keys.add(key)
-                    pending_scope_keys.append(key)
+        # Phase 1: atomic install of the GLOBAL index only (publish under the
+        # entry build_lock so epoch/build_count advance exactly once).
+        publish_lock = entry.build_lock if entry is not None else None
+        if publish_lock is not None:
+            publish_lock.acquire()
+        try:
+            if entry is not None and entry.cancel.is_set():
+                return False
+            with self._search_lock:
+                with self._conn_lock:
+                    dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
+                    gen2 = self._write_gen
+                    dirty2 = self._dirty
+                if dv2 != dv or gen2 != gen:
+                    return False  # DB moved while building: drop and retry
+                if self._index is not None and not dirty2:
+                    return True  # someone else already synced
+                # A full rebuild invalidates every cached scope (idf changes);
+                # phase 2 rebuilds the union of previously cached + warm-requested
+                # scopes from the installed snapshot.
+                self._clear_scopes()
+                self._rows = rows_map
+                self._tokens = tokens
+                self._index = index
+                self._row_order = new_order
+                self._snapshot = new_meta
+                self._data_version = dv
+                self._dirty = False
+                self._last_sync_kind = "full"
+                self._synced_gen = self._write_gen
+                self._dv_seen = dv
+                if entry is not None:
+                    entry.epoch += 1
+                    entry.build_count += 1
+                pending_scope_keys: list[tuple] = []
+                seen_keys: set[tuple] = set()
+                for key in [*cached_keys, *scope_union, *self._warm_scope_keys]:
+                    if key != (None, None) and key not in seen_keys:
+                        seen_keys.add(key)
+                        pending_scope_keys.append(key)
+        finally:
+            if publish_lock is not None:
+                publish_lock.release()
 
         # Phase 2: build and cache the scopes one by one (validated per insert).
         return self._build_scopes_from_snapshot(pending_scope_keys, index, dv, gen)
@@ -1638,11 +1735,16 @@ class LedgerStore:
                     if not queue:
                         return True
                 while queue:
+                    entry = self._entry
+                    if entry is not None and entry.cancel.is_set():
+                        return False
                     key = queue.pop(0)
                     members = [
                         m for m in order_snap if self._meta_in_scope(meta_snap[m], *key)
                     ]
                     built = self._build_scope_index(members, tok_snap)
+                    if built is None:  # cancelled while building
+                        return False
                     with self._search_lock:
                         with self._conn_lock:
                             dv2 = self.conn.execute("PRAGMA data_version").fetchone()[0]
@@ -1866,12 +1968,36 @@ class LedgerStore:
             result.searched = 0
             result.deadline_cut = total_in_index  # observable: nothing scored
             return result
-        raw = index.search(query, top_k=top_k)
+        query_for_search = query
+        degraded_terms: list[str] | None = None
+        if floor > 0:
+            # Degraded floor pass: reuse raw normalised query terms instead of
+            # a second fuzzy expansion, and score against at most
+            # DEGRADED_QUERY_TERMS present (most selective) terms so the
+            # vendor search stays bounded under GIL starvation. Normal path
+            # (floor == 0) is byte-for-byte unchanged.
+            raw_terms = [index.normalize(t) for t in index.query_fn(query or "")]
+            all_terms = list(dict.fromkeys(t for t in raw_terms if t))
+            present = [
+                (len(index._postings.get(term) or ()), term)
+                for term in all_terms
+                if index._postings.get(term)
+            ]
+            if present:
+                present.sort(key=lambda item: (item[0], item[1]))
+                degraded_terms = [term for _n, term in present[:DEGRADED_QUERY_TERMS]]
+                query_for_search = " ".join(degraded_terms)
+            else:
+                degraded_terms = all_terms
+        raw = index.search(query_for_search, top_k=top_k)
         # P0-A: expanded query terms depend only on (index, query), never on the
         # candidate — compute them ONCE per call and reuse across candidates.
         # (Per-call local: no cross-call memo, no cross-tier sharing; each
         # scope index has its own vocab/idf.)
-        q_terms = retrieval.expanded_query_terms(index, query) if raw else None
+        if raw and floor > 0:
+            q_terms = degraded_terms or []
+        else:
+            q_terms = retrieval.expanded_query_terms(index, query) if raw else None
         tag_set = {normalize_tag(t) for t in tags} if tags is not None else None
         kind_set = set(kinds) if kinds is not None else None
         seen: set[str] = set()
@@ -3101,6 +3227,45 @@ class LedgerStore:
             },
         }
 
+
+
+# -- batch3 shared-state property proxies ------------------------------------
+# Every attached store shares the registry Entry's SharedState, so the existing
+# index-maintenance code reads/writes the same rows/tokens/BM25/scope-cache
+# objects (4 instances -> 1 build, 1 memory footprint, 1 prewarm). Per-store
+# locks (``_search_lock`` / ``_conn_lock``) and the SQLite connection stay
+# private to each store.
+def _shared_state_property(name: str) -> property:
+    def _get(self: LedgerStore):
+        return getattr(self._state, name)
+
+    def _set(self: LedgerStore, value) -> None:
+        setattr(self._state, name, value)
+
+    return property(_get, _set, doc=f"Shared registry state field {name!r}.")
+
+
+for _shared_name in (
+    "_rows",
+    "_tokens",
+    "_index",
+    "_scope_cache",
+    "_scope_cache_order",
+    "_snapshot",
+    "_row_order",
+    "_data_version",
+    "_dirty",
+    "_write_gen",
+    "_synced_gen",
+    "_last_sync_kind",
+    "_last_dirty_kind",
+    "_warm_scope_keys",
+    "_warming",
+    "_warm_done",
+    "_warm_thread",
+    "_warm_write_gen",
+):
+    setattr(LedgerStore, _shared_name, _shared_state_property(_shared_name))
 
 def open_readonly(path: str | Path) -> sqlite3.Connection:
     """Read-only connection (``mode=ro``) for state.db-style external reads."""
