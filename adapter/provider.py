@@ -44,6 +44,8 @@ from core.obs.model import build_event as _build_obs_event
 from core.paths import backup_paths as _backup_paths
 from core.paths import resolve_db_path
 from core.query_clean import MAX_TOOL_QUERY_CHARS, clean_prefetch_query, truncate_text
+
+RAW_TURN_MAX_CHARS = 8000  # raw_turn storage cap (head 4000 + newline + tail 3999)
 from core.store import (
     MAX_CONTENT_CHARS,
     DEFAULT_SEARCH_DEADLINE_MS,
@@ -907,6 +909,7 @@ class LedgerProvider(MemoryProvider):
                 used_query=used_query,
                 used_flags=used_flags,
                 deadline_hit=bool(getattr(result, "deadline_hit", False)),
+                warm_ready=bool(getattr(result, "warm_ready", True)),
                 build_ms=float(getattr(result, "build_ms", 0.0) or 0.0),
                 phase=getattr(result, "phase", None),
             )
@@ -1245,11 +1248,18 @@ class LedgerProvider(MemoryProvider):
                 session=sid or None,
                 topics=heuristic_topics(user_text),
             )
+            raw_body = text
+            if len(raw_body) > RAW_TURN_MAX_CHARS:
+                # P0 raw_turn cap (designer): head 4000 + newline + tail 3999 = 8000.
+                raw_body = raw_body[:4000] + chr(10) + raw_body[-3999:]
+                self._warn_memory_write(
+                    f"raw_turn truncated {len(text)} -> {RAW_TURN_MAX_CHARS} chars"
+                )
             try:
                 store.add(
                     kind="raw_turn",
                     tags=tags,
-                    text=text,
+                    text=raw_body,
                     project=self._project,
                     profile=self._profile,
                     session_id=sid or None,

@@ -1743,6 +1743,7 @@ class LedgerStore:
                 corpus_missing=(),
                 duration_ms=duration,
                 deadline_hit=True,
+                warm_ready=False,
                 build_ms=0.0,
                 phase={
                     "prepare_ms": prepare_ms,
