@@ -97,8 +97,8 @@ class ServiceLedgerProvider(MemoryProvider):
         instance = self._instance
         if not instance:
             return ""
-        started = time.monotonic()
-        budget_ms = int(max(0.0, PREFETCH_TIMEOUT_S * 1000.0 - (time.monotonic() - started) * 1000.0))
+        deadline = time.monotonic() + PREFETCH_TIMEOUT_S
+        budget_ms = max(1, round((deadline - time.monotonic()) * 1000.0))  # ~7600: client remaining wall clock
         res = self._client.call_degraded(
             "prefetch",
             instance,

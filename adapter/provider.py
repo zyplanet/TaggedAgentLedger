@@ -724,7 +724,12 @@ class LedgerProvider(MemoryProvider):
 
             if budget_ms is not None:
                 b = int(budget_ms)
-                entry_budget = float(max(0, min(ENTRY_BUDGET_MS, b - 200)))
+                eff = min(ENTRY_BUDGET_MS, b - 200)
+                # store-level entry_budget_ms <= 0 means DISABLED (no wall clock),
+                # never "degrade now": the adapter/service layer must never emit
+                # 0 or a negative budget. budget_ms - 200 <= 0 -> 1.0ms (minimal
+                # positive -> _entry_bounds expires at once -> degraded).
+                entry_budget = float(eff) if eff > 0 else 1.0
                 phase_extra = {"budget_source": "client", "client_budget_ms": max(0, b)}
             else:
                 phase_extra = {"budget_source": "default", "client_budget_ms": 0}

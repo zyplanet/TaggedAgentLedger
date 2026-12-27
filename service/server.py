@@ -39,7 +39,6 @@ IDEM_MAX = 1024
 WRITE_METHODS = frozenset(
     {"sync_turn", "tool.call", "anchor.carrier", "memory.write", "session.end"}
 )
-READ_ONLY_MAINTENANCE = frozenset({"maintenance.archive"})
 DRAIN_TIMEOUT_S = 5.0
 METHODS = frozenset(
     {
@@ -101,6 +100,9 @@ class ServiceState:
         self._idem: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._idem_order: list[tuple[str, str]] = []
         self.service_json = self.state_dir / "service.json"
+        # service-owned DB path (same source as every instance's LedgerStore);
+        # maintenance.archive defaults to it and rejects any realpath mismatch
+        self.db_path = _service_db_path()
         self.httpd: Any = None
         self.stop_event = threading.Event()
         self._active = 0
@@ -210,23 +212,41 @@ class ServiceState:
                 pass
 
 
+def _service_db_path() -> str:
+    try:
+        from core.paths import resolve_db_path
+
+        return str(resolve_db_path())
+    except Exception:
+        return ""
+
+
 def _make_provider():
     from adapter.provider import LedgerProvider  # service process only
 
     return LedgerProvider()
 
 
-def _maintenance_archive(params: dict[str, Any]) -> dict[str, Any]:
+def _maintenance_archive(params: dict[str, Any], service_db_path: str = "") -> dict[str, Any]:
     """Contract 3 §3.1 single writer: the SERVICE process runs the archiver.
 
     The cron script becomes a thin HTTP client (no DB write connection of its
     own). The store opened here lives in the service process, same as every
     other writer; obs rollup/retention run right after (own try/except).
+    Default target = the service's own DB path; an explicit ``db_path`` must
+    realpath-match it (400 otherwise).
     """
+    import os
+
     from adapter.archiver import archive, render_markdown
     from core.store import LedgerStore
 
-    store = LedgerStore()  # service process = the single DB writer
+    want = service_db_path
+    asked = str(params.get("db_path") or "")
+    if asked and want:
+        if os.path.realpath(asked) != os.path.realpath(want):
+            raise ProtocolError(400, "bad_request", "maintenance.archive db_path does not match the service db")
+    store = LedgerStore(want or None)  # service process = the single DB writer
     try:
         report = archive(
             store,
@@ -327,7 +347,7 @@ def _dispatch(state: ServiceState, method: str, instance: str, params: dict[str,
         schemas = state.provider(instance).get_tool_schemas() if instance else []
         return {"schemas": schemas}
     if method == "maintenance.archive":
-        return _maintenance_archive(params)
+        return _maintenance_archive(params, state.db_path)
     if method == "service.stop":
         state.request_stop()
         return {"ok": True, "stopping": True, "pid": state.pid}
@@ -531,7 +551,10 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             if cached is not None:
                 self._send(200, {"id": req_id, "ok": True, "result": cached})
                 return
-        if not state.inflight.acquire(blocking=False):
+        # lifecycle control bypasses the in-flight cap: --stop / restart must
+        # work even when MAX_INFLIGHT requests are all busy (like GET /health)
+        exempt = method == "service.stop"
+        if not exempt and not state.inflight.acquire(blocking=False):
             self._error(503, "overloaded", f"more than {MAX_INFLIGHT} requests in flight",
                         retryable=True, req_id=req_id)
             return
@@ -549,7 +572,8 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                 self._error(500, "internal", f"{name}: {exc}", req_id=req_id)
             return
         finally:
-            state.inflight.release()
+            if not exempt:
+                state.inflight.release()
         if method in WRITE_METHODS:
             state.idem_store(instance or str(params.get("instance_id") or ""), req_id, result)
         self._send(200, {"id": req_id, "ok": True, "result": result})
