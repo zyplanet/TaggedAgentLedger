@@ -14,8 +14,8 @@ memory provider 插件：每条记忆是一行带**种类（kind）+ 标签（ta
 命中了哪几层、丢了多少候选、耗时多少——出了问题能直接回答“为什么这条没召回”“哪类查询总落空”
 “该拧哪个旋钮”。整套东西纯本地运行：无网络、无 embedding、无 LLM 调用。
 
-在 ~7k 行记忆库、单机、bigram 分支下，8k 字输入的热召回 p95 约 **1.4 s**（内部目标 3 s）；
-4 个 provider 实例并发冷启动 **12/12 无空召回**（改前 16/20 空召回，见[实测](#实测)）——都可复现。
+在 ~5k 行库、单机、bigram 分支下，8k 字输入的热召回 p95 约 **1.4 s**（门限 3 s）；
+6976 行库上 4 个 provider 实例并发冷启动 **12/12 无空召回**（改前 16/20 空召回）——见[实测](#实测)，可复现。
 
 ## 看它跑起来
 
@@ -62,8 +62,9 @@ python3 tests/acceptance/readme_demo/readme_demo.py    # store 级：3× add + t
 python3 tests/acceptance/readme_demo/readme_demo2.py   # provider 级：prefetch + memory_stats + obs health
 ```
 
-两个脚本会在本机 scratch 目录下各建一个干净临时库并清理旧目录（可用 `DEMO_DIR` 指定位置；
-`readme_demo2.py` 需要本机有 `hermes-agent` 源码树，可用 `HERMES_AGENT_ROOT` 指定）。
+两个脚本会在本机 scratch 目录下各建一个干净临时库并清理旧目录（可用 `DEMO_DIR` 指定位置）；
+`readme_demo2.py` 需要本机有 `hermes-agent` 源码树，可用 `HERMES_AGENT_ROOT` 指定（默认 `%LOCALAPPDATA%\hermes\hermes-agent`）；
+`B3_ROOT` 默认指向 `D:/hermes-workspace/hermes-memory`，换 checkout 时请显式设置。
 
 </details>
 
@@ -213,13 +214,19 @@ assert hashlib.sha256(Q8K.encode()).hexdigest() == (
 调用参数同 gate：`tiered_search(Q8K, session_id=<库里首个 session:*>, project=<首个 project:*>, profile="default", deadline_ms=4000)`，`entry_budget_ms` 走默认（7000），warm 态跑 7 次取 p50/p95。
 
 ```bash
-python3 tools/release_gate.py                                  # A 表：硬门 + bench
-B3_ROOT=<checkout> python tests/acceptance/b3_index_registry/run_all.py --runs 3   # B 表与 G1–G5
+python3 tools/release_gate.py                                  # A 表：硬门 + bench（自建库，无需外部文件）
+# B 表与 G1–G5（需要 6976 行冻结副本，见下）
+B3_ROOT=<checkout> B3_SOURCE_DB=<path>/asof-6976-ledger.db \
+  python tests/acceptance/b3_index_registry/run_all.py --runs 3
 B2_ROOT=<checkout> python tests/acceptance/b2_1587f4c/v_b2_cold4.py 1              # 改前基线（用 live 库）
 ```
 
-`g1_cold4.py` 优先用 `_references/asof-6976-ledger.db` 冻结副本（`B3_SOURCE_DB` 可覆盖），没有时回退 live 库的 as-of 切片。
-注：`release_gate.py` 用的是它自建的 ~5k/10k 行库，G1 用的是 6976 行真实库副本——两张表数字不可交叉引用。
+- **B 表前置条件（6976 行冻结副本）**：`tests/acceptance/b3_index_registry/` 默认读 `_references/asof-6976-ledger.db`，
+  也可用 `B3_SOURCE_DB=<path>` 指定。它不随仓库分发：2026-12-27 15:09（raw_turn 保留裁剪之前）从当时的
+  live `ledger.db` 用 SQLite backup API 拷出，共 6976 行；可用 `sqlite3 <db> 'select count(*) from memories'` 校验等于 6976。
+  缺这份副本时脚本会打印 WARNING 并回退到 live 库的 as-of 切片，行数不等于 6976，B 表数字不可复现（也不再判 FAIL dataset）。
+- **运行产物不落仓库**：G1–G5 的工作库与报告写到系统临时目录（`B3_SCRATCH` 可覆盖），不会脏 `git status`。
+- 注：`release_gate.py` 用的是它自建的 ~5k/10k 行库，G1 用的是 6976 行真实库副本——两张表数字不可交叉引用。
 
 </details>
 

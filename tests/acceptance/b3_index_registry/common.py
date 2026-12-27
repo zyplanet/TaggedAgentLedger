@@ -15,6 +15,7 @@ import os
 import pathlib
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -30,7 +31,7 @@ AS_OF = "2026-12-27T05:37:40+00:00"  # deployment #10 baseline moment (6976 rows
 FROZEN_ASOF_DB = Path("D:/hermes-workspace/_references/asof-6976-ledger.db")
 FROZEN_ROWS = 6976
 BASELINE_EVENTS = (178, 179, 180, 181)  # 13:36:39 / 13:37:16 / 13:37:28 / 13:37:40
-SCRATCH = Path(os.path.dirname(os.path.abspath(__file__)))
+SCRATCH = Path(os.environ.get("B3_SCRATCH", str(Path(tempfile.gettempdir()) / "b3_index_registry")))
 REPORT_DIR = SCRATCH / "_reports"
 
 BASELINE_CASES = [
@@ -96,6 +97,14 @@ def source_db() -> tuple[Path, bool]:
         return Path(override), False
     if FROZEN_ASOF_DB.exists():
         return FROZEN_ASOF_DB, True
+    print(
+        "WARNING: frozen 6976-row as-of snapshot not found "
+        f"({FROZEN_ASOF_DB}); falling back to live ledger.db trimmed to {AS_OF}. "
+        "The live db is trimmed by raw_turn retention, so the row count will NOT be "
+        f"{FROZEN_ROWS} and baseline numbers are not reproducible. "
+        "Set B3_SOURCE_DB=<path to the frozen 6976-row copy> to reproduce the baseline.",
+        file=sys.stderr,
+    )
     return LIVE_DB, False
 
 
