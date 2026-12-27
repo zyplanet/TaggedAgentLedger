@@ -608,6 +608,21 @@ class LedgerStore:
             for i in range(len(layers) - 1)
         )
 
+    @staticmethod
+    def _needs_rebuild(layers) -> bool:
+        """F4 addendum predicate: some layer lost so many docs that its view's
+        ``_seqs`` can no longer be padded up to the view's own ``_n``
+        (``len(L.shadowed) > union_n - len(L.ids)``, i.e. ``union_n <
+        len(L.index._order)``); that layer must be rebuilt from its active ids
+        in the background so proximity stays active for every layer."""
+        union_n = sum(len(layer.ids) for layer in layers)
+        return any(len(layer.shadowed) > union_n - len(layer.ids) for layer in layers)
+
+    def _chain_maintenance_needed(self, layers) -> bool:
+        """Single predicate for all three control points (publish trigger,
+        worker loop exit, lock-guarded re-arm): rebuild or merge needed."""
+        return self._needs_rebuild(layers) or self._mergeable(layers)
+
     def _publish_locked(
         self,
         *,
@@ -785,10 +800,10 @@ class LedgerStore:
     def _maybe_start_background(self, entry, state, row_order) -> None:
         """Schedule away-from-write-path maintenance (entry.build_lock held).
 
-        Compaction (fresh base) when overlay/removed grow past the threshold,
-        layer merge when ``_mergeable(layers)`` (some adjacent pair has
-        2*|newer| >= |older|); both are single-flight daemon workers that
-        publish atomically later.
+        Compaction (fresh base) when overlay/removed grow past the threshold;
+        layer-chain maintenance (``_chain_maintenance_needed``: rebuild a
+        heavily shadowed layer or merge an eligible adjacent pair); all are
+        single-flight daemon workers that publish atomically later.
         """
         overlay_n = len(state.overlay_ids)
         removed_n = len(state.removed_ids)
@@ -798,7 +813,7 @@ class LedgerStore:
             threading.Thread(
                 target=self._compact_entry, args=(entry,), name="ledger-index-compact", daemon=True
             ).start()
-        elif self._mergeable(state.layers) and not entry.merging:
+        elif self._chain_maintenance_needed(state.layers) and not entry.merging:
             entry.merging = True
             threading.Thread(
                 target=self._merge_entry, args=(entry,), name="ledger-index-merge", daemon=True
@@ -936,21 +951,65 @@ class LedgerStore:
         return tuple(layers), overlay_ids, removed_ids
 
     def _merge_entry(self, entry) -> None:
-        """Background layer merge: collapse adjacent layers until the chain is short.
+        """Layer-chain maintenance worker (single-flight under ``entry.merging``).
 
-        Binary-counter style: pick the newest adjacent pair ``(L[i], L[i+1])``
-        with ``2 * len(L[i+1]) >= len(L[i])``; build the merged layer outside
-        all locks from the published ``state.tokens`` (no DB read, no
-        re-tokenise), then publish under ``entry.build_lock`` only when both
-        source layers are still the same objects in the current state (identity
-        check) - otherwise the result is dropped and the loop retries against
-        the new current. Never bumps ``build_count``; epoch advances once per
-        merge publish.
+        Passes in order, until ``_chain_maintenance_needed`` is false:
+        (1) F4 rebuild - the OLDEST layer whose shadowed garbage is larger than
+            ``union_n - len(ids)`` (the union padding can no longer reach its
+            own doc count, so proximity would silently drop) is rebuilt from
+            its active ids: ``shadowed == 0``, stats re-initialised from the
+            same active tokens, ``kind="rebuild"``, ``entry.rebuilds += 1``;
+        (2) merge - the NEWEST eligible adjacent pair ``2*|L[i+1]| >= |L[i]|``
+            collapsed into one fresh layer: ``kind="merge"``,
+            ``entry.merges += 1``.
+
+        Both build outside all locks from the published ``state.tokens`` (no DB
+        read, no re-tokenise) and publish under ``entry.build_lock`` only when
+        the source layer(s) are still the same objects in the current state
+        (identity check); otherwise the result is dropped and the loop retries
+        against the new current. Never bumps ``build_count``; epoch advances
+        once per publish; cancel/exception semantics are shared.
         """
         try:
             while not entry.cancel.is_set():
                 st = entry.current
-                if st is None or st.index is None or not self._mergeable(st.layers):
+                if st is None or st.index is None:
+                    return
+                # ---- (1) F4: rebuild the oldest heavily shadowed layer -------
+                union_n = sum(len(layer.ids) for layer in st.layers)
+                target = next(
+                    (layer for layer in st.layers
+                     if len(layer.shadowed) > union_n - len(layer.ids)),
+                    None,
+                )
+                if target is not None:
+                    ids = [mid for mid in st.row_order if mid in target.ids]
+                    if len(ids) != len(target.ids) or any(mid not in st.tokens for mid in ids):
+                        return  # inconsistent published state; leave it to compaction
+                    built = retrieval.build_index(
+                        [(mid, st.tokens[mid]) for mid in ids],
+                        force_branch=self._force_branch,
+                    )
+                    if entry.cancel.is_set():
+                        return
+                    with entry.build_lock:
+                        if entry.cancel.is_set():
+                            return
+                        now = entry.current
+                        if now is None or now.index is None:
+                            return
+                        if not any(layer is target for layer in now.layers):
+                            continue  # shadowed again while building -> retry
+                        fresh = OverlayLayer.fresh(ids, built, now.epoch + 1)
+                        layers = tuple(
+                            fresh if layer is target else layer for layer in now.layers
+                        )
+                        if not self._publish_layer_chain(now, layers, kind="rebuild"):
+                            return
+                        entry.rebuilds += 1
+                    continue
+                # ---- (2) merge the newest eligible adjacent pair -------------
+                if not self._mergeable(st.layers):
                     return
                 pick = None
                 for i in range(len(st.layers) - 2, -1, -1):
@@ -977,29 +1036,16 @@ class LedgerStore:
                     now = entry.current
                     if now is None or now.index is None:
                         return
-                    if not (any(l is cur_layer for l in now.layers)
-                            and any(l is next_layer for l in now.layers)):
+                    if not (any(layer is cur_layer for layer in now.layers)
+                            and any(layer is next_layer for layer in now.layers)):
                         continue  # shadowed while building -> retry on the new current
                     merged = OverlayLayer.fresh(merged_ids, built, now.epoch + 1)
-                    new_layers: list[OverlayLayer] = []
-                    for layer in now.layers:
-                        if layer is cur_layer:
-                            new_layers.append(merged)
-                        elif layer is next_layer:
-                            continue
-                        else:
-                            new_layers.append(layer)
-                    layers = tuple(new_layers)
-                    overlay_ids = frozenset().union(*(layer.ids for layer in layers))
-                    index = CombinedIndex(base=now.base, layers=layers,
-                                          overlay_ids=overlay_ids, removed_ids=now.removed_ids)
-                    self._publish_locked(
-                        rows=now.rows, tokens=now.tokens, snapshot=now.snapshot,
-                        row_order=now.row_order, index=index, base=now.base,
-                        layers=layers, overlay_ids=overlay_ids,
-                        removed_ids=now.removed_ids, scopes=now.scopes,
-                        scope_order=now.scope_order, kind="merge",
+                    layers = tuple(
+                        merged if layer is cur_layer else layer
+                        for layer in now.layers if layer is not next_layer
                     )
+                    if not self._publish_layer_chain(now, layers, kind="merge"):
+                        return
                     entry.merges += 1
         except Exception:
             pass
@@ -1014,7 +1060,7 @@ class LedgerStore:
                     not entry.cancel.is_set()
                     and now is not None
                     and now.index is not None
-                    and self._mergeable(now.layers)
+                    and self._chain_maintenance_needed(now.layers)
                 )
                 if rearm:
                     entry.merging = True
@@ -1022,6 +1068,27 @@ class LedgerStore:
                 threading.Thread(
                     target=self._merge_entry, args=(entry,), name="ledger-index-merge", daemon=True
                 ).start()
+
+    def _publish_layer_chain(self, now, layers, *, kind: str) -> bool:
+        """Publish a background layer-chain maintenance state (merge|rebuild).
+
+        Caller holds ``entry.build_lock`` and has already identity-checked the
+        source layer(s). overlay_ids is the union of layer ids; rows / tokens /
+        snapshot / row_order / removed_ids / scopes carry over unchanged;
+        ``build_count`` is not bumped (epoch +1 only). False when cancelled."""
+        entry = self._entry
+        if now is None or now.index is None or entry.cancel.is_set():
+            return False
+        overlay_ids = frozenset().union(*(layer.ids for layer in layers)) if layers else frozenset()
+        index = CombinedIndex(base=now.base, layers=layers, overlay_ids=overlay_ids,
+                              removed_ids=now.removed_ids)
+        self._publish_locked(
+            rows=now.rows, tokens=now.tokens, snapshot=now.snapshot,
+            row_order=now.row_order, index=index, base=now.base,
+            layers=layers, overlay_ids=overlay_ids, removed_ids=now.removed_ids,
+            scopes=now.scopes, scope_order=now.scope_order, kind=kind,
+        )
+        return True
 
     def _publish_hint_delta(self, added, changed, removed) -> bool:
         """Fast publish-on-write for known row deltas (no full meta scan)."""

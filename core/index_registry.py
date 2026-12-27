@@ -14,7 +14,9 @@ Contract (designer §2/§3/§4/§6):
     with the *union* corpus statistics, so a chain scores bit-for-bit like one
     overlay rebuilt over the whole union; whenever an adjacent pair is
     mergeable (``2*|newer| >= |older|``) a background worker merges it
-    (``kind="merge"``, never bumps ``build_count``) until no pair is left;
+    (``kind="merge"``, never bumps ``build_count``) until no pair is left, and
+    a layer shadowed past what the union padding can absorb is rebuilt from its
+    active ids (``kind="rebuild"``) so proximity stays active for every layer;
   * base is immutable: later additions/changes land in the layer chain (with
     ``overlay_ids`` / ``removed_ids``); scoring merges base + every layer;
     compaction rebuilds a new base in a background worker;
@@ -111,7 +113,7 @@ class IndexState:
     scope_order: Any
     built_at: float
     build_ms: float
-    kind: str  # full | incremental | overlay | scope | merge | pending
+    kind: str  # full | incremental | overlay | scope | merge | rebuild | pending
 
 
 def _overlay_union_stats(layers: tuple) -> tuple[int, Counter, float]:
@@ -299,8 +301,10 @@ class Entry:
         # cumulative counters reported by stats() (floating diagnostics)
         self.compacting = False
         self.compactions = 0
+        # single-flight flag for layer-chain maintenance: merge or rebuild
         self.merging = False
         self.merges = 0
+        self.rebuilds = 0
 
 
 class IndexRegistry:
@@ -372,6 +376,7 @@ class IndexRegistry:
             "overlay_ids": len(st.overlay_ids) if st is not None else 0,
             "removed_ids": len(st.removed_ids) if st is not None else 0,
             "merges": int(entry.merges),
+            "rebuilds": int(entry.rebuilds),
             "compactions": int(entry.compactions),
             "merging": bool(entry.merging),
         }

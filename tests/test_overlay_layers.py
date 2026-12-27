@@ -19,6 +19,7 @@ Covers the designer contract §3 / §5 matrix + the shadow/merge addendum:
 
 from __future__ import annotations
 
+import copy
 import math
 import threading
 import time
@@ -57,6 +58,16 @@ def _mk_store(tmp_path, name: str, n: int = 160):
         for i in range(n):
             st.add(kind="fact", tags=["project:p"], text=f"层链 不变量 初始 行 {i}")
     return db, st
+
+
+PROX_HEAD = "alpha beta gamma delta epsilon zeta theta eta iota kappa lambda mu"
+PROX_FILL = "padding fillerword document body " * 30  # 120 tokens
+
+
+def _prox_text(tag: str) -> str:
+    """English long doc (>=120 tokens) carrying >=5 distinct ascii query terms
+    so the vendor proximity path (floor = proximity_window * 3) really fires."""
+    return f"{PROX_HEAD} {PROX_FILL} {tag}"
 
 
 def _settle(entry, timeout: float = 15.0) -> None:
@@ -105,6 +116,12 @@ def _check_invariants(st, *, settled: bool = False) -> None:
             assert 2 * len(nxt.ids) < len(cur.ids), "mergeable pair left while settled"
         if st.overlay_ids:
             assert len(st.layers) <= int(math.log2(len(st.overlay_ids))) + 1
+        # F4: no layer may be shadowed past what the union padding can absorb
+        union_n = len(st.overlay_ids)
+        assert all(len(layer.shadowed) <= union_n - len(layer.ids) for layer in st.layers)
+        for view in getattr(st.index, "_layer_views", []):
+            if view._seqs:
+                assert len(view._seqs) == view._n
 
 
 def _score_groups(res):
@@ -561,5 +578,159 @@ def test_overlay_long_add_publish_soft_perf(tmp_path):
         print(f"overlay_long_add_publish p50={p50:.1f}ms p95={p95:.1f}ms max={max(samples):.1f}ms")
         assert p50 <= 50.0, f"p50 {p50:.1f} ms"
         assert p95 <= 150.0, f"p95 {p95:.1f} ms"
+    finally:
+        A.close()
+
+
+# -- F4 addendum: heavily shadowed layers rebuild in the background -----------
+
+
+def test_heavy_shadow_rebuild_restores_proximity_parity(tmp_path):
+    """12 long English docs in one layer, delete 10: after settling the layer is
+    rebuilt (ids=2, shadowed=0) and a >=5-ascii-word proximity query equals a
+    single rebuilt overlay bit-for-bit (the F4 bug passed plain BM25 only)."""
+    db, A = _mk_store(tmp_path, "rebuild.db")
+    try:
+        _warm(A)
+        entry = _entry_for(db)
+        bc0 = int(_stats_for(db)["build_count"])
+        ep0 = entry.epoch
+        # build ONE 12-doc layer: add 12 single-doc layers with the background
+        # trigger muted, then let the worker collapse them (12x1 -> ... -> 12)
+        A._maybe_start_background = lambda *a, **k: None
+        ids = [A.add(kind="fact", tags=["project:p"], text=_prox_text(f"doc{k}")).id
+               for k in range(12)]
+        entry.merging = True
+        A._merge_entry(entry)
+        del A._maybe_start_background  # re-enable the publish trigger
+        st = entry.current
+        assert len(st.layers) == 1 and len(st.layers[0].ids) == 12 and not st.layers[0].shadowed
+        pos = st.layers[0].index._order
+        assert all(st.layers[0].index._lens[pos[mid]] >= 120 for mid in ids)
+
+        for mid in ids[:10]:  # keep ids[10], ids[11] -> union_n=2 < 12
+            assert lifecycle.delete(A, mid)
+        _settle(entry, timeout=20)
+        st = entry.current
+        assert entry.rebuilds >= 1
+        layer = st.layers[0]
+        assert len(st.layers) == 1
+        assert len(layer.ids) == 2 and layer.shadowed == frozenset()
+        assert set(layer.index._order) == set(layer.ids)
+        _check_invariants(st, settled=True)
+        assert int(_stats_for(db)["build_count"]) == bc0
+        assert entry.epoch > ep0 and st.epoch == entry.epoch
+
+        q = "alpha beta gamma delta epsilon"
+        view = st.index._layer_views[0]
+        assert len(view._seqs) == view._n == 2
+        _assert_parity(st, [q, "padding fillerword document body", "zeta theta eta"],
+                       doc_ids=[ids[10], ids[11]])
+        # proximity really applies after the rebuild: same layer without _seqs
+        # (plain BM25) scores strictly lower, the rebuilt single overlay equals
+        plain = copy.copy(view)
+        plain._seqs = []
+        plain_scores = dict(plain.search(q, top_k=2))
+        rebuilt = retrieval.build_index(
+            [(m, st.tokens[m]) for m in sorted(st.overlay_ids)], force_branch="bigram"
+        )
+        manual = CombinedIndex(
+            base=st.base,
+            layers=(OverlayLayer.fresh(st.overlay_ids, rebuilt, 0),),
+            overlay_ids=st.overlay_ids, removed_ids=st.removed_ids,
+        )
+        manual_scores = dict(manual.search(q, top_k=2))
+        assert {m: plain_scores.get(m, 0.0) for m in manual_scores} != manual_scores or any(
+            manual_scores[m] > plain_scores.get(m, 0.0) + 1e-6 for m in manual_scores
+        )
+        assert any(manual_scores[m] > plain_scores.get(m, 0.0) + 1e-6 for m in manual_scores)
+    finally:
+        A.close()
+
+
+def test_shadow_under_threshold_keeps_fast_path_parity(tmp_path):
+    """Garbage below the threshold (union padding still reaches view._n):
+    predicate false -> no rebuild, and parity (proximity on) already holds."""
+    db, A = _mk_store(tmp_path, "below.db")
+    try:
+        _warm(A)
+        entry = _entry_for(db)
+        A._maybe_start_background = lambda *a, **k: None
+        big = [A.add(kind="fact", tags=["project:p"], text=_prox_text(f"big{k}")).id
+               for k in range(12)]
+        entry.merging = True
+        A._merge_entry(entry)  # 12x1 -> one 12-doc layer
+        del A._maybe_start_background
+        assert len(entry.current.layers) == 1 and len(entry.current.layers[0].ids) == 12
+        small = [A.add(kind="fact", tags=["project:p"], text=_prox_text(f"sml{k}")).id
+                 for k in range(2)]
+        _settle(entry)
+        st = entry.current
+        assert [len(l.ids) for l in st.layers] == [12, 2]
+        rb0 = entry.rebuilds
+
+        for mid in big[10:]:
+            assert lifecycle.delete(A, mid)
+        _settle(entry)
+        st = entry.current
+        assert entry.rebuilds == rb0           # predicate false -> no rebuild
+        assert not A._needs_rebuild(st.layers)
+        big_layer = max(st.layers, key=lambda l: len(l.index._order))
+        assert len(big_layer.ids) == 10 and len(big_layer.shadowed) == 2
+        assert len(big_layer.index._order) == 12
+        # boundary: union_n == the layer's own doc count -> padding still fits
+        assert len(st.overlay_ids) == len(big_layer.index._order) == 12
+        for view in st.index._layer_views:
+            assert len(view._seqs) == view._n
+        _check_invariants(st, settled=True)
+
+        q = "alpha beta gamma delta epsilon"
+        _assert_parity(st, [q, "padding fillerword document body"], doc_ids=[big[0], small[0]])
+        # and proximity is really on in that padded fast-path view
+        view = next(v for layer, v in zip(st.layers, st.index._layer_views) if layer is big_layer)
+        plain = copy.copy(view)
+        plain._seqs = []
+        chain_scores = dict(st.index.search(q, top_k=12))
+        plain_scores = dict(plain.search(q, top_k=12))
+        assert any(chain_scores[m] > plain_scores[m] + 1e-6 for m in plain_scores)
+    finally:
+        A.close()
+
+
+def test_rebuild_never_publishes_after_cancel(tmp_path, monkeypatch):
+    db, A = _mk_store(tmp_path, "rbc.db")
+    try:
+        _warm(A)
+        entry = _entry_for(db)
+        monkeypatch.setattr(A, "_maybe_start_background", lambda *a, **k: None)
+        ids = [A.add(kind="fact", tags=["project:p"], text=_prox_text(f"c{k}")).id
+               for k in range(12)]
+        entry.merging = True
+        A._merge_entry(entry)  # 12x1 -> one 12-doc layer (trigger stays muted)
+        assert len(entry.current.layers) == 1 and len(entry.current.layers[0].ids) == 12
+        merges0 = entry.merges
+        for mid in ids[:10]:
+            assert lifecycle.delete(A, mid)
+        st = entry.current
+        assert len(st.layers) == 1 and A._needs_rebuild(st.layers)
+        assert not A._mergeable(st.layers)
+        ep = entry.epoch
+
+        entry.merging = True
+        entry.cancel.set()
+        A._merge_entry(entry)
+        assert entry.epoch == ep and entry.current is st
+        assert entry.rebuilds == 0 and entry.merges == merges0 and not entry.merging
+
+        entry.cancel.clear()
+        entry.merging = True
+        A._merge_entry(entry)
+        assert entry.rebuilds == 1 and entry.merges == merges0
+        assert entry.epoch > ep and entry.current.epoch == entry.epoch
+        st2 = entry.current
+        assert len(st2.layers) == 1 and len(st2.layers[0].ids) == 2
+        assert st2.layers[0].shadowed == frozenset()
+        _check_invariants(st2, settled=True)
+        assert _stats_for(db)["rebuilds"] == 1
     finally:
         A.close()
