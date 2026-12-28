@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
+import math
 import os
 import sqlite3
 import threading
@@ -49,7 +51,13 @@ from core.taxonomy import (
     normalize_tags,
 )
 from core.models import Evidence, Memory, SearchResult, TieredResult, TierTrace
-from core.index_registry import CombinedIndex, Entry as _RegistryEntry, IndexState, registry as _index_registry
+from core.index_registry import (
+    CombinedIndex,
+    Entry as _RegistryEntry,
+    IndexState,
+    OverlayLayer,
+    registry as _index_registry,
+)
 
 MAX_CONTENT_CHARS = 100_000
 # Raised from 1000 so one retention trim pass (global cap 5000) leaves every
@@ -87,6 +95,24 @@ ENV_SEARCH_DEADLINE_MS = "LEDGER_SEARCH_DEADLINE_MS"
 # every search entry caps it with the entry budget (see ENTRY_BUDGET_MS).
 DEFAULT_WARM_WAIT_MS = 7000.0
 ENV_WARM_WAIT_MS = "LEDGER_WARM_WAIT_MS"
+# batch4 contract 2 - prewarm cost model priced in TOKENS. Calibration constant
+# (machine dependent, NOT a promise): ~0.93-1.35 ms per 1k index tokens on the
+# reference box (bigram, chunked build). Capacity @7000ms warm budget
+# (= min(7000, 7000-400) = 6600ms) is ~4.4M tokens; beyond that the first
+# search degrades by design and the background build self-heals.
+WARM_COST_MS_PER_1K_TOKENS = 1.2
+_LOG = logging.getLogger(__name__)
+
+
+def est_build_ms(tokens: int) -> float:
+    """Estimated cold index build cost for ``tokens`` index tokens.
+
+    ``ceil(tokens / 1000) * WARM_COST_MS_PER_1K_TOKENS``; pure (module constant
+    read at call time so tests can monkeypatch the calibration)."""
+    n = int(tokens or 0)
+    if n <= 0:
+        return 0.0
+    return math.ceil(n / 1000) * WARM_COST_MS_PER_1K_TOKENS
 # Wall-clock budget for ONE search entry (tiered_search / search), measured
 # from the entry call: prepare wait + search-lock wait + per-tier checkpoints
 # all live under it (host joins prefetch for 8s; 7000 leaves ~1s for the rest
@@ -590,6 +616,33 @@ class LedgerStore:
     OVERLAY_COMPACT_MIN = 1000
     OVERLAY_COMPACT_FRAC = 0.10
 
+    @staticmethod
+    def _mergeable(layers) -> bool:
+        """Single merge predicate (contract 1 addendum): some adjacent pair is
+        eligible - older layer at most twice the newer one (old -> new).
+
+        Used by ALL three control points: publish trigger, worker loop exit and
+        the worker's lock-guarded re-arm. No ``len(layers) > N`` trigger."""
+        return any(
+            2 * len(layers[i + 1].ids) >= len(layers[i].ids)
+            for i in range(len(layers) - 1)
+        )
+
+    @staticmethod
+    def _needs_rebuild(layers) -> bool:
+        """F4 addendum predicate: some layer lost so many docs that its view's
+        ``_seqs`` can no longer be padded up to the view's own ``_n``
+        (``len(L.shadowed) > union_n - len(L.ids)``, i.e. ``union_n <
+        len(L.index._order)``); that layer must be rebuilt from its active ids
+        in the background so proximity stays active for every layer."""
+        union_n = sum(len(layer.ids) for layer in layers)
+        return any(len(layer.shadowed) > union_n - len(layer.ids) for layer in layers)
+
+    def _chain_maintenance_needed(self, layers) -> bool:
+        """Single predicate for all three control points (publish trigger,
+        worker loop exit, lock-guarded re-arm): rebuild or merge needed."""
+        return self._needs_rebuild(layers) or self._mergeable(layers)
+
     def _publish_locked(
         self,
         *,
@@ -599,7 +652,7 @@ class LedgerStore:
         row_order,
         index,
         base,
-        overlay,
+        layers=(),
         overlay_ids,
         removed_ids,
         scopes,
@@ -625,7 +678,7 @@ class LedgerStore:
             row_order=tuple(row_order),
             index=index,
             base=base,
-            overlay=overlay,
+            layers=tuple(layers),
             overlay_ids=frozenset(overlay_ids),
             removed_ids=frozenset(removed_ids),
             scopes=dict(scopes),
@@ -684,7 +737,7 @@ class LedgerStore:
             # do not build an index here (prewarm owns the first/full build).
             self._publish_locked(
                 rows={}, tokens={}, snapshot=None, row_order=[], index=None,
-                base=None, overlay=None, overlay_ids=set(), removed_ids=set(),
+                base=None, layers=(), overlay_ids=set(), removed_ids=set(),
                 scopes={}, scope_order=(), kind="pending",
             )
             return entry.current
@@ -695,7 +748,7 @@ class LedgerStore:
             rows_map, tokens, base, index = self._full_state_from_db(new_order, new_meta)
             return self._publish_locked(
                 rows=rows_map, tokens=tokens, snapshot=new_meta, row_order=new_order,
-                index=index, base=base, overlay=None, overlay_ids=set(),
+                index=index, base=base, layers=(), overlay_ids=set(),
                 removed_ids=set(), scopes={}, scope_order=(), kind="incremental"
                 if (added or changed) and not removed else "full",
             )
@@ -706,8 +759,6 @@ class LedgerStore:
         for rid in removed:
             rows_map.pop(rid, None)
             tokens_map.pop(rid, None)
-        overlay_ids = set(old.overlay_ids) | set(added) | set(changed)
-        overlay_ids -= set(removed)
         touched = [i for i in dict.fromkeys([*added, *changed]) if i in rows_map or i in new_meta]
         fetched = self._fetch_rows(touched) if touched else {}
         stored = self._fetch_tokens(touched) if touched else {}
@@ -729,10 +780,10 @@ class LedgerStore:
                 self._persist_tokens(recomputed)
             except Exception:
                 pass
-        overlay_ids = {i for i in overlay_ids if i in tokens_map}
-        overlay_pairs = [(i, tokens_map[i]) for i in sorted(overlay_ids)]
-        overlay = retrieval.build_index(overlay_pairs, force_branch=self._force_branch) if overlay_pairs else None
-        removed_all = set(old.removed_ids) | set(removed)
+        layers, overlay_ids, removed_all = self._compose_delta_layers(
+            old, added=added, changed=changed, removed=removed,
+            touched_order=touched, tokens_map=tokens_map,
+        )
         # drop any cached scope touched by the delta; untouched scope indexes
         # are immutable so they can stay in the new state
         old_meta = old.snapshot or {}
@@ -753,35 +804,55 @@ class LedgerStore:
             if not drop:
                 scopes[key] = old.scopes[key]
                 scope_order.append(key)
-        index = CombinedIndex(base=old.base, overlay=overlay, overlay_ids=overlay_ids, removed_ids=removed_all)
+        index = CombinedIndex(base=old.base, layers=layers, overlay_ids=overlay_ids,
+                              removed_ids=removed_all)
         kind = "overlay"
         state = self._publish_locked(
             rows=rows_map, tokens=tokens_map, snapshot=new_meta, row_order=new_order,
             index=index, base=old.base,
-            overlay=overlay, overlay_ids=overlay_ids, removed_ids=removed_all,
+            layers=layers, overlay_ids=overlay_ids, removed_ids=removed_all,
             scopes=scopes, scope_order=scope_order, kind=kind,
             build_ms=(time.perf_counter() - t0) * 1000.0,
         )
-        # compaction runs only in a background worker (never in the write or
-        # scoring path): when overlay/removed grow past the threshold, rebuild
-        # a fresh immutable base off to the side and publish it atomically.
-        needs_compact = (
-            len(overlay_ids) > max(self.OVERLAY_COMPACT_MIN, int(self.OVERLAY_COMPACT_FRAC * len(new_order)))
-            or len(removed_all) > max(self.OVERLAY_COMPACT_MIN, int(self.OVERLAY_COMPACT_FRAC * len(new_order)))
-        )
-        if needs_compact and not getattr(entry, "compacting", False):
+        self._maybe_start_background(entry, state, new_order)
+        return state
+
+    def _maybe_start_background(self, entry, state, row_order) -> None:
+        """Schedule away-from-write-path maintenance (entry.build_lock held).
+
+        Compaction (fresh base) when overlay/removed grow past the threshold;
+        layer-chain maintenance (``_chain_maintenance_needed``: rebuild a
+        heavily shadowed layer or merge an eligible adjacent pair); all are
+        single-flight daemon workers that publish atomically later.
+        """
+        overlay_n = len(state.overlay_ids)
+        removed_n = len(state.removed_ids)
+        threshold = max(self.OVERLAY_COMPACT_MIN, int(self.OVERLAY_COMPACT_FRAC * len(row_order)))
+        if (overlay_n > threshold or removed_n > threshold) and not entry.compacting:
             entry.compacting = True
             threading.Thread(
                 target=self._compact_entry, args=(entry,), name="ledger-index-compact", daemon=True
             ).start()
-        return state
+        elif self._chain_maintenance_needed(state.layers) and not entry.merging:
+            entry.merging = True
+            threading.Thread(
+                target=self._merge_entry, args=(entry,), name="ledger-index-merge", daemon=True
+            ).start()
 
     def _compact_entry(self, entry) -> None:
-        """Background compaction: rebuild a fresh base, publish atomically."""
+        """Background compaction: rebuild a fresh base, publish atomically.
+
+        A write that publishes while this build is running would otherwise be
+        overwritten by the compaction publish (the new rows would vanish from
+        the state until the next write), so the build only publishes when
+        ``entry.write_gen`` is unchanged; otherwise the result is discarded and
+        the next publish re-triggers compaction (the threshold still holds).
+        """
         tmp = None
         try:
             if entry.cancel.is_set():
                 return
+            gen = entry.write_gen
             tmp = LedgerStore(self.path, force_branch=self._force_branch)
             with tmp._conn_lock:
                 meta_now = tmp._meta_rows()
@@ -790,14 +861,15 @@ class LedgerStore:
             rows_map, tokens_map, base, index = tmp._full_state_from_db(order, meta_map)
             with entry.build_lock:
                 old = entry.current
-                if old is None or entry.cancel.is_set():
+                if old is None or entry.cancel.is_set() or entry.write_gen != gen:
                     return
                 self._publish_locked(
                     rows=rows_map, tokens=tokens_map, snapshot=meta_map,
-                    row_order=order, index=index, base=base, overlay=None,
+                    row_order=order, index=index, base=base, layers=(),
                     overlay_ids=set(), removed_ids=set(), scopes=old.scopes,
                     scope_order=old.scope_order, kind="full",
                 )
+                entry.compactions += 1
         except Exception:
             pass
         finally:
@@ -826,7 +898,7 @@ class LedgerStore:
                 epoch=old.epoch + (1 if bump_epoch else 0),
                 key=old.key, rows=old.rows, tokens=old.tokens,
                 snapshot=old.snapshot, row_order=old.row_order, index=old.index,
-                base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+                base=old.base, layers=old.layers, overlay_ids=old.overlay_ids,
                 removed_ids=old.removed_ids, scopes=scopes, scope_order=tuple(order),
                 built_at=old.built_at, build_ms=old.build_ms, kind="scope",
             )
@@ -844,7 +916,7 @@ class LedgerStore:
                 raise RuntimeError("cancelled")
             state = self._publish_locked(
                 rows=rows_map, tokens=tokens, snapshot=new_meta, row_order=new_order,
-                index=index, base=index, overlay=None, overlay_ids=set(),
+                index=index, base=index, layers=(), overlay_ids=set(),
                 removed_ids=set(), scopes={}, scope_order=(), kind=kind,
                 count_build=count_build,
             )
@@ -867,6 +939,180 @@ class LedgerStore:
                     ).fetchall()
                 )
         return out
+
+    def _compose_delta_layers(self, old, *, added, changed, removed, touched_order, tokens_map):
+        """Shared layer-chain assembly for both write paths (hint delta + meta diff).
+
+        Only the touched docs ``(added ∪ changed) − removed`` are indexed into
+        ONE new layer; every older layer keeps its BM25 object untouched and is
+        only shadowed by id set. Returns ``(layers, overlay_ids, removed_ids)``
+        with ``overlay_ids`` = union of layer ids and disjoint from
+        ``removed_ids``.
+        """
+        removed_set = set(removed)
+        touched = [i for i in touched_order if i not in removed_set and i in tokens_map]
+        shadow = set(touched) | removed_set
+        layers: list[OverlayLayer] = []
+        for layer in old.layers:
+            # shadow() keeps the same object when nothing hit (merge identity
+            # checks depend on it); otherwise it adjusts the ACTIVE stats only
+            kept = layer.shadow(shadow)
+            if kept is not None:
+                layers.append(kept)
+        if touched:
+            built = retrieval.build_index(
+                [(i, tokens_map[i]) for i in touched], force_branch=self._force_branch
+            )
+            layers.append(OverlayLayer.fresh(touched, built, old.epoch + 1))
+        overlay_ids = frozenset().union(*(layer.ids for layer in layers)) if layers else frozenset()
+        # - touched (added ∪ changed): a re-added/changed id is never both in
+        # overlay_ids and removed_ids (invariant overlay_ids ∩ removed_ids == ∅)
+        removed_ids = frozenset((set(old.removed_ids) | removed_set) - set(touched))
+        return tuple(layers), overlay_ids, removed_ids
+
+    def _merge_entry(self, entry) -> None:
+        """Layer-chain maintenance worker (single-flight under ``entry.merging``).
+
+        Passes in order, until ``_chain_maintenance_needed`` is false:
+        (1) F4 rebuild - the OLDEST layer whose shadowed garbage is larger than
+            ``union_n - len(ids)`` (the union padding can no longer reach its
+            own doc count, so proximity would silently drop) is rebuilt from
+            its active ids: ``shadowed == 0``, stats re-initialised from the
+            same active tokens, ``kind="rebuild"``, ``entry.rebuilds += 1``;
+        (2) merge - the NEWEST eligible adjacent pair ``2*|L[i+1]| >= |L[i]|``
+            collapsed into one fresh layer: ``kind="merge"``,
+            ``entry.merges += 1``.
+
+        Both build outside all locks from the published ``state.tokens`` (no DB
+        read, no re-tokenise) and publish under ``entry.build_lock`` only when
+        the source layer(s) are still the same objects in the current state
+        (identity check); otherwise the result is dropped and the loop retries
+        against the new current. Never bumps ``build_count``; epoch advances
+        once per publish; cancel/exception semantics are shared.
+        """
+        stop_rearm = False
+        try:
+            while not entry.cancel.is_set():
+                st = entry.current
+                if st is None or st.index is None:
+                    return
+                # ---- (1) F4: rebuild the oldest heavily shadowed layer -------
+                union_n = sum(len(layer.ids) for layer in st.layers)
+                target = next(
+                    (layer for layer in st.layers
+                     if len(layer.shadowed) > union_n - len(layer.ids)),
+                    None,
+                )
+                if target is not None:
+                    ids = [mid for mid in st.row_order if mid in target.ids]
+                    if len(ids) != len(target.ids) or any(mid not in st.tokens for mid in ids):
+                        stop_rearm = True  # inconsistent state: do not re-arm/spin
+                        return
+                    built = retrieval.build_index(
+                        [(mid, st.tokens[mid]) for mid in ids],
+                        force_branch=self._force_branch,
+                    )
+                    if entry.cancel.is_set():
+                        return
+                    with entry.build_lock:
+                        if entry.cancel.is_set():
+                            return
+                        now = entry.current
+                        if now is None or now.index is None:
+                            return
+                        if not any(layer is target for layer in now.layers):
+                            continue  # shadowed again while building -> retry
+                        fresh = OverlayLayer.fresh(ids, built, now.epoch + 1)
+                        layers = tuple(
+                            fresh if layer is target else layer for layer in now.layers
+                        )
+                        if not self._publish_layer_chain(now, layers, kind="rebuild"):
+                            return
+                        entry.rebuilds += 1
+                    continue
+                # ---- (2) merge the newest eligible adjacent pair -------------
+                if not self._mergeable(st.layers):
+                    return
+                pick = None
+                for i in range(len(st.layers) - 2, -1, -1):
+                    cur_layer, next_layer = st.layers[i], st.layers[i + 1]
+                    if 2 * len(next_layer.ids) >= len(cur_layer.ids):
+                        pick = (cur_layer, next_layer)
+                        break
+                if pick is None:
+                    return
+                cur_layer, next_layer = pick
+                ids = cur_layer.ids | next_layer.ids
+                merged_ids = [mid for mid in st.row_order if mid in ids]
+                if len(merged_ids) != len(ids) or any(mid not in st.tokens for mid in merged_ids):
+                    stop_rearm = True  # inconsistent state: do not re-arm/spin
+                    return
+                built = retrieval.build_index(
+                    [(mid, st.tokens[mid]) for mid in merged_ids],
+                    force_branch=self._force_branch,
+                )
+                if entry.cancel.is_set():
+                    return
+                with entry.build_lock:
+                    if entry.cancel.is_set():
+                        return
+                    now = entry.current
+                    if now is None or now.index is None:
+                        return
+                    if not (any(layer is cur_layer for layer in now.layers)
+                            and any(layer is next_layer for layer in now.layers)):
+                        continue  # shadowed while building -> retry on the new current
+                    merged = OverlayLayer.fresh(merged_ids, built, now.epoch + 1)
+                    layers = tuple(
+                        merged if layer is cur_layer else layer
+                        for layer in now.layers if layer is not next_layer
+                    )
+                    if not self._publish_layer_chain(now, layers, kind="merge"):
+                        return
+                    entry.merges += 1
+        except Exception:
+            pass
+        finally:
+            # Publish paths check entry.merging under build_lock; a write that
+            # slipped in while this worker was exiting saw merging=True (no new
+            # spawn), so re-arm under the same lock when the chain is still long.
+            with entry.build_lock:
+                entry.merging = False
+                now = entry.current
+                rearm = (
+                    not stop_rearm
+                    and not entry.cancel.is_set()
+                    and now is not None
+                    and now.index is not None
+                    and self._chain_maintenance_needed(now.layers)
+                )
+                if rearm:
+                    entry.merging = True
+            if rearm:
+                threading.Thread(
+                    target=self._merge_entry, args=(entry,), name="ledger-index-merge", daemon=True
+                ).start()
+
+    def _publish_layer_chain(self, now, layers, *, kind: str) -> bool:
+        """Publish a background layer-chain maintenance state (merge|rebuild).
+
+        Caller holds ``entry.build_lock`` and has already identity-checked the
+        source layer(s). overlay_ids is the union of layer ids; rows / tokens /
+        snapshot / row_order / removed_ids / scopes carry over unchanged;
+        ``build_count`` is not bumped (epoch +1 only). False when cancelled."""
+        entry = self._entry
+        if now is None or now.index is None or entry.cancel.is_set():
+            return False
+        overlay_ids = frozenset().union(*(layer.ids for layer in layers)) if layers else frozenset()
+        index = CombinedIndex(base=now.base, layers=layers, overlay_ids=overlay_ids,
+                              removed_ids=now.removed_ids)
+        self._publish_locked(
+            rows=now.rows, tokens=now.tokens, snapshot=now.snapshot,
+            row_order=now.row_order, index=index, base=now.base,
+            layers=layers, overlay_ids=overlay_ids, removed_ids=now.removed_ids,
+            scopes=now.scopes, scope_order=now.scope_order, kind=kind,
+        )
+        return True
 
     def _publish_hint_delta(self, added, changed, removed) -> bool:
         """Fast publish-on-write for known row deltas (no full meta scan)."""
@@ -912,12 +1158,10 @@ class LedgerStore:
                 self._persist_tokens(recomputed)
             except Exception:
                 pass
-        overlay_ids = set(old.overlay_ids) | set(added) | set(changed)
-        overlay_ids -= set(removed)
-        overlay_ids = {i for i in overlay_ids if i in tokens_map}
-        overlay_pairs = [(i, tokens_map[i]) for i in sorted(overlay_ids)]
-        overlay = retrieval.build_index(overlay_pairs, force_branch=self._force_branch) if overlay_pairs else None
-        removed_all = (set(old.removed_ids) | set(removed)) - set(added)
+        layers, overlay_ids, removed_all = self._compose_delta_layers(
+            old, added=added, changed=changed, removed=removed,
+            touched_order=[*added, *changed], tokens_map=tokens_map,
+        )
         # drop scopes affected by the delta; untouched scope indexes stay
         scopes = {}
         scope_order = []
@@ -938,13 +1182,15 @@ class LedgerStore:
             if not drop:
                 scopes[key] = old.scopes[key]
                 scope_order.append(key)
-        index = CombinedIndex(base=old.base, overlay=overlay, overlay_ids=overlay_ids, removed_ids=removed_all)
-        self._publish_locked(
+        index = CombinedIndex(base=old.base, layers=layers, overlay_ids=overlay_ids,
+                              removed_ids=removed_all)
+        state = self._publish_locked(
             rows=rows_map, tokens=tokens_map, snapshot=snapshot, row_order=order,
-            index=index, base=old.base, overlay=overlay, overlay_ids=overlay_ids,
+            index=index, base=old.base, layers=layers, overlay_ids=overlay_ids,
             removed_ids=removed_all, scopes=scopes, scope_order=scope_order,
             kind="overlay" if (added or changed) and not removed else "incremental",
         )
+        self._maybe_start_background(entry, state, order)
         return True
 
     def mark_dirty(self, *, added=None, changed=None, removed=None) -> None:
@@ -1188,7 +1434,7 @@ class LedgerStore:
         entry.current = IndexState(
             epoch=old.epoch, key=old.key, rows=old.rows, tokens=old.tokens,
             snapshot=old.snapshot, row_order=old.row_order, index=old.index,
-            base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+            base=old.base, layers=old.layers, overlay_ids=old.overlay_ids,
             removed_ids=old.removed_ids, scopes=old.scopes, scope_order=tuple(order),
             built_at=old.built_at, build_ms=old.build_ms, kind=old.kind,
         )
@@ -1204,7 +1450,7 @@ class LedgerStore:
             entry.current = IndexState(
                 epoch=old.epoch, key=old.key, rows=old.rows, tokens=old.tokens,
                 snapshot=old.snapshot, row_order=old.row_order, index=old.index,
-                base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+                base=old.base, layers=old.layers, overlay_ids=old.overlay_ids,
                 removed_ids=old.removed_ids, scopes=scopes, scope_order=order,
                 built_at=old.built_at, build_ms=old.build_ms, kind=old.kind,
             )
@@ -1218,7 +1464,7 @@ class LedgerStore:
             entry.current = IndexState(
                 epoch=old.epoch, key=old.key, rows=old.rows, tokens=old.tokens,
                 snapshot=old.snapshot, row_order=old.row_order, index=old.index,
-                base=old.base, overlay=old.overlay, overlay_ids=old.overlay_ids,
+                base=old.base, layers=old.layers, overlay_ids=old.overlay_ids,
                 removed_ids=old.removed_ids, scopes={}, scope_order=(),
                 built_at=old.built_at, build_ms=old.build_ms, kind=old.kind,
             )
@@ -1836,6 +2082,73 @@ class LedgerStore:
 
     # -- background prewarm (P0-3) --------------------------------
 
+    @staticmethod
+    def _warm_budget_ms() -> float:
+        """Budget the global (P1) phase is promised: ``min(warm_wait,
+        entry_budget - ENTRY_GLOBAL_RESERVE_MS)`` - the same deadline prepare
+        uses, so the token model and the waiter talk about one number."""
+        warm_wait = resolve_warm_wait_ms(None)
+        entry_budget = resolve_entry_budget_ms(None)
+        return max(0.0, min(float(warm_wait), float(entry_budget) - ENTRY_GLOBAL_RESERVE_MS))
+
+    @staticmethod
+    def _scope_label(key: tuple) -> str:
+        """Deterministic label for a scope key (stats.warm_scope_order)."""
+        tags_key, kinds_key = key
+        left = ",".join(tags_key or ()) or "*"
+        right = ",".join(kinds_key or ()) or "*"
+        return f"{left}|{right}"
+
+    def _warm_plan(self, order, meta_snap, tok_snap, keys):
+        """Token-priced prewarm plan over an in-memory snapshot (O(rows x keys)).
+
+        Returns ``(tokens_global, est_global_ms, est_scopes_ms, scored)`` with
+        ``scored = [(est_scope_ms, label, key, scope_tokens), ...]`` sorted by
+        ``(est_scope_ms asc, label)`` - the deterministic P2 scope order (small
+        tiers land first, the big ones last; independent of set hash order).
+        """
+        tokens_global = sum(len(tok_snap.get(mid, ())) for mid in order)
+        scored = []
+        for key in keys:
+            if key == (None, None):
+                continue
+            tags_key, kinds_key = key
+            scope_tokens = sum(
+                len(tok_snap.get(mid, ()))
+                for mid in order
+                if mid in meta_snap and self._meta_in_scope(meta_snap[mid], tags_key, kinds_key)
+            )
+            scored.append((est_build_ms(scope_tokens), self._scope_label(key), key, scope_tokens))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        est_global = est_build_ms(tokens_global)
+        est_scopes = float(sum(item[0] for item in scored))
+        return int(tokens_global), est_global, est_scopes, scored
+
+    def _record_warm_stats(self, entry, tokens_global, est_global, est_scopes, scored) -> None:
+        """Store the contract 2 capacity accounting on the registry entry."""
+        budget_ms = self._warm_budget_ms()
+        over = float(est_global) > budget_ms
+        entry.warm_tokens_global = int(tokens_global)
+        entry.warm_est_global_ms = round(float(est_global), 3)
+        entry.warm_est_scopes_ms = round(float(est_scopes), 3)
+        entry.warm_over_budget = bool(over)
+        entry.warm_scope_order = [item[1] for item in scored]
+        if over and not entry.warm_over_budget_warned:
+            entry.warm_over_budget_warned = True
+            _LOG.warning(
+                "ledger prewarm over budget: est_global_ms=%.1f > budget_ms=%.0f "
+                "(tokens_global=%d, est_scopes_ms=%.1f, scopes=%d); background build continues",
+                est_global, budget_ms, tokens_global, est_scopes, len(scored),
+            )
+
+    def _plan_warm(self, entry, order, meta_snap, tok_snap, keys) -> list:
+        """Capacity accounting + deterministic scope order; returns ordered keys."""
+        tokens_global, est_global, est_scopes, scored = self._warm_plan(
+            order, meta_snap, tok_snap, keys
+        )
+        self._record_warm_stats(entry, tokens_global, est_global, est_scopes, scored)
+        return [item[2] for item in scored]
+
     def start_prewarm(
         self,
         scopes: Sequence[tuple[Sequence[str] | None, Sequence[str] | None]] = (),
@@ -1984,7 +2297,12 @@ class LedgerStore:
             pending_scopes = [k for k in entry.warm_scope_keys if k not in (st.scopes if st else {})]
             if not pending_scopes:
                 return True
-            return self._build_scopes_from_snapshot(pending_scopes, entry.current, dv, gen)
+            state_now = entry.current
+            pending_scopes = self._plan_warm(
+                entry, state_now.row_order, state_now.snapshot or {}, state_now.tokens,
+                pending_scopes,
+            )
+            return self._build_scopes_from_snapshot(pending_scopes, state_now, dv, gen)
 
         last_rowid = 0
         snapshot_rows: list[sqlite3.Row] = []
@@ -2037,6 +2355,8 @@ class LedgerStore:
             if recomputed:
                 self._persist_tokens(recomputed)
             rows_map = {m.id: m for m in rows}
+            # contract 2: capacity accounting before ANY index is built
+            self._plan_warm(entry, new_order, new_meta, tokens, entry.warm_scope_keys)
             index = self._build_scope_index(list(new_order), tokens)
             if index is None:
                 return False
@@ -2053,7 +2373,7 @@ class LedgerStore:
                 return True
             self._publish_locked(
                 rows=rows_map, tokens=tokens, snapshot=new_meta, row_order=new_order,
-                index=index, base=index, overlay=None, overlay_ids=set(),
+                index=index, base=index, layers=(), overlay_ids=set(),
                 removed_ids=set(), scopes={}, scope_order=(), kind="full",
                 count_build=True,
             )
@@ -2098,6 +2418,8 @@ class LedgerStore:
         tok_snap = state.tokens
         index_fn, _ = retrieval.tokenizers(self._force_branch)
         order_snap = list(state.row_order)
+        # deterministic P2 order: est_scope_ms asc, label (small tiers first)
+        pending_keys = self._plan_warm(entry, order_snap, meta_snap, tok_snap, pending_keys)
         for key in pending_keys:
             if entry.cancel.is_set():
                 return False
@@ -2486,6 +2808,7 @@ class LedgerStore:
         deadline_ms: float | None = None,
         warm_wait_ms: float | None = None,
         entry_budget_ms: float | None = None,
+        phase_extra: Mapping[str, Any] | None = None,
     ) -> TieredResult:
         """Four-tier search: session → project → profile → global.
 
@@ -2589,7 +2912,7 @@ class LedgerStore:
             return self._degraded_tiered(
                 query, tiers, budgets, carry_over,
                 started=started, prepare_ms=prepare_ms, lock_wait_ms=0.0,
-                warm_ready=False,
+                warm_ready=False, extra=phase_extra,
             )
         # batch2c: a timed-out prepare (or an observed crossing of entry -
         # reserve) runs under the hard deadline (entry + reserve) and marks the
@@ -2617,7 +2940,7 @@ class LedgerStore:
                 return self._degraded_tiered(
                     query, tiers, budgets, carry_over,
                     started=started, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
-                    warm_ready=False,
+                    warm_ready=False, extra=phase_extra,
                 )
             stale = stale_state is not None
         depth = getattr(self._tls, "search_depth", 0)
@@ -2682,7 +3005,8 @@ class LedgerStore:
             self._tls.skip_sync = prev_skip
             self._tls.read_state = prev_state
             self._tls.search_depth = depth
-        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms)
+        return self._finish_phase(result, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
+                                  extra=phase_extra)
 
     def _degraded_tiered(
         self,
@@ -2695,6 +3019,7 @@ class LedgerStore:
         prepare_ms: float,
         lock_wait_ms: float,
         warm_ready: bool,
+        extra: Mapping[str, Any] | None = None,
     ) -> TieredResult:
         """Zero-evidence return for an entry/prepare checkpoint timeout."""
         duration = round((time.perf_counter() - started) * 1000.0, 3)
@@ -2708,10 +3033,16 @@ class LedgerStore:
             warm_ready=bool(warm_ready),
             build_ms=0.0,
         )
-        return self._finish_phase(res, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms)
+        return self._finish_phase(res, prepare_ms=prepare_ms, lock_wait_ms=lock_wait_ms,
+                                  extra=extra)
 
-    def _finish_phase(self, res: TieredResult, *, prepare_ms: float, lock_wait_ms: float) -> TieredResult:
-        """Attach the frozen phase attribution (phase_json keys)."""
+    def _finish_phase(self, res: TieredResult, *, prepare_ms: float, lock_wait_ms: float,
+                      extra: Mapping[str, Any] | None = None) -> TieredResult:
+        """Attach the frozen phase attribution (phase_json keys).
+
+        ``extra`` carries the optional contract 3 budget keys
+        (``budget_source`` / ``client_budget_ms``); inproc callers that pass
+        nothing keep exactly the six frozen keys."""
         pm = round(float(prepare_ms), 3)
         lm = round(float(lock_wait_ms), 3)
         tiers_ms = round(sum(float(t.duration_ms or 0.0) for t in res.tiers), 3)
@@ -2724,7 +3055,7 @@ class LedgerStore:
         other = round(
             max(0.0, float(res.duration_ms) - float(res.build_ms) - pm - lm - tiers_ms), 3
         )
-        res.phase = {
+        phase = {
             "prepare_ms": pm,
             "lock_wait_ms": lm,
             "tiers_ms": tiers_ms,
@@ -2732,6 +3063,9 @@ class LedgerStore:
             "sync": sync,
             "dirty": dirty,
         }
+        if extra:
+            phase.update(dict(extra))
+        res.phase = phase
         return res
 
     def _tiered_search_run(

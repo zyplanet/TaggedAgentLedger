@@ -35,6 +35,15 @@ Reconciliation
 Per session: ``candidates == inserted + skipped_compressed + skipped_inactive +
 skipped_empty + skipped_live_written + skipped_error``. The report carries the
 equation per session and in total so a mismatch is visible, not averaged away.
+
+Oversize messages
+-----------------
+A single message longer than ``core.store.MAX_CONTENT_CHARS`` would be rejected
+by ``store.add`` and used to block the session watermark forever. The archiver
+now truncates it to a bounded prefix plus one fixed marker
+(``\n…[archiver truncated N chars]``) and stores that; the row still counts as
+``inserted`` in the reconciliation, and the truncation is reported separately
+as the auxiliary counter ``truncated_oversize`` (NOT part of COUNT_KEYS).
 """
 
 from __future__ import annotations
@@ -53,12 +62,12 @@ from adapter.topics import heuristic_topics, resolve_project
 
 try:  # plugin layout: adapter/ and core/ sit next to each other
     from core.paths import resolve_db_path
-    from core.store import LedgerStore, open_readonly
+    from core.store import MAX_CONTENT_CHARS, LedgerStore, open_readonly
     from core.taxonomy import build_tags
 except ImportError:  # pragma: no cover - python -m adapter.archiver run from elsewhere
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from core.paths import resolve_db_path
-    from core.store import LedgerStore, open_readonly
+    from core.store import MAX_CONTENT_CHARS, LedgerStore, open_readonly
     from core.taxonomy import build_tags
 
 DEFAULT_REPORT_DIR_NAME = "hermes-memory-reports"
@@ -72,6 +81,23 @@ SKIP_EMPTY = "skipped_empty"
 SKIP_LIVE = "skipped_live_written"
 SKIP_ERROR = "skipped_error"
 COUNT_KEYS = ("inserted", SKIP_COMPRESSED, SKIP_INACTIVE, SKIP_EMPTY, SKIP_LIVE, SKIP_ERROR)
+# Auxiliary counter: NOT part of COUNT_KEYS (the reconciled message is already
+# counted as ``inserted``; summing this too would double-count it).
+TRUNCATED_OVERSIZE = "truncated_oversize"
+AUX_KEYS = (TRUNCATED_OVERSIZE,)
+
+# Head-truncation constants (plan A: store a bounded prefix, never skip).
+OVERSIZE_HEAD_RESERVE = 64
+TRUNC_MARKER = "\n…[archiver truncated {dropped} chars]"
+
+
+def truncate_oversize(text: str, limit: int = MAX_CONTENT_CHARS) -> tuple[str, bool]:
+    """Cap ``text`` at ``limit`` chars with one fixed marker; (text, truncated)."""
+    if len(text) <= limit:
+        return text, False
+    keep = limit - OVERSIZE_HEAD_RESERVE
+    dropped = len(text) - keep
+    return text[:keep] + TRUNC_MARKER.format(dropped=dropped), True
 
 
 def _now_iso() -> str:
@@ -281,7 +307,7 @@ def _archive_session_inner(
         ).fetchone()
         if last is not None and last["mx"] is not None:
             inactive_max = max(inactive_max, int(last["mx"]))
-    counts = {key: 0 for key in COUNT_KEYS}
+    counts = {key: 0 for key in COUNT_KEYS + AUX_KEYS}
     counts[SKIP_INACTIVE] = skipped_inactive
     fail_open_errors = 0
     handled_rowid = wm_before  # rows up to here are fully handled (skipped or inserted)
@@ -298,6 +324,9 @@ def _archive_session_inner(
             counts[SKIP_EMPTY] += 1
             handled_rowid = max(handled_rowid, rowid)
             continue
+        content, was_truncated = truncate_oversize(str(content))
+        if was_truncated:
+            counts[TRUNCATED_OVERSIZE] += 1
         try:
             covered = store.live_turn_covers(session_id, str(content))
             if not covered:
@@ -382,7 +411,7 @@ def archive(
     "lookback" (rolling ``[now - lookback_hours, now)`` used by the cron job).
     """
     root = Path(hermes_root)
-    total = {key: 0 for key in COUNT_KEYS}
+    total = {key: 0 for key in COUNT_KEYS + AUX_KEYS}
     window: dict[str, Any] = {
         "since_epoch": float(since),
         "until_epoch": float(until),
@@ -419,7 +448,7 @@ def archive(
             conn = _open_source(db_path, Path(snapshot_dir) if snapshot_dir else None)
             sessions = _sessions_in_window(conn, since, until)
             session_reports: list[dict[str, Any]] = []
-            profile_totals = {key: 0 for key in COUNT_KEYS}
+            profile_totals = {key: 0 for key in COUNT_KEYS + AUX_KEYS}
             for row in sessions:
                 try:
                     entry = _archive_session(
@@ -436,10 +465,10 @@ def archive(
                         "fail_open_errors": 0,
                         "reconciled": False,
                         "error": f"{type(exc).__name__}: {exc}",
-                        **{key: 0 for key in COUNT_KEYS},
+                        **{key: 0 for key in COUNT_KEYS + AUX_KEYS},
                     }
                 session_reports.append(entry)
-                for key in COUNT_KEYS:
+                for key in COUNT_KEYS + AUX_KEYS:
                     profile_totals[key] += entry[key]
                 report["fail_open_errors"] += entry["fail_open_errors"]
                 if not entry["reconciled"]:
@@ -451,14 +480,14 @@ def archive(
                 "totals": profile_totals,
             }
             report["sessions_in_window"] += len(sessions)
-            for key in COUNT_KEYS:
+            for key in COUNT_KEYS + AUX_KEYS:
                 total[key] += profile_totals[key]
         except Exception as exc:  # source unreadable / corrupt: isolate, keep going
             report["profiles"][profile] = {
                 "db": str(db_path),
                 "sessions_in_window": 0,
                 "sessions": [],
-                "totals": {key: 0 for key in COUNT_KEYS},
+                "totals": {key: 0 for key in COUNT_KEYS + AUX_KEYS},
                 "error": f"{type(exc).__name__}: {exc}",
             }
             report["reconciled"] = False
@@ -496,20 +525,21 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "## Per-session reconciliation",
         "",
-        "| profile | session | candidates | inserted | live_written | compressed | inactive | empty | error | watermark | reconciled |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|",
+        "| profile | session | candidates | inserted | live_written | compressed | inactive | empty | error | trunc | watermark | reconciled |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|",
     ]
     for profile, data in report["profiles"].items():
         for s in data["sessions"]:
             lines.append(
                 f"| {profile} | `{s['session_id'][:16]}…` | {s['candidates']} | {s['inserted']} |"
                 f" {s[SKIP_LIVE]} | {s[SKIP_COMPRESSED]} | {s[SKIP_INACTIVE]} | {s[SKIP_EMPTY]} |"
-                f" {s[SKIP_ERROR]} | {s.get('watermark_before', 0)}→{s.get('watermark_after', 0)} |"
+                f" {s[SKIP_ERROR]} | {s[TRUNCATED_OVERSIZE]} | {s.get('watermark_before', 0)}→{s.get('watermark_after', 0)} |"
         f" {s['reconciled']}" + (f" ({s['error']})" if s.get("error") else "") + " |"
             )
     lines += ["", "## Totals", ""]
     for key in COUNT_KEYS:
         lines.append(f"- {key}: {report['totals'][key]}")
+    lines.append(f"- {TRUNCATED_OVERSIZE}: {report['totals'][TRUNCATED_OVERSIZE]}")
     lines += ["", "## Promotion candidates (topic activity)", ""]
     cands = report["promotion_candidates"]
     if not cands:

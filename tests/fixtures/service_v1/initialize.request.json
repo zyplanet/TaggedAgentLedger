@@ -1,0 +1,10 @@
+{
+ "id": "<uuid>",
+ "instance": "",
+ "params": {
+  "session_id": "<sid>",
+  "hermes_home": "<home>",
+  "cwd": "<cwd>",
+  "resident": "cli"
+ }
+}

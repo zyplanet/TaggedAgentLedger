@@ -16,12 +16,16 @@ Two profiles:
       of the 20 adds land inside the non-interruptible vendor index.search call: ~0.75s @5.4k rows)
     - event-loop heartbeat max gap <= 1000ms
   BENCH (recorded; service/Rust work closes the TARGETs; --strict-2x makes the
-  2x numbers exit-blocking too):
-    - 2x rows (duplicate of the source db): prewarm time, warm 8k tiered p50/p95,
+  2x bench numbers exit-blocking too):
+    - 2x rows (duplicate of the source db): two-phase prewarm (t_global from
+      registry stats index_ready, t_all from wait_warm), warm 8k tiered p50/p95,
       single vendor index.search call, concurrent-add quantiles, heartbeat
-    - TARGETs: 2x warm 8k p95 <1500ms; prewarm <0.7*WARM_WAIT_MS; single vendor
-      call <30ms (Rust gate); V5 monitoring trigger = vendor call >300ms or
-      heartbeat >500ms
+    - contract 2 capacity model: prewarm cost is priced in tokens
+      (est_build_ms = ceil(tokens/1000) * WARM_COST_MS_PER_1K_TOKENS); the 2x
+      prewarm target is prewarm_2x_global_within_est (hard when in capacity;
+      TARGET-OPEN reason=over_capacity + first-search behavior bound otherwise)
+    - TARGETs: 2x warm 8k p95 <1500ms; single vendor call <30ms (Rust gate);
+      V5 monitoring trigger = vendor call >300ms or heartbeat >500ms
 
 History: issues/2026-12-26_prefetch-followup-audit.md,
          issues/2026-12-27_ledger-service-decoupling.md
@@ -32,7 +36,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import http.client
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -43,8 +50,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.index_registry import registry as index_registry  # noqa: E402
 from core.query_clean import clean_prefetch_query  # noqa: E402
-from core.store import DEFAULT_WARM_WAIT_MS, LedgerStore  # noqa: E402
+from core.store import ENTRY_GLOBAL_RESERVE_MS, LedgerStore  # noqa: E402
 from core.taxonomy import normalize_tag  # noqa: E402
 
 # ---- HARD gates (1x) ------------------------------------------------------
@@ -59,7 +67,6 @@ LOCK_WAIT_P95_MAX_MS = 150.0  # _conn_lock acquire wait p95 (1x 61ms, 2x 123ms m
 
 # ---- TARGETs (tracked; not exit-blocking unless --strict-2x) --------------
 TARGET_WARM_TIERED_8K_P95_MS = 1500.0     # service/Rust after
-TARGET_PREWARM_FRACTION_OF_WAIT = 0.7
 TARGET_SINGLE_VENDOR_CALL_MS = 30.0       # Rust gate
 TARGET_LOCK_WAIT_P95_MS = 50.0            # optimisation target
 V5_VENDOR_TRIGGER_MS = 300.0
@@ -133,6 +140,15 @@ def adversarial_inputs():
     }
 
 
+def _registry_stat(store):
+    """This store's registry entry stats (empty dict when unavailable)."""
+    try:
+        key = index_registry.display_key(store._entry.key)
+        return index_registry.stats().get(key, {}) or {}
+    except Exception:
+        return {}
+
+
 def _heartbeat_probe():
     gaps = []
     stop = threading.Event()
@@ -171,7 +187,95 @@ def _concurrent_add_run(store, q8k, sid, proj, n=20):
             "heartbeat_max_gap_ms": round(max(gaps) * 1000, 1) if gaps else 0.0}
 
 
-def run(db_src, strict_2x=False):
+def _service_mode_probe(work, db_src, sid, proj, q8k):
+    """INFO item (contract 3 §6.10): one service-transport pass on a fresh 1x
+    copy: spawn `python -m service run`, initialize via the thin client, time
+    10 tools.list IPC calls and 3 warm 8k prefetch RPCs. Never blocks the gate:
+    any failure is recorded in the info dict instead of raising."""
+    out: dict = {"ok": False}
+    p = str(work / "gate_svc.db")
+    out["rows"] = _copy_db(db_src, p)
+    state = work / "svc_state"
+    agent_dir = os.environ.get("HERMES_AGENT_DIR") or str(
+        Path(os.environ.get("LOCALAPPDATA", "")) / "hermes" / "hermes-agent"
+    )
+    env = {**os.environ, "HERMES_MEMORY_DB": p}
+    env["PYTHONPATH"] = os.pathsep.join(
+        [x for x in (env.get("PYTHONPATH"), agent_dir) if x]
+    )  # the service process imports agent.memory_provider like the tests do
+    # production gateway interpreter (venv python, no jieba -> bigram) and an
+    # explicit branch pin so the probe cannot silently measure the jieba branch
+    venv_py = os.environ.get("LEDGER_GATE_SERVICE_PYTHON") or shutil.which("python") or sys.executable
+    env["LEDGER_TOKENIZER_BRANCH"] = "bigram"
+    proc = subprocess.Popen(
+        [venv_py, "-m", "service", "run", "--port", "0", "--state-dir", str(state)],
+        cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        sj = state / "service.json"
+        deadline = time.time() + 30
+        while time.time() < deadline and not sj.is_file():
+            time.sleep(0.05)
+        from adapter.service_client import ServiceClient
+
+        def _health() -> dict:
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", int(json.loads(sj.read_text(encoding="utf-8"))["port"]), timeout=5
+            )
+            try:
+                conn.request("GET", "/v1/health")
+                return (json.loads(conn.getresponse().read().decode("utf-8") or "{}").get("result") or {})
+            finally:
+                conn.close()
+
+        client = ServiceClient(json_path=sj)
+        hp = _health()
+        branch = str(hp.get("tokenizer_branch") or "unknown")
+        out["tokenizer_branch"] = branch
+        out["branch_mismatch"] = branch != "bigram"
+        out["service_python"] = venv_py
+        t0 = time.perf_counter()
+        res = client.call("instance.initialize", params={"session_id": sid, "project": proj, "profile": "default"},
+                          timeout=10.0)
+        inst = str(res.get("instance_id") or "")
+        out["init_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        ipc = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            client.call("tools.list", inst, {}, timeout=5.0)
+            ipc.append(round((time.perf_counter() - t0) * 1000, 2))
+        # one untimed warm-up (cold global/scope build may take up to ~7s)
+        client.call_degraded("prefetch", inst, {"query": q8k + " warmup", "session_id": sid,
+                                                "budget_ms": 7600}, timeout=20.0, default=None)
+        warm, hits, counts, lens = [], [], [], []
+        for i in range(3):
+            t0 = time.perf_counter()
+            # distinct query text per round: exact repeats are deduped to count 0
+            r = client.call("prefetch", inst, {"query": f"{q8k} round{i}", "session_id": sid,
+                                               "budget_ms": 7600}, timeout=7.6)
+            warm.append(round((time.perf_counter() - t0) * 1000, 1))
+            hits.append(bool(r.get("deadline_hit")))
+            counts.append(int(r.get("count") or 0))
+            lens.append(len(str(r.get("text") or "")))
+        out.update({"ok": True, "ipc_p50_ms": pct(ipc, 0.5), "ipc_p95_ms": pct(ipc, 0.95),
+                    "warm_8k_prefetch_ms": warm, "deadline_hits": hits, "counts": counts,
+                    "text_lens": lens})
+        client.call_degraded("instance.shutdown", inst, {}, timeout=2.0)
+    except Exception as exc:  # INFO item only: never fail the gate here
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return out
+
+
+def run(db_src, strict_2x=False, transport="inproc"):
     work = Path(tempfile.mkdtemp(prefix="ledger_release_gate_"))
     res_work = str(work)
     res = {"hard_fail": [], "hard": [], "targets": [], "info": {"workdir": res_work}}
@@ -259,6 +363,26 @@ def run(db_src, strict_2x=False):
     res["info"]["single_vendor_call_1x_ms"] = v1
     bench("bench:single_vendor_call_1x", f"{v1} ms (V5 trigger >{V5_VENDOR_TRIGGER_MS})",
           target_ok=v1 <= V5_VENDOR_TRIGGER_MS)
+
+    # INFO bench (batch4 contract 1): long-doc overlay publish cost. Per-publish
+    # work is O(|touched|) on the layer chain, not O(overlay size); recorded only,
+    # no hard gate. 100 x 8k raw_turn writes first, then 10 timed single adds.
+    long_text = (BASE * 100)[:8000]
+    long_tags = [f"session:{sid}", f"project:{proj}", "profile:default"]
+    for i in range(100):
+        s.add(kind="raw_turn", tags=long_tags, text=long_text, source="turn", session_id=sid)
+    pub_ms = []
+    for i in range(10):
+        t0 = time.perf_counter()
+        s.add(kind="raw_turn", tags=long_tags, text=long_text, source="turn", session_id=sid)
+        pub_ms.append(round((time.perf_counter() - t0) * 1000, 1))
+    res["info"]["overlay_long_add_publish_ms"] = {
+        "adds": pub_ms, "p50": pct(pub_ms, 0.5), "p95": pct(pub_ms, 0.95), "max": max(pub_ms),
+        "warm_overlay_writes": 100,
+    }
+    bench("bench:overlay_long_add_publish",
+          f"p50 {pct(pub_ms, 0.5)} p95 {pct(pub_ms, 0.95)} max {max(pub_ms)} ms over 10 x 8k raw_turn adds "
+          f"(after 100 warm-up writes; per-add includes tokenize+insert+publish)")
     s.close()
 
     # ---------------- 2x: benchmark (recorded; targets tracked) ------------
@@ -266,13 +390,70 @@ def run(db_src, strict_2x=False):
     rows2 = _copy_db(db_src, p2, double=True)
     res["info"]["rows_2x"] = rows2
     s2 = LedgerStore(p2, force_branch="bigram")
-    t0 = time.perf_counter(); s2.start_prewarm(scopes=scopes); ok2 = s2.wait_warm(300); prewarm_2x = round((time.perf_counter() - t0) * 1000, 1)
-    res["info"].update({"prewarm_2x_ms": prewarm_2x, "prewarm_2x_ok": ok2})
-    bench("bench:prewarm_2x", f"{prewarm_2x} ms (WARM_WAIT_MS={DEFAULT_WARM_WAIT_MS:.0f})",
-          target_ok=(prewarm_2x < TARGET_PREWARM_FRACTION_OF_WAIT * DEFAULT_WARM_WAIT_MS),
-          strict=strict_2x)
-    bench("bench:prewarm_2x_within_wait", f"{prewarm_2x} ms <= {DEFAULT_WARM_WAIT_MS:.0f}",
-          target_ok=(ok2 and prewarm_2x <= DEFAULT_WARM_WAIT_MS), strict=strict_2x)
+    # contract 2: two-phase prewarm - t_global (registry index_ready) vs t_all
+    t0 = time.perf_counter()
+    s2.start_prewarm(scopes=scopes)
+    t_global = None
+    while time.perf_counter() - t0 < 300.0:
+        if _registry_stat(s2).get("index_ready"):
+            t_global = round((time.perf_counter() - t0) * 1000, 1)
+            break
+        time.sleep(0.005)
+    ok2 = s2.wait_warm(300)
+    prewarm_2x = round((time.perf_counter() - t0) * 1000, 1)
+    st2 = _registry_stat(s2)
+    over2 = bool(st2.get("warm_over_budget"))
+    est_global_2x = float(st2.get("warm_est_global_ms") or 0.0)
+    est_scopes_2x = float(st2.get("warm_est_scopes_ms") or 0.0)
+    # same formula/inputs as the store: min(warm_wait, entry - reserve), env-aware
+    budget_2x = LedgerStore._warm_budget_ms()
+    t_scopes = None if t_global is None else round(max(0.0, prewarm_2x - t_global), 1)
+    res["info"].update({
+        "prewarm_2x_ms": prewarm_2x, "prewarm_2x_ok": ok2,
+        "prewarm_2x_global_ms": t_global, "prewarm_2x_scopes_ms": t_scopes,
+        "prewarm_2x_warm_over_budget": over2,
+        "est_global_ms": est_global_2x, "est_scopes_ms": est_scopes_2x,
+        "warm_budget_ms": budget_2x,
+        "warm_scope_order_2x": st2.get("warm_scope_order"),
+    })
+    bench("bench:prewarm_2x_over_budget",
+          json.dumps({"prep_over_budget": over2, "est_global_ms": est_global_2x,
+                      "est_scopes_ms": est_scopes_2x, "budget_ms": budget_2x}))
+    if over2:
+        bench("bench:prewarm_2x_global_within_est",
+              f"TARGET-OPEN reason=over_capacity (t_global {t_global} ms; est_global "
+              f"{est_global_2x} ms > budget {budget_2x:.0f} ms)")
+        # behavior bound when over capacity: a first search issued while the
+        # background build runs returns within budget + 20ms; then self-heals.
+        p2b = str(work / "gate_2x_behavior.db")
+        _copy_db(p2, p2b)
+        s2b = LedgerStore(p2b, force_branch="bigram")
+        try:
+            s2b.start_prewarm(scopes=scopes)
+            tb = time.perf_counter()
+            rb = s2b.tiered_search(q8k, session_id=sid, project=proj, profile="default",
+                                   deadline_ms=4000, entry_budget_ms=budget_2x)
+            dur_b = round((time.perf_counter() - tb) * 1000, 1)
+            healed = bool(s2b.wait_warm(300))
+            res["info"]["prewarm_2x_over_budget_first_search"] = {
+                "duration_ms": dur_b, "deadline_hit": bool(rb.deadline_hit), "healed": healed,
+            }
+            # ceiling = budget + scoring reserve (store's documented nominal
+            # call ceiling) + 20ms prepare slice overshoot; the degraded
+            # global scoring contains one non-preemptible vendor call.
+            probe_bound = budget_2x + ENTRY_GLOBAL_RESERVE_MS + 20.0
+            hard("prewarm_2x_over_budget_search_bound", dur_b <= probe_bound,
+                 f"first search {dur_b} ms <= budget {budget_2x:.0f} + reserve "
+                 f"{ENTRY_GLOBAL_RESERVE_MS:.0f} + 20 ms = {probe_bound:.0f} ms "
+                 f"(deadline_hit={bool(rb.deadline_hit)}, healed={healed})")
+        finally:
+            s2b.close()
+    else:
+        hard("prewarm_2x_global_within_est",
+             t_global is not None and t_global <= budget_2x,
+             f"t_global {t_global} ms <= budget {budget_2x:.0f} ms (est_global {est_global_2x} ms)")
+    bench("bench:prewarm_2x_scopes",
+          f"{t_scopes} ms (t_all {prewarm_2x} - t_global {t_global}; best-effort, no target)")
 
     warm2 = []
     for _ in range(7):
@@ -295,6 +476,10 @@ def run(db_src, strict_2x=False):
           target_ok=(c2["adds"]["median"] <= ADD_MEDIAN_MAX_MS and c2["adds"]["max"] <= ADD_MAX_MAX_MS
                      and c2["heartbeat_max_gap_ms"] <= HEARTBEAT_MAX_MS))
     s2.close()
+    if transport == "service":
+        svc_info = _service_mode_probe(work, db_src, sid, proj, q8k)
+        res["info"]["service_mode"] = svc_info
+        bench("bench:service_mode", json.dumps(svc_info, ensure_ascii=False))
     return res
 
 
@@ -304,11 +489,13 @@ def main():
     ap.add_argument("--db", default=default_db, help="source ledger.db (copied, never written)")
     ap.add_argument("--json", default="", help="write the result JSON here")
     ap.add_argument("--strict-2x", action="store_true", help="also exit-fail on 2x benchmark targets")
+    ap.add_argument("--transport", choices=["inproc", "service"], default="inproc",
+                    help="service = also run one INFO service-transport pass (contract 3 §6.10)")
     a = ap.parse_args()
     if not os.path.exists(a.db):
         print("release_gate: source db not found:", a.db)
         return 2
-    res = run(a.db, strict_2x=a.strict_2x)
+    res = run(a.db, strict_2x=a.strict_2x, transport=a.transport)
     for h in res["hard"]:
         print(("PASS " if h["ok"] else "FAIL ") + h["name"] + "  " + h["detail"])
     for t in res["targets"]:

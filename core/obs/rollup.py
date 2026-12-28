@@ -132,10 +132,9 @@ class RollupDay:
                 if is_tpl:
                     template_missing_n += 1
             queries[(e.query_hash, e.query_trim[:60])] += 1
-            if e.query_len > model.THRESHOLDS["long_query_chars"] and (
-                e.count == 0 or (e.coverage_max is not None
-                                 and e.coverage_max < model.THRESHOLDS["low_coverage_flag"])
-            ):
+            # v2.3 numerator semantics: eligible (not cleaned / not legacy) rows
+            # only; the denominator needs raw detail and lives in report._r3_split.
+            if model.r3_bucket(e) == "eligible" and model.r3_low_cov(e):
                 long_low += 1
             key = (e.session_id, e.query_hash)
             if key in seen:

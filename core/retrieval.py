@@ -96,32 +96,122 @@ def _bigram_query(text: str) -> list[str]:
     return [t for t in tokens if t not in EN_FUNCTION_WORDS]
 
 
+# ZH closed-class stopwords, QUERY side only (same rationale as the EN table:
+# a missed function word is noise, a filtered engineering word loses the hit).
+# Closed classes only: structural particles, modal particles, common
+# conjunctions, and single-character preposition/conjunction/adverb forms.
+# Engineering real words (功能/特点/状态/记忆/删除/检索/索引/预算/cache/...) are
+# never in this table -- see tests/test_tal_batch5.py for the property test.
+# Question words stay in b4a_tok.INTERROGATIVES and are not duplicated here.
+ZH_STOPWORDS: frozenset[str] = frozenset({
+    # structural / aspect particles (4)
+    "的", "地", "得", "了",
+    # modal particles (9)
+    "吗", "呢", "吧", "啊", "呀", "哦", "嘛", "啦", "呗",
+    # conjunctions (14)
+    "以及", "或者", "但是", "不过", "因为", "所以", "如果", "虽然", "而且",
+    "并且", "于是", "然后", "那么", "即使",
+    # single-character preposition / conjunction / adverb (19)
+    "及", "或", "之", "于", "在", "和", "与", "而", "且", "并", "就", "都",
+    "也", "还", "又", "再", "才", "很", "太",
+})
+
+ENV_ZH_STOPWORDS = "LEDGER_ZH_STOPWORDS"
+_ZH_ON = frozenset({"1", "true", "yes", "on"})
+_ZH_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def parse_zh_stopwords(raw: str | None) -> tuple[bool, str | None]:
+    """Parse ``LEDGER_ZH_STOPWORDS`` -> (enabled, warning); default on."""
+    text = (raw or "").strip().lower()
+    if not text:
+        return True, None
+    if text in _ZH_ON:
+        return True, None
+    if text in _ZH_OFF:
+        return False, None
+    return True, f"invalid {ENV_ZH_STOPWORDS} {raw!r}; using default on"
+
+
+def zh_stopwords_enabled() -> bool:
+    """``LEDGER_ZH_STOPWORDS`` (default on; invalid -> on). Read per call."""
+    import os
+
+    enabled, _warning = parse_zh_stopwords(os.environ.get(ENV_ZH_STOPWORDS, ""))
+    return enabled
+
+
+def filter_zh_stopwords(tokens: Sequence[str]) -> list[str]:
+    """Drop ZH closed-class stopwords from query tokens (order/dups kept).
+
+    Empty input stays empty (never invents a token). If filtering would empty a
+    non-empty query, keep the longest filtered token (first on ties) so the
+    query never becomes blank.
+    """
+    tokens = list(tokens)
+    if not zh_stopwords_enabled():
+        return tokens
+    kept = [t for t in tokens if t not in ZH_STOPWORDS]
+    if kept or not tokens:
+        return kept
+    return [max(tokens, key=len)]
+
+
+def _zh_wrap(query_fn: Callable[[str], list[str]]) -> Callable[[str], list[str]]:
+    """Wrap a query tokenizer with the ZH query-side filter (index side untouched)."""
+
+    def _query(text: str) -> list[str]:
+        return filter_zh_stopwords(query_fn(text))
+
+    return _query
+
+
+_bigram_query_zh = _zh_wrap(_bigram_query)
+_jieba_query_zh = _zh_wrap(b4a_tok.query_tokens)
+
+
 def tokenizer_available() -> bool:
     return b4a_tok.load_jieba() is not None
+
+
+TOKENIZER_BRANCH_ENV = "LEDGER_TOKENIZER_BRANCH"
+
+
+def env_tokenizer_branch() -> str | None:
+    """Explicit branch from ``LEDGER_TOKENIZER_BRANCH`` (bigram|jieba) or None."""
+    import os
+
+    raw = (os.environ.get(TOKENIZER_BRANCH_ENV) or "").strip().lower()
+    return raw if raw in ("jieba", "bigram") else None
 
 
 def tokenizers(force: str | None = None) -> TokenizerPair:
     """Return (index_fn, query_fn).
 
-    ``force`` is a test hook: ``"jieba"`` or ``"bigram"``. Without it the
-    choice is what the interpreter can import, cached for the process.
+    ``force`` is a test hook: ``"jieba"`` or ``"bigram"``. Without it an
+    explicit ``LEDGER_TOKENIZER_BRANCH`` env value wins (service processes pin
+    the branch instead of inheriting whatever the interpreter can import);
+    otherwise the choice is what the interpreter can import, cached for the
+    process.
     """
     global _CACHED_PAIR
+    force = force or env_tokenizer_branch()
     if force == "bigram":
-        return b4a_tok.tokenize, _bigram_query
+        return b4a_tok.tokenize, _bigram_query_zh
     if force == "jieba":
-        return b4a_tok.both_tokens, b4a_tok.query_tokens
+        return b4a_tok.both_tokens, _jieba_query_zh
     if _CACHED_PAIR is None:
         if b4a_tok.load_jieba() is None:
-            _CACHED_PAIR = (b4a_tok.tokenize, _bigram_query)
+            _CACHED_PAIR = (b4a_tok.tokenize, _bigram_query_zh)
         else:
-            _CACHED_PAIR = (b4a_tok.both_tokens, b4a_tok.query_tokens)
+            _CACHED_PAIR = (b4a_tok.both_tokens, _jieba_query_zh)
     return _CACHED_PAIR
 
 
 def tokenizer_branch(force: str | None = None) -> str:
     """``"jieba"`` or ``"bigram"`` — recorded in stats so a benchmark run says
-    which tokeniser produced its numbers."""
+    which tokeniser produced its numbers. Explicit force / env wins."""
+    force = force or env_tokenizer_branch()
     if force in ("jieba", "bigram"):
         return force
     return "jieba" if tokenizer_available() else "bigram"
@@ -236,11 +326,17 @@ __all__ = [
     "PROXIMITY_WINDOW",
     "b4a_tok",
     "EN_FUNCTION_WORDS",
+    "EN_STOPWORDS_ENV",
+    "ENV_ZH_STOPWORDS",
+    "ZH_STOPWORDS",
     "build_index",
     "coverage_fields",
     "en_stopwords_enabled",
     "expanded_query_terms",
+    "filter_zh_stopwords",
+    "parse_zh_stopwords",
     "tokenizer_available",
     "tokenizer_branch",
     "tokenizers",
+    "zh_stopwords_enabled",
 ]

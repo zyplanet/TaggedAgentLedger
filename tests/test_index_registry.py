@@ -171,7 +171,7 @@ def test_publish_on_write_epoch_and_immutable_base_overlay(tmp_path):
         assert entry.epoch == ep0 + 1
         assert entry.current.epoch == entry.epoch
         assert entry.current.base is st0.base  # immutable base reused
-        assert entry.current.overlay is not None
+        assert entry.current.layers
         assert m.id in entry.current.overlay_ids
         assert not entry.current.removed_ids
         # B sees the added row without triggering a rebuild

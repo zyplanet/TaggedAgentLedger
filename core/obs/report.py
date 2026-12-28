@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import statistics
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
 from . import model
@@ -26,14 +26,17 @@ EPS = 1e-9
 
 
 class MainRow:
-    """Minimal read-only view of a main-store row (id / text / superseded_by)."""
+    """Minimal read-only view of a main-store row (id / text / superseded_by / kind / created_at)."""
 
-    __slots__ = ("id", "text", "superseded_by")
+    __slots__ = ("id", "text", "superseded_by", "kind", "created_at")
 
-    def __init__(self, id: str, text: str, superseded_by: str | None = None) -> None:
+    def __init__(self, id: str, text: str, superseded_by: str | None = None,
+                 kind: str = "", created_at: str = "") -> None:
         self.id = id
         self.text = text or ""
         self.superseded_by = superseded_by
+        self.kind = kind or ""
+        self.created_at = created_at or ""
 
 
 class MainReader:
@@ -57,13 +60,24 @@ class MainReader:
         ).fetchall()
         return [MainRow(str(r["id"]), r["text"]) for r in rows]
 
+    def live_rows_detailed(self) -> list[MainRow]:
+        """``live_rows()`` plus kind/created_at for R8 (``live_rows()`` itself is unchanged)."""
+        rows = self.conn.execute(
+            "SELECT id, text, kind, created_at FROM memories WHERE superseded_by IS NULL"
+        ).fetchall()
+        return [
+            MainRow(str(r["id"]), r["text"], None, str(r["kind"] or ""), str(r["created_at"] or ""))
+            for r in rows
+        ]
+
     def get(self, memory_id: str) -> MainRow | None:
         row = self.conn.execute(
-            "SELECT id, text, superseded_by FROM memories WHERE id = ?", (memory_id,)
+            "SELECT id, text, superseded_by, kind, created_at FROM memories WHERE id = ?", (memory_id,)
         ).fetchone()
         if row is None:
             return None
-        return MainRow(str(row["id"]), row["text"], row["superseded_by"])
+        return MainRow(str(row["id"]), row["text"], row["superseded_by"],
+                       str(row["kind"] or ""), str(row["created_at"] or ""))
 
     def close(self) -> None:
         try:
@@ -97,7 +111,6 @@ def _new_agg() -> dict[str, Any]:
         "missing_terms": Counter(),
         "corpus_missing": Counter(),
         "top_queries": Counter(),
-        "long_query_low_cov": 0,
         "repeat_query_n": 0,
         "ref_rows": 0,
         "ref_memories": set(),
@@ -150,7 +163,8 @@ def _add_daily(agg: dict[str, Any], row: dict[str, Any]) -> None:
     for item in row.get("top_queries") or []:
         if len(item) == 3:
             agg["top_queries"][(str(item[0]), str(item[1]))] += int(item[2])
-    agg["long_query_low_cov"] += int(row.get("long_query_low_cov") or 0)
+    # R3 v2.3: ``long_query_low_cov`` is no longer aggregated here -- eligibility
+    # (cleaned / legacy) lives on raw detail rows only (see _r3_split).
     agg["repeat_query_n"] += int(row.get("repeat_query_n") or 0)
     agg["ref_rows"] += int(row.get("ref_rows") or 0)
     agg["ref_lexical_n"] += int(row.get("ref_lexical_n") or 0)
@@ -235,11 +249,6 @@ def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, s
         if is_tpl:
             agg["template_missing_n"] += 1
     agg["top_queries"][(e.query_hash, e.query_trim[:60])] += 1
-    if e.query_len > model.THRESHOLDS["long_query_chars"] and (
-        e.count == 0 or (e.coverage_max is not None
-                         and e.coverage_max < model.THRESHOLDS["low_coverage_flag"])
-    ):
-        agg["long_query_low_cov"] += 1
     key = (e.session_id, e.query_hash)
     if key in seen:
         agg["repeat_query_n"] += 1
@@ -346,6 +355,10 @@ def collect(
     start_ts = now.astimezone(timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0
     ) if False else None
+    detail_days = {e.day for e in detail_events}
+    # R3 v2.3 eligibility (cleaned/legacy) only exists on raw rows: a rolled day
+    # whose raw rows have aged out cannot be classified and is left out of R3.
+    r3_rolled_no_raw = sum(1 for d in days if d in rolled and d not in detail_days)
     return {
         "window": window,
         "hours": hours,
@@ -361,7 +374,8 @@ def collect(
         "refs": detail_refs,
         "memory_day": memory_day,
         "raw_day_count": len(raw_basis_days),
-        "detail_day_count": len({e.day for e in detail_events}),
+        "detail_day_count": len(detail_days),
+        "r3_rolled_no_raw": r3_rolled_no_raw,
     }
 
 
@@ -407,6 +421,7 @@ def _summary_metrics(
     dur_p95, dur_p95_open = model.hist_percentile(agg["dur_hist"], "dur", 0.95)
     search_p50, search_p50_open = model.hist_percentile(agg["search_dur_hist"], "dur", 0.50)
     search_p95, search_p95_open = model.hist_percentile(agg["search_dur_hist"], "dur", 0.95)
+    r3 = _r3_split(detail)
     return {
         "events": n,
         "ok_n": int(agg["ok_n"]),
@@ -445,8 +460,15 @@ def _summary_metrics(
         ),
         "low_coverage_rate": _rate(low_cov, coverage_total),
         "tier_funnel": tier,
-        "long_query_low_cov": int(agg["long_query_low_cov"]),
-        "long_query_low_cov_rate": _rate(agg["long_query_low_cov"], n),
+        # R3 v2.3: numerator/denominator over eligible long/multiline raw detail
+        # events only (semantically cleaned and legacy rows are reported apart).
+        "long_query_low_cov": r3["low_cov"],
+        "long_query_low_cov_rate": _rate(r3["low_cov"], r3["pool"]),
+        "long_query_pool": r3["pool"],
+        "long_query_cleaned": r3["cleaned"],
+        "long_query_cleaned_flags": r3["cleaned_flags"],
+        "long_query_legacy": r3["legacy"],
+        "long_query_basis": "raw_detail",
         "repeat_query_n": int(agg["repeat_query_n"]),
         "repeat_query_rate": _rate(agg["repeat_query_n"], n),
         "ref_rows": int(agg["ref_rows"]),
@@ -475,6 +497,55 @@ def _is_multiline(event: model.RecallEvent) -> bool:
     return model.is_template_shape(event.query_lines, event.query_trim)
 
 
+def _r3_split(events: Sequence[model.RecallEvent]) -> dict[str, Any]:
+    """R3 v2.3 buckets over raw detail events (classification lives in model.r3_bucket)."""
+    pool = low = cleaned = legacy = 0
+    flags_dist: Counter[str] = Counter()
+    for e in events:
+        bucket = model.r3_bucket(e)
+        if bucket == "other":
+            continue
+        if bucket == "cleaned":
+            cleaned += 1
+            for flag in model.used_flags(e):
+                flags_dist[flag] += 1
+            continue
+        if bucket == "legacy":
+            legacy += 1
+            continue
+        pool += 1
+        if model.r3_low_cov(e):
+            low += 1
+    return {
+        "pool": pool,
+        "low_cov": low,
+        "cleaned": cleaned,
+        "cleaned_flags": dict(sorted(flags_dist.items())),
+        "legacy": legacy,
+    }
+
+
+def _r3_notes(m: dict[str, Any], data: dict[str, Any]) -> list[str]:
+    notes: list[str] = []
+    if m["long_query_cleaned"]:
+        dist = " ".join(f"{k}={v}" for k, v in m["long_query_cleaned_flags"].items()) or "-"
+        notes.append(
+            f"R3 cleaned INFO: {m['long_query_cleaned']} long/multiline queries were semantically "
+            f"cleaned ({dist}) -> excluded from the R3 rate"
+        )
+    if m["long_query_legacy"]:
+        notes.append(
+            f"legacy_events={m['long_query_legacy']} (long/multiline rows with query_used_len==0 "
+            "and no flags) -> neither cleaned nor in the R3 denominator"
+        )
+    if data.get("r3_rolled_no_raw"):
+        notes.append(
+            f"R3 basis=raw_detail: {data['r3_rolled_no_raw']} rolled day(s) without raw rows "
+            "cannot be classified (cleaned/legacy) and are left out of R3"
+        )
+    return notes
+
+
 # --------------------------------------------------------------------------- #
 # Q4 advice (also health verdict)
 # --------------------------------------------------------------------------- #
@@ -501,6 +572,71 @@ def _r7_baseline(
     return {"source": "window_p50", "baseline_ms": window_p50, "days": len(p50s)}
 
 
+def _parse_created(value: str) -> datetime | None:
+    """Parse main-store ``created_at`` (ISO8601, usually ``+00:00``); None if unusable."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _r8_eval(main_store: Any, data: dict[str, Any]) -> dict[str, Any]:
+    """R8 v2.3 dead-memory evaluation (callers gate on live windows + main_store).
+
+    Candidate set: non-raw_turn live rows with ``created_at <= now - r8_grace_days``.
+    Denominator: live non-raw_turn rows (``< r8_dead_min`` -> no flag, notes only).
+    raw_turn rows are INFO only: they are reclaimed by the retention window.
+    """
+    T = model.THRESHOLDS
+    grace = int(T["r8_grace_days"])
+    now = data["now"]
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=grace)
+    detailed = getattr(main_store, "live_rows_detailed", None)
+    rows = detailed() if callable(detailed) else main_store.live_rows()
+    raw_turn = [r for r in rows if getattr(r, "kind", "") == "raw_turn"]
+    non_raw = [r for r in rows if getattr(r, "kind", "") != "raw_turn"]
+    eligible = []
+    for row in non_raw:
+        created = _parse_created(getattr(row, "created_at", ""))
+        if created is None or created <= cutoff:  # unknown age counts as old
+            eligible.append(row)
+    seen_ids = set(data["memory_day"])
+    dead = [row for row in eligible if row.id not in seen_ids]
+    denom = len(non_raw)
+    ratio = _rate(len(dead), denom)
+    below_min = denom < int(T["r8_dead_min"])
+    flagged = (not below_min) and (
+        len(dead) >= int(T["r8_dead_min"]) or ratio >= T["r8_dead_ratio"]
+    )
+    return {
+        "raw_turn_live": len(raw_turn),
+        "live_non_raw": denom,
+        "eligible": len(eligible),
+        "dead": len(dead),
+        "ratio": ratio,
+        "grace_days": grace,
+        "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "below_denominator_min": below_min,
+        "flagged": flagged,
+        "dead_rows": dead,
+    }
+
+
+def _r8_public(r8: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Health-facing R8 block (no row payloads)."""
+    if r8 is None:
+        return None
+    return {k: v for k, v in r8.items() if k != "dead_rows"}
+
+
 def advice(
     store: ObsStore,
     window: str = "7d",
@@ -509,6 +645,7 @@ def advice(
     main_store: Any = None,
     origins: Sequence[str] | None = None,
     _data: dict[str, Any] | None = None,
+    _r8: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     data = _data if _data is not None else collect(store, window, now=now, origins=origins)
     m = _summary_metrics(data["agg"], data["events"])
@@ -534,6 +671,18 @@ def advice(
     live_window = "live" in data["origins"]
     if not live_window:
         out["live_only_rules_skipped"] = ["R8", "R9"]
+    out["notes"].extend(_r3_notes(m, data))
+    # R3 v2.3 buckets in machine-readable form (same numbers as health/R3 measured).
+    out["r3_split"] = {
+        "basis": m["long_query_basis"],
+        "pool": m["long_query_pool"],
+        "low_cov": m["long_query_low_cov"],
+        "rate": m["long_query_low_cov_rate"],
+        "cleaned": m["long_query_cleaned"],
+        "cleaned_flags": m["long_query_cleaned_flags"],
+        "legacy": m["long_query_legacy"],
+        "rolled_days_no_raw": int(data.get("r3_rolled_no_raw", 0)),
+    }
     if n < int(T["min_events"]):
         out["status"] = "insufficient_window"
         out["min_events"] = int(T["min_events"])
@@ -589,13 +738,16 @@ def advice(
             {"query_hash": e.query_hash, "query_len": e.query_len, "ts": e.ts,
              "count": e.count, "candidates": e.candidates}
             for e in sorted(
-                (e for e in data["events"] if e.query_len > T["long_query_chars"] or _is_multiline(e)),
+                (e for e in data["events"] if model.r3_bucket(e) == "eligible"),
                 key=lambda e: (-e.query_len, e.ts),
             )[:3]
         ]
         add("R3", "long_query_low_cov_rate",
             {"long_query_low_cov_rate": m["long_query_low_cov_rate"],
              "long_query_low_cov": m["long_query_low_cov"],
+             "long_query_pool": m["long_query_pool"],
+             "long_query_cleaned": m["long_query_cleaned"],
+             "long_query_legacy": m["long_query_legacy"],
              "multiline_zero_hit": m.get("multiline_zero_hit")},
             T["r3_long_query_low_cov"],
             "trim / de-template the prefetch query (use the last user turn)",
@@ -682,18 +834,30 @@ def advice(
                 "python -m core.obs.cli health --window 24h")
 
     # R8 dead memories (candidates only, never auto-deleted; live windows only:
-    # "dead" is a statement about the live ledger, not about replay rows)
+    # "dead" is a statement about the live ledger, not about replay rows).
+    # v2.3: candidates are non-raw_turn live rows older than r8_grace_days;
+    # denominator = live non-raw_turn rows (below r8_dead_min -> notes only);
+    # raw_turn rows are an INFO line (reclaimed by retention, not by this review).
     if main_store is not None and live_window:
         try:
-            live = main_store.live_rows()
-            seen_ids = set(data["memory_day"])
-            dead = [row for row in live if row.id not in seen_ids]
-            ratio = _rate(len(dead), len(live))
-            if len(dead) >= T["r8_dead_min"] or ratio >= T["r8_dead_ratio"]:
-                add("R8", "dead_memories", {"dead": len(dead), "live": len(live), "ratio": ratio},
+            r8 = _r8 if _r8 is not None else _r8_eval(main_store, data)
+            out["notes"].append(
+                f"raw_turn live={r8['raw_turn_live']} "
+                "(not counted as dead; reclaimed by the retention window)"
+            )
+            if r8["below_denominator_min"]:
+                out["notes"].append(
+                    f"R8 not flagged: live non-raw_turn={r8['live_non_raw']} < r8_dead_min="
+                    f"{int(T['r8_dead_min'])} (dead={r8['dead']}, eligible={r8['eligible']})"
+                )
+            elif r8["flagged"]:
+                add("R8", "dead_memories",
+                    {"dead": r8["dead"], "live": r8["live_non_raw"], "eligible": r8["eligible"],
+                     "ratio": r8["ratio"], "grace_days": r8["grace_days"], "cutoff": r8["cutoff"],
+                     "raw_turn_live": r8["raw_turn_live"]},
                     {"min": int(T["r8_dead_min"]), "ratio": T["r8_dead_ratio"]},
                     "review candidate dead memories (never auto-delete)",
-                    [{"id": row.id, "text": row.text[:40]} for row in dead[:20]],
+                    [{"id": row.id, "text": row.text[:40]} for row in r8["dead_rows"][:20]],
                     "python -m core.obs.cli advice --window 7d")
         except Exception as exc:  # main store optional
             out["notes"].append(f"R8 skipped: main store unavailable ({type(exc).__name__})")
@@ -767,7 +931,14 @@ def health(
 ) -> dict[str, Any]:
     data = collect(store, window, now=now, origins=origins)
     m = _summary_metrics(data["agg"], data["events"], data["memory_day"])
-    adv = advice(store, window, now=now, main_store=main_store, origins=origins, _data=data)
+    r8 = None
+    if main_store is not None and "live" in data["origins"]:
+        try:
+            r8 = _r8_eval(main_store, data)
+        except Exception:
+            r8 = None
+    adv = advice(store, window, now=now, main_store=main_store, origins=origins,
+                 _data=data, _r8=r8)
     flagged = [it["rule"] for it in adv.get("items", [])]
     if adv["status"] == "insufficient_window":
         verdict = f"insufficient_window (events={adv['events']} < {adv['min_events']})"
@@ -810,6 +981,13 @@ def health(
         "template_missing_share": m["template_missing_share"],
         "long_query_low_cov": m["long_query_low_cov"],
         "long_query_low_cov_rate": m["long_query_low_cov_rate"],
+        "long_query_pool": m["long_query_pool"],
+        "long_query_cleaned": m["long_query_cleaned"],
+        "long_query_cleaned_flags": m["long_query_cleaned_flags"],
+        "long_query_legacy": m["long_query_legacy"],
+        "long_query_basis": m["long_query_basis"],
+        "long_query_rolled_days_no_raw": int(data.get("r3_rolled_no_raw", 0)),
+        "dead_memories": _r8_public(r8),
         "multiline_n": m["multiline_events"],
         "multiline_zero_hit": m["multiline_zero_hit"],
         "repeat_query": {"n": m["repeat_query_n"], "rate": m["repeat_query_rate"],
@@ -1145,6 +1323,19 @@ def _lat(value: Any, is_open: Any = False) -> str:
     return f"≥{value}" if is_open else str(value)
 
 
+def _render_dead_memories(r8: dict[str, Any] | None) -> str:
+    if not r8:
+        return "dead_memories   : -"
+    verdict = "flag" if r8.get("flagged") else (
+        "no flag (denominator < min)" if r8.get("below_denominator_min") else "no flag"
+    )
+    return (
+        f"dead_memories   : non_raw_live={r8['live_non_raw']} eligible={r8['eligible']} "
+        f"dead={r8['dead']} ratio={r8['ratio']:.2f} (grace={r8['grace_days']}d, {verdict})  "
+        f"raw_turn live={r8['raw_turn_live']} (not counted as dead; retention window)"
+    )
+
+
 def render_health(d: dict[str, Any]) -> str:
     lat = d["latency_ms"]
     lines = [
@@ -1176,7 +1367,12 @@ def render_health(d: dict[str, Any]) -> str:
         "corpus_missing  : " + (
             " ".join(f"{t}×{c}" for t, c in d["corpus_missing"][:5]) or "-"
         ) + f" (n_terms={d['n_corpus_terms']})",
-        f"long_query_low_cov: {d['long_query_low_cov']} / {d['events']} ({d['long_query_low_cov_rate']:.2f})",
+        f"long_query_low_cov: {d['long_query_low_cov']} / {d.get('long_query_pool', d['events'])} "
+        f"({d['long_query_low_cov_rate']:.2f})  cleaned={d.get('long_query_cleaned', 0)} "
+        f"legacy={d.get('long_query_legacy', 0)}  basis={d.get('long_query_basis', 'raw_detail')}"
+        + (f"  rolled_no_raw={d['long_query_rolled_days_no_raw']}"
+           if d.get("long_query_rolled_days_no_raw") else ""),
+        _render_dead_memories(d.get("dead_memories")),
         f"repeat_query    : {d['repeat_query']['n']} / {d['events']} ({d['repeat_query']['rate']:.2f})"
         + ("  top: " + " ".join(f"{h}×{c}" for h, _t, c in d["repeat_query"]["top"][:1]) if d["repeat_query"]["top"] else ""),
         f"ref(proxy)      : lexical_reuse={d['ref_proxy']['lexical_reuse']}  "

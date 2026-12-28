@@ -1,16 +1,25 @@
-"""Process-wide shared index registry (batch3b).
+"""Process-wide shared index registry (batch3b + batch4 contract 1).
 
 Contract (designer §2/§3/§4/§6):
   * key = ``(realpath(db_path), tokenizer_branch)`` — never ``data_version``;
   * one ``Entry`` per key owns a **frozen published ``IndexState``**; readers
     capture the state reference once (lock-free) and score only from it;
-  * writes never mutate a published base/overlay/scope index: ``mark_dirty``
-    builds a new overlay (or a fresh base for small stores / branch switch)
-    and publishes a new state under ``Entry.build_lock``; ``epoch`` counts
-    published states only (publish-only, never dirty marks);
-  * base is immutable: later additions/changes land in ``overlay`` (with
-    ``overlay_ids`` / ``removed_ids``); scoring merges base+overlay; compaction
-    rebuilds a new base in a background worker;
+  * writes never mutate a published base/layer/scope index: ``mark_dirty``
+    builds a new overlay layer for the touched docs only (or a fresh base for
+    small stores / branch switch) and publishes a new state under
+    ``Entry.build_lock``; ``epoch`` counts published states only (publish-only,
+    never dirty marks);
+  * overlay is an immutable **layer chain** (old -> new, ids pairwise disjoint,
+    ``overlay_ids`` = union): every layer is scored through a copy-on-view
+    with the *union* corpus statistics, so a chain scores bit-for-bit like one
+    overlay rebuilt over the whole union; whenever an adjacent pair is
+    mergeable (``2*|newer| >= |older|``) a background worker merges it
+    (``kind="merge"``, never bumps ``build_count``) until no pair is left, and
+    a layer shadowed past what the union padding can absorb is rebuilt from its
+    active ids (``kind="rebuild"``) so proximity stays active for every layer;
+  * base is immutable: later additions/changes land in the layer chain (with
+    ``overlay_ids`` / ``removed_ids``); scoring merges base + every layer;
+    compaction rebuilds a new base in a background worker;
   * prewarm is single-flight per key; refcounted close: A closing never
     affects B; last release cancels warming (cancelled build never publishes)
     and drops the entry; a fresh attach restarts epoch at 1.
@@ -18,10 +27,71 @@ Contract (designer §2/§3/§4/§6):
 
 from __future__ import annotations
 
+import copy
 import threading
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+@dataclass(frozen=True)
+class OverlayLayer:
+    """One immutable overlay layer: the docs of a single publish delta.
+
+    ``ids`` is the ACTIVE document set. ``index`` is the BM25 built when the
+    layer was created and may be a superset of ``ids`` (docs later covered by
+    a newer layer or deleted stay inside it as garbage until a merge/compaction
+    rebuild); ``shadowed == set(index._order) - ids`` records them explicitly.
+    ``total_len`` / ``df`` are the ACTIVE-doc statistics (initialised from the
+    fresh index, decremented in O(layer vocab + hit tokens) when docs are
+    shadowed) - scoring must never read the index's own ``_df/_lens`` again.
+    """
+
+    ids: frozenset
+    index: Any  # BM25 (superset of ids allowed); own _df/_lens/_avgdl untouched
+    epoch: int  # publish epoch that created it (diagnostic)
+    shadowed: frozenset = frozenset()
+    total_len: int = 0
+    df: Any = None  # Counter: active-doc term -> doc frequency (normalized terms)
+
+    @classmethod
+    def fresh(cls, ids, index, epoch: int) -> "OverlayLayer":
+        """New layer over a freshly built index: active set == index docs."""
+        return cls(ids=frozenset(ids), index=index, epoch=epoch, shadowed=frozenset(),
+                   total_len=int(sum(index._lens)), df=index._df.copy())
+
+    def shadow(self, hit) -> "OverlayLayer | None":
+        """Return a layer with ``hit`` removed from the active set (None when empty).
+
+        ``hit`` empty -> the same object (merge identity checks rely on it).
+        Otherwise a new layer sharing the same BM25 object: ``ids`` shrink,
+        ``shadowed`` grows, and the active statistics are adjusted by just the
+        hit docs (``df`` minus one per term key, ``total_len`` minus the doc
+        length) - O(layer vocab + hit tokens), independent of overlay size.
+        """
+        hit = frozenset(hit) & self.ids
+        if not hit:
+            return self
+        kept = self.ids - hit
+        if not kept:
+            return None
+        df = self.df.copy()
+        total_len = self.total_len
+        order = self.index._order
+        docs = self.index._docs
+        lens = self.index._lens
+        for doc_id in hit:
+            pos = order[doc_id]
+            total_len -= lens[pos]
+            for term in docs[pos]:  # keys only: one doc counts once per term
+                left = df.get(term, 0) - 1
+                if left > 0:
+                    df[term] = left
+                else:
+                    df.pop(term, None)
+        return OverlayLayer(ids=frozenset(kept), index=self.index, epoch=self.epoch,
+                            shadowed=self.shadowed | hit, total_len=total_len, df=df)
 
 
 @dataclass(frozen=True)
@@ -36,34 +106,91 @@ class IndexState:
     row_order: Any
     index: Any
     base: Any
-    overlay: Any
-    overlay_ids: frozenset
+    layers: tuple  # tuple[OverlayLayer, ...]: old -> new, ids pairwise disjoint
+    overlay_ids: frozenset  # derived: union of layer.ids
     removed_ids: frozenset
     scopes: Any
     scope_order: Any
     built_at: float
     build_ms: float
-    kind: str  # full | incremental | overlay | scope
+    kind: str  # full | incremental | overlay | scope | merge | rebuild | pending
+
+
+def _overlay_union_stats(layers: tuple) -> tuple[int, Counter, float]:
+    """Overlay union corpus statistics, derived purely from the ACTIVE layers.
+
+    n = sum(len(layer.ids)), df_union = sum(layer.df), avgdl = sum(total_len)/n.
+    ``layer.index._df/_lens`` must never be read here (they include garbage).
+    """
+    n = sum(len(layer.ids) for layer in layers)
+    df: Counter = Counter()
+    total_len = 0
+    for layer in layers:
+        df.update(layer.df)
+        total_len += layer.total_len
+    avgdl = (total_len / n) if n else 0.0
+    return n, df, avgdl
+
+
+def _scored_view(index, *, n: int, df: Counter, avgdl: float):
+    """Copy-on-view: only the corpus statistics are overridden on the copy.
+
+    postings / docs / lens / seqs stay shared read-only with the published
+    layer index; the original object is never touched. Every override of
+    vendor-private fields lives here and nowhere else.
+
+    The sequence padding keeps the vendor proximity path working
+    (``vendor/brain4agent/tokenize.py:1153`` gates it on ``len(_seqs) == _n``):
+    the view's ``_n`` is the overlay union size while its postings index the
+    layer's own docs, so the layer-local sequences are padded (with empty
+    tuples) to the VIEW's own ``_n`` without touching the source list;
+    candidates only ever index real layer-local positions. When the union is
+    smaller than the layer's own doc count (heavy shadow) the guard cannot be
+    satisfied by padding and the vendor falls back to plain BM25.
+    """
+    view = copy.copy(index)
+    view._n = n
+    view._df = df
+    view._avgdl = avgdl
+    view._idf = {}
+    view._fuzzy_vocab = None
+    view._stats_stale = False
+    if len(index._seqs) == index._n:
+        view._seqs = list(index._seqs) + [()] * max(0, n - len(index._seqs))
+    return view
 
 
 class CombinedIndex:
-    """Read-only view over an immutable base BM25 + immutable overlay BM25.
+    """Read-only view over an immutable base BM25 + immutable overlay layers.
 
     Implements the subset of the vendor BM25 interface the retrieval layer
     uses (``search``, ``normalize``, ``query_fn``, ``_expand``, ``_idf_of``,
-    ``_order``, ``_docs``, ``_n``, ``_len__``) without mutating either side.
-    Candidates from overlay win over base for the same id; ``removed_ids`` are
-    hidden.
+    ``_order``, ``_docs``, ``_n``) without mutating any published side.
+    Candidates from the overlay layers win over base for the same id;
+    ``removed_ids`` are hidden. Every layer is scored through a copy-on-view
+    carrying the overlay union corpus statistics, which is what makes the
+    chain bit-for-bit equivalent to one overlay rebuilt over the union.
     """
 
-    def __init__(self, base, overlay=None, overlay_ids=frozenset(), removed_ids=frozenset()):
+    def __init__(self, base, layers=(), removed_ids=frozenset(), overlay_ids=frozenset(),
+                 overlay_stats=None):
         self._base = base
-        self._overlay = overlay
-        self._overlay_ids = frozenset(overlay_ids)
+        self._layers = tuple(layers)
         self._removed_ids = frozenset(removed_ids)
-        proto = base if base is not None else overlay
+        derived_ids = frozenset().union(*(layer.ids for layer in self._layers)) if self._layers else frozenset()
+        self._overlay_ids = derived_ids if self._layers else frozenset(overlay_ids)
+        proto = base if base is not None else (self._layers[0].index if self._layers else None)
         if proto is None:
-            raise ValueError("CombinedIndex needs a base or overlay index")
+            raise ValueError("CombinedIndex needs a base or at least one overlay layer")
+        self._layer_views: list = []
+        if self._layers:
+            if overlay_stats is not None:
+                n, df, avgdl = overlay_stats
+            else:
+                n, df, avgdl = _overlay_union_stats(self._layers)
+            self._layer_views = [
+                _scored_view(layer.index, n=n, df=df, avgdl=avgdl) for layer in self._layers
+            ]
         # merge id -> doc position so coverage_fields / expanded_query_terms
         # work on both base and overlay docs
         order: dict[str, int] = {}
@@ -74,12 +201,13 @@ class CombinedIndex:
                     continue
                 order[doc_id] = len(docs)
                 docs.append(base._docs[pos])
-        if overlay is not None:
-            for doc_id, pos in overlay._order.items():
-                if doc_id in self._removed_ids:
+        for layer in self._layers:
+            ids = layer.ids  # active set only: shadowed garbage stays invisible
+            for doc_id, pos in layer.index._order.items():
+                if doc_id not in ids or doc_id in self._removed_ids or doc_id in order:
                     continue
                 order[doc_id] = len(docs)
-                docs.append(overlay._docs[pos])
+                docs.append(layer.index._docs[pos])
         self._order = order
         self._docs = docs
         self._n = len(docs)
@@ -93,36 +221,36 @@ class CombinedIndex:
             if hasattr(proto, attr):
                 setattr(self, attr, getattr(proto, attr))
 
+    def _src(self):
+        return self._base if self._base is not None else self._layer_views[0]
+
     def __len__(self) -> int:
-        n = self._base.__len__() if self._base is not None else 0
-        if self._overlay is not None:
-            n = max(n, 0)
         return len(self._order)
 
     def normalize(self, term: str) -> str:
-        return (self._base or self._overlay).normalize(term)
+        return self._src().normalize(term)
 
     def query_fn(self, query: str):
-        return (self._base or self._overlay).query_fn(query)
+        return self._src().query_fn(query)
 
     def _expand(self, terms):
-        base = self._base or self._overlay
+        base = self._base
         out = list(base._expand(terms)) if base is not None else []
-        if self._overlay is not None:
-            extra = list(self._overlay._expand(terms))
-            out.extend(t for t in extra if t not in out)
+        for view in self._layer_views:
+            for term in view._expand(terms):
+                if term not in out:
+                    out.append(term)
         return out
 
     def _idf_of(self, term: str) -> float:
-        if self._base is not None and self._overlay is not None:
+        if self._base is not None and self._layer_views:
             # corpus-parity approximation: use base idf when base knows the
-            # term, else overlay idf (covers overlay-only tokens)
+            # term, else the overlay union idf (covers overlay-only tokens)
             v = self._base._idf_of(term)
             if v > 0.0:
                 return v * (self._base._n / max(1, self._n))
-            return self._overlay._idf_of(term)
-        src = self._base or self._overlay
-        return src._idf_of(term)
+            return self._layer_views[0]._idf_of(term)
+        return self._src()._idf_of(term)
 
     def search(self, query: str, top_k: int = 10):
         if not self._order:
@@ -132,10 +260,14 @@ class CombinedIndex:
             for doc_id, score in self._base.search(query, top_k=top_k):
                 if doc_id not in self._removed_ids and doc_id not in self._overlay_ids:
                     results[doc_id] = score
-        if self._overlay is not None:
-            for doc_id, score in self._overlay.search(query, top_k=top_k):
-                if doc_id not in self._removed_ids:
-                    results[doc_id] = max(score, results.get(doc_id, 0.0))
+        for layer, view in zip(self._layers, self._layer_views):
+            # a layer with garbage must be searched full-width: the vendor
+            # truncates to top_k BEFORE we can filter out its shadowed docs
+            k = len(layer.index._order) if layer.shadowed else top_k
+            for doc_id, score in view.search(query, top_k=k):
+                if doc_id not in layer.ids or doc_id in self._removed_ids:
+                    continue
+                results[doc_id] = max(score, results.get(doc_id, 0.0))
         ranked = sorted(results.items(), key=lambda kv: (-kv[1], self._order.get(kv[0], 0)))
         return ranked[:top_k]
 
@@ -165,6 +297,21 @@ class Entry:
         self.synced_gen = 0
         self.last_writer = None
         self.last_publish_kind = "clean"
+        # background workers (compaction / layer merge): single-flight flags,
+        # cumulative counters reported by stats() (floating diagnostics)
+        self.compacting = False
+        self.compactions = 0
+        # single-flight flag for layer-chain maintenance: merge or rebuild
+        self.merging = False
+        self.merges = 0
+        self.rebuilds = 0
+        # batch4 contract 2: prewarm capacity accounting (token-priced model)
+        self.warm_tokens_global = 0
+        self.warm_est_global_ms = 0.0
+        self.warm_est_scopes_ms = 0.0
+        self.warm_over_budget = False
+        self.warm_scope_order: list[str] = []
+        self.warm_over_budget_warned = False
 
 
 class IndexRegistry:
@@ -232,6 +379,18 @@ class IndexRegistry:
             "refs": int(entry.refs),
             "warming": bool(entry.warming),
             "index_ready": st is not None and st.index is not None,
+            "layers": len(st.layers) if st is not None else 0,
+            "overlay_ids": len(st.overlay_ids) if st is not None else 0,
+            "removed_ids": len(st.removed_ids) if st is not None else 0,
+            "merges": int(entry.merges),
+            "rebuilds": int(entry.rebuilds),
+            "compactions": int(entry.compactions),
+            "merging": bool(entry.merging),
+            "warm_tokens_global": int(entry.warm_tokens_global),
+            "warm_est_global_ms": float(entry.warm_est_global_ms),
+            "warm_est_scopes_ms": float(entry.warm_est_scopes_ms),
+            "warm_over_budget": bool(entry.warm_over_budget),
+            "warm_scope_order": list(entry.warm_scope_order),
         }
 
     def stats(self) -> dict[str, dict[str, object]]:

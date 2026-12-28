@@ -212,12 +212,20 @@ class ObsRecorder:
             self._degrade(exc)
             return None
 
-    def record_delivery(self, event_id: int) -> bool:
-        """C3 deliver segment: fail-open stamp of ``delivered_at`` (idempotent)."""
+    def record_delivery(
+        self,
+        event_id: int,
+        injected_ids: Sequence[str] | None = None,
+    ) -> bool:
+        """C3 deliver segment: fail-open stamp of delivery detail (idempotent)."""
         if not self.enabled or self._store is None:
             return False
         try:
-            return bool(self._store.record_delivery(int(event_id), at=self._now()))
+            return bool(
+                self._store.record_delivery(
+                    int(event_id), injected_ids=injected_ids, at=self._now()
+                )
+            )
         except Exception as exc:
             self._degrade(exc)
             return False
