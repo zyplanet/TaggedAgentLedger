@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from typing import Any, Optional
 
 from agent.memory_provider import MemoryProvider, RecallStatus
@@ -15,6 +16,11 @@ from agent.memory_provider import MemoryProvider, RecallStatus
 from adapter.service_client import ServiceClient, ServiceError
 
 PROVIDER_LABEL = "ledger"
+# contract 3 §3.2 budget chain: host join 8000 > adapter client timeout 7600
+# (= server nominal entry ceiling 7400 + 200ms RPC/scheduling) > server
+# effective entry <= 7000. Timeouts are NOT retried; only a connection reset
+# before any response byte is retried once (in ServiceClient.call).
+PREFETCH_TIMEOUT_S = 7.6
 
 
 class ServiceLedgerProvider(MemoryProvider):
@@ -28,6 +34,8 @@ class ServiceLedgerProvider(MemoryProvider):
         self._prompt = ""
         self._backup_paths: list[str] = []
         self._last_count: int | None = None
+        self._init_params: dict[str, Any] = {}
+        self._service_identity: tuple[int, int] | None = None
 
     @property
     def name(self) -> str:
@@ -62,6 +70,7 @@ class ServiceLedgerProvider(MemoryProvider):
         ):
             if kwargs.get(key) is not None:
                 params[key] = kwargs.get(key)
+        self._init_params = dict(params)
         try:
             res = self._client.call("instance.initialize", params=params, timeout=3.0)
         except Exception as exc:
@@ -77,6 +86,56 @@ class ServiceLedgerProvider(MemoryProvider):
             self._available = bool(instance)
             self._reason = "" if self._available else "ledger service returned no instance_id"
             self._last_count = None
+            self._service_identity = self._client.identity()
+
+    def _reinitialize(self) -> bool:
+        """Replay the saved initialize after a service restart (§6.5(c))."""
+        params = self._init_params
+        if not params:
+            return False
+        try:
+            res = self._client.call("instance.initialize", params=dict(params), timeout=5.0)
+        except Exception:
+            return False
+        instance = str(res.get("instance_id") or "")
+        if not instance:
+            return False
+        with self._lock:
+            self._instance = instance
+            self._schemas = list(res.get("tool_schemas") or self._schemas)
+            self._prompt = str(res.get("system_prompt_block") or self._prompt)
+            self._backup_paths = list(res.get("backup_paths") or self._backup_paths)
+            self._available = True
+            self._reason = ""
+            self._service_identity = self._client.identity()
+        return True
+
+    def _call_recovering(self, method: str, params: dict[str, Any], *, timeout: float | None = None,
+                         default: Any = None) -> Any:
+        """Call with restart recovery: when service.json's (pid, port) changed or
+        the service answers `unknown instance`, replay initialize once, retry
+        the request, and keep degrading quietly if the retry still fails."""
+        client = self._client
+        ident = client.identity()
+        if (ident is not None and self._service_identity is not None
+                and ident != self._service_identity):
+            self._reinitialize()
+        try:
+            res = client.call(method, self._instance, params, timeout=timeout)
+        except ServiceError as exc:
+            unknown = exc.code == "unknown instance" or "unknown instance" in (exc.message or "")
+            if not unknown or not self._reinitialize():
+                return default
+            try:
+                res = client.call(method, self._instance, params, timeout=timeout)
+            except Exception:
+                return default
+        except Exception:
+            return default
+        cur = client.identity()
+        if cur is not None:
+            self._service_identity = cur
+        return res
 
     def shutdown(self) -> None:
         with self._lock:
@@ -91,11 +150,12 @@ class ServiceLedgerProvider(MemoryProvider):
         instance = self._instance
         if not instance:
             return ""
-        res = self._client.call_degraded(
+        deadline = time.monotonic() + PREFETCH_TIMEOUT_S
+        budget_ms = max(1, round((deadline - time.monotonic()) * 1000.0))  # ~7600: client remaining wall clock
+        res = self._call_recovering(
             "prefetch",
-            instance,
-            {"query": query or "", "session_id": session_id or ""},
-            timeout=7.0,
+            {"query": query or "", "session_id": session_id or "", "budget_ms": budget_ms},
+            timeout=PREFETCH_TIMEOUT_S,
             default=None,
         )
         if not isinstance(res, dict):

@@ -21,6 +21,20 @@ PROTOCOL_VERSION = 1
 DEFAULT_SERVICE_PORT = 18765
 
 
+def _retryable_transport_reset(exc: BaseException) -> bool:
+    """Contract 3 §5: retry once ONLY when the connection was reset before any
+    response byte arrived. Timeouts are never retried (writes must not double
+    and the budget must not double)."""
+    if isinstance(exc, TimeoutError):
+        return False
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError,
+                        BrokenPipeError, ConnectionRefusedError)):
+        return True
+    if isinstance(exc, http.client.RemoteDisconnected):
+        return True
+    return False
+
+
 class ServiceError(RuntimeError):
     """Error envelope from the ledger service (``code`` matches protocol v0)."""
 
@@ -86,6 +100,15 @@ class ServiceClient:
                 self._info_mtime = mtime
                 self._tls.conn = None
             return self._info
+
+    def identity(self) -> tuple[int, int] | None:
+        """(pid, port) from service.json, or None; a changed identity means the
+        service restarted and every instance id is gone."""
+        try:
+            info = self._load_info()
+            return int(info.get("pid") or 0), int(info.get("port") or 0)
+        except Exception:
+            return None
 
     def _conn(self, force_new: bool = False):
         info = self._load_info(force=force_new)
@@ -170,12 +193,13 @@ class ServiceClient:
                 )
             except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
                 last_exc = exc
+                retry = attempt == 0 and _retryable_transport_reset(exc)
                 try:
                     self._load_info(force=True)
                 except Exception:
                     pass
                 self._tls.conn = None
-                if attempt == 0:
+                if retry:
                     continue
                 raise ServiceError("unavailable", str(exc), retryable=True) from exc
             if status == 200 and payload.get("ok"):

@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -90,7 +91,59 @@ def _fixture_root(tmp: Path) -> Path:
     return root
 
 
-def test_archive_script_runs_standalone_and_is_idempotent(tmp_path):
+class _Svc:
+    def __init__(self, proc, sj):
+        self.proc = proc
+        self.sj = sj
+
+    def stop(self):
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=20)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+def _start_service(state_dir: Path, db: Path, env: dict) -> _Svc:
+    """Contract 3 §3.1: the cron script is a thin client, so the tests start a
+    real ledger service process on the same HERMES_MEMORY_DB and point the
+    script at its service.json (LEDGER_SERVICE_JSON)."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    senv = {**os.environ, "HERMES_MEMORY_DB": str(db)}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "service", "run", "--port", "0", "--state-dir", str(state_dir)],
+        cwd=str(ROOT), env=senv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    sj = state_dir / "service.json"
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(f"ledger service exited early rc={proc.returncode}")
+        if sj.is_file():
+            try:
+                info = json.loads(sj.read_text(encoding="utf-8"))
+            except Exception:
+                info = {}
+            if info.get("port") and int(info.get("pid") or 0) == proc.pid:
+                env["LEDGER_SERVICE_JSON"] = str(sj)
+                return _Svc(proc, sj)
+        time.sleep(0.05)
+    proc.kill()
+    raise AssertionError("ledger service did not publish service.json in time")
+
+
+def test_cron_script_has_no_db_write_path():
+    """§6.7 single writer: the cron script must not open ledger.db itself."""
+    text = (ROOT / "plugin" / "ledger" / "cron" / "ledger_archive.py").read_text(encoding="utf-8")
+    assert "LedgerStore(" not in text and "sqlite3.connect" not in text
+    assert "sqlite3" not in text
+    assert "maintenance.archive" in text
+
+
+def test_archive_script_runs_standalone_and_is_idempotent(tmp_path, request):
     root = _fixture_root(tmp_path)
     script = ROOT / "plugin" / "ledger" / "cron" / "ledger_archive.py"
     db = tmp_path / "ledger.db"
@@ -102,6 +155,8 @@ def test_archive_script_runs_standalone_and_is_idempotent(tmp_path):
         "LEDGER_ARCHIVE_REPORT_DIR": str(report_dir),
         "HERMES_MEMORY_DB": str(db),
     }
+    svc = _start_service(tmp_path / "svc_state", db, env)
+    request.addfinalizer(svc.stop)
     first = subprocess.run(
         [sys.executable, str(script)], capture_output=True, text=True, env=env, timeout=120
     )
@@ -130,7 +185,7 @@ def test_archive_script_runs_standalone_and_is_idempotent(tmp_path):
     conn.close()
 
 
-def test_cron_script_defaults_to_rolling_lookback(tmp_path):
+def test_cron_script_defaults_to_rolling_lookback(tmp_path, request):
     """No LEDGER_ARCHIVE_DATE -> rolling [now-Nh, now); a recent session is archived, rerun is noop."""
     root = tmp_path / "hermes-root"
     now = datetime.now(UTC).timestamp()
@@ -162,6 +217,8 @@ def test_cron_script_defaults_to_rolling_lookback(tmp_path):
     }
     env.pop("LEDGER_ARCHIVE_DATE", None)
     env.pop("LEDGER_ARCHIVE_LOOKBACK_HOURS", None)
+    svc = _start_service(tmp_path / "svc_state", db, env)
+    request.addfinalizer(svc.stop)
 
     first = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, timeout=120)
     assert first.returncode == 0, first.stderr

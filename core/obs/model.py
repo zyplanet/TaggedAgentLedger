@@ -305,7 +305,12 @@ MAX_TIERS_JSON_CHARS = 8192
 
 
 def phase_projection(phase: Any) -> dict[str, Any]:
-    """Freeze phase_json to the six keys, fixed value shapes, bounded strings."""
+    """Freeze phase_json to the six timing keys, fixed shapes, bounded strings.
+
+    Contract 3 (service transport): when the caller recorded them, the two
+    additive budget keys ``budget_source`` ("client"|"default") and
+    ``client_budget_ms`` (>=0 int) are kept as well; inproc rows without them
+    still produce exactly the six frozen keys."""
     if not phase:
         return {}
     out: dict[str, Any] = {}
@@ -322,6 +327,13 @@ def phase_projection(phase: Any) -> dict[str, Any]:
                 out[key] = round(float(value or 0.0), 3)
             except (TypeError, ValueError):
                 out[key] = 0.0
+    if isinstance(phase, Mapping) and "budget_source" in phase:
+        src = str(phase.get("budget_source") or "default")
+        out["budget_source"] = src if src in ("client", "default") else "default"
+        try:
+            out["client_budget_ms"] = max(0, int(phase.get("client_budget_ms") or 0))
+        except (TypeError, ValueError):
+            out["client_budget_ms"] = 0
     return out
 
 

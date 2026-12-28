@@ -92,14 +92,14 @@ def test_auth_unknown_method_bad_request_and_body_limit(service_server):
     # bad json -> 400 bad_request
     status, payload = _raw_post(port, "tools.list", b"not-json", token=state.token)
     assert status == 400 and payload["error"]["code"] == "bad_request"
-    # body over 1MB -> 413
+    # body over 4MB -> 413 (contract 3 §4; rejected on Content-Length, body unread)
     import http.client
 
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     conn.putrequest("POST", "/v1/tools.list")
     conn.putheader("Authorization", f"Bearer {state.token}")
     conn.putheader("Content-Type", "application/json")
-    conn.putheader("Content-Length", str(1_048_577))
+    conn.putheader("Content-Length", str(4 * 1024 * 1024 + 1))
     conn.endheaders()
     conn.send(b"{}")
     resp = conn.getresponse()
@@ -465,3 +465,113 @@ def test_cli_restart_replaces_process_same_port(tmp_path):
             while time.time() < deadline and (svc_dir / "service.json").exists():
                 time.sleep(0.05)
     assert not (svc_dir / "service.json").exists()
+
+
+# -- ① protocol compatibility fixtures (4 combinations) ----------------------
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "service_v1"
+
+
+def _fixture(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def test_compat_v2_returns_unsupported_version(service_server):
+    state, _httpd = service_server
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError
+
+    # GET /v2/health
+    try:
+        urlopen(f"http://127.0.0.1:{state.port}/v2/health", timeout=5)
+        raise AssertionError("v2 must fail")
+    except HTTPError as exc:
+        payload = json.loads(exc.read().decode("utf-8"))
+        assert exc.code == 400 and payload["error"]["code"] == "unsupported_version"
+        assert payload["error"] == _fixture("v2_error.json")["error"]
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", state.port, timeout=5)
+    conn.request("POST", "/v2/prefetch", body=b'{"id":"1","params":{}}',
+                 headers={"Authorization": f"Bearer {state.token}", "Content-Type": "application/json"})
+    resp = conn.getresponse()
+    payload = json.loads(resp.read().decode("utf-8"))
+    conn.close()
+    assert resp.status == 400 and payload["error"]["code"] == "unsupported_version"
+
+
+def test_compat_recorded_fixtures_match_live_service(service_server, tmp_path):
+    state, _httpd = service_server
+    client = ServiceClient(tmp_path / "service.json")
+    init = client.call(
+        "instance.initialize",
+        params={"session_id": "s1", "hermes_home": str(tmp_path), "cwd": "C:/work/alpha"},
+        timeout=3.0,
+    )
+    recorded = _fixture("initialize.response.json")
+    assert set(recorded["result"]).issubset(set(init))
+    assert init["protocol"] == recorded["result"]["protocol"]
+    assert init["capabilities"] == recorded["result"]["capabilities"]
+    assert any(s["name"] == "memory_search" for s in init["tool_schemas"])
+    inst = init["instance_id"]
+    client.call("tool.call", inst, {"tool": "memory_add", "args": {
+        "kind": "fact", "tags": ["project:alpha"], "text": "兼容 fixture 部署 脚本 日志"}})
+    pf = client.call("prefetch", inst, {"query": "部署 脚本 日志 兼容", "session_id": "s1"}, timeout=7.0)
+    rec_pf = _fixture("prefetch.response.json")["result"]
+    assert set(rec_pf).issubset(set(pf))
+    assert set(pf["ids"]) and isinstance(pf["count"], int)
+    # old adapter ignores response fields it does not know
+    pf_old_view = {k: pf[k] for k in ("text", "count") if k in pf}
+    assert isinstance(pf_old_view["text"], str)
+
+
+def test_compat_missing_fields_and_unknown_fields(service_server, tmp_path):
+    state, _httpd = service_server
+    # unknown field sent by a newer adapter to an older service: ignored
+    status, payload = _raw_post(
+        state.port,
+        "tools.list",
+        json.dumps({
+            "id": "u-field", "instance": "", "params": {},
+            "unknown_envelope_field": 1,
+        }).encode(),
+        token=state.token,
+    )
+    assert status == 200 and payload["ok"] is True and payload["result"] == {"schemas": []}
+    # missing optional field in a response (older service) -> new adapter uses defaults
+    from adapter.service_provider import ServiceLedgerProvider
+
+    class _FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, instance="", params=None, *, timeout=None):
+            self.calls.append(method)
+            if method == "instance.initialize":
+                return {"instance_id": "abc123"}  # no tool_schemas / prompt / backup_paths
+            return {}
+
+        def call_degraded(self, method, instance="", params=None, *, timeout=None, default=None):
+            return default
+
+        def identity(self):
+            return None  # same signature as ServiceClient.identity(); fail-open path
+
+    prov = ServiceLedgerProvider()
+    prov._client = _FakeClient()
+    prov.initialize("s1", hermes_home=str(tmp_path), cwd="C:/work/alpha")
+    assert prov.is_available() is True
+    assert prov.get_tool_schemas() == []
+    assert prov.system_prompt_block() == ""
+    assert prov.backup_paths() == []
+    # new adapter sending unknown param to older service: server ignores it
+    client = ServiceClient(tmp_path / "service.json")
+    init = client.call("instance.initialize", params={"session_id": "s1", "future_option": True})
+    assert init["instance_id"]
+    status2, payload2 = _raw_post(
+        state.port,
+        "tools.list",
+        json.dumps({"id": "i2", "instance": init["instance_id"], "params": {}}).encode(),
+        token=state.token,
+    )
+    assert status2 == 200 and payload2["ok"] is True

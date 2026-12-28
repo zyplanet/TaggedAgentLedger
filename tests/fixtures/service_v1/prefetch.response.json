@@ -1,0 +1,16 @@
+{
+ "id": "<uuid>",
+ "ok": true,
+ "result": {
+  "text": "<recall text>",
+  "count": 1,
+  "ids": [
+   "<id>"
+  ],
+  "tiers": [],
+  "query_used_len": 18,
+  "truncated": false,
+  "deadline_hit": false,
+  "cached": false
+ }
+}
