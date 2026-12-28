@@ -375,7 +375,14 @@ def _load_search_config() -> tuple[
         os.environ.get(ENV_TOOL_DEADLINE, "")
     )
     warm_wait_ms, warm_warning = parse_warm_wait_ms(os.environ.get(ENV_WARM_WAIT_MS, ""))
-    warnings = [w for w in (warning, deadline_warning, tool_warning, warm_warning) if w]
+    from core import retrieval as _retrieval
+
+    _zh_on, zh_warning = _retrieval.parse_zh_stopwords(
+        os.environ.get(_retrieval.ENV_ZH_STOPWORDS, "")
+    )
+    warnings = [
+        w for w in (warning, deadline_warning, tool_warning, warm_warning, zh_warning) if w
+    ]
     cap = budget_cap(budgets, (True, True, True, True), True)
     if cap > final_limit:
         warnings.append(
@@ -1155,7 +1162,10 @@ class LedgerProvider(MemoryProvider):
                 obs = self._obs
                 if ev_id is not None and obs is not None:
                     try:
-                        obs.record_delivery(int(ev_id))
+                        obs.record_delivery(
+                            int(ev_id),
+                            injected_ids=[str(mid) for mid, _ver in entry["ids"]],
+                        )
                     except Exception:
                         pass
                 used.add(idx)

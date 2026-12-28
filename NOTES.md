@@ -26,6 +26,7 @@ session → project → profile → global
 - 可选 `min_coverage` 准入门槛（默认 0 = 关），每层超预算后先按覆盖度淘汰再占预算。
 - 召回工具：**jieba 可用时走词级分词，否则中文走 bigram 兜底**（同一份代码两条分支，测试双跑）。
 - 英文 query 侧会滤掉闭类虚词（`LEDGER_EN_STOPWORDS`，默认开），保留工程实词（in/on/off/log/max 等）。
+- 中文 query 侧同样滤掉闭类虚词（`LEDGER_ZH_STOPWORDS`，默认开；结构助词/语气词/连词/单字介连副），只动查询侧不动索引侧与 EN 表；工程实词（功能/特点/状态/记忆/删除/索引/预算等）永不入表；全滤时保留最长词（fallback），不发明 token。
 
 ### 2.3 生命周期（Ledger semantics）
 
@@ -118,6 +119,7 @@ memory:
 | `LEDGER_WARM_WAIT_MS` | `7000` | 首查等待后台预热/全量重建的**独立**预算（ms；`0` 无限等）；不计入 `deadline_ms`，非法值回退默认并写 `memory_stats.config_warning` |
 | `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` 工具（`search()` 与 `tiers=true` 两条路径）的宽松截止时间（ms；`0` 关闭）；非法值回退默认并写 `memory_stats.config_warning` |
 | `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤；`0` 关闭 |
+| `LEDGER_ZH_STOPWORDS` | `1` | 中文 query 闭类虚词过滤；`0` 关闭；非法值回退默认并写 `config_warning`；与 `LEDGER_HYGIENE` 相互独立 |
 | `LEDGER_HYGIENE` | `1` | 卫生层总开关（`0` 关闭 coverage boost） |
 | `HERMES_MEMORY_OBS` | `1` | 观测总开关；`0` 时不建库、不读配置外文件（no-op 壳） |
 | `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | sidecar 路径 |
@@ -257,6 +259,7 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - 遇到未知的更高 `schema_version` 的 sidecar：只读降级（不写、不迁移）；缺必需列且不在白名单：明确报 `stale obs schema: missing …; delete <path>`，不静默丢事件。
 - 加列迁移只补列、不改已有行：旧行的取值与统计口径保持不变。
 - 投递段两列 `delivered_at TEXT`（NULL = 未投递/未观察）、`channel TEXT NOT NULL DEFAULT 'recall'` 同属增量列；`obs_meta.delivery_epoch_id` 在首次建库或升级后首次打开时写一次（旧行 `id <= epoch` 视为投递状态未观察），之后不再刷新。
+- 投递明细两列 `injected INTEGER` / `injected_ids TEXT`（JSON 字符串数组）同为 ADDITIVE 惰性迁移列，由 `record_delivery(event_id, injected_ids=None, at=None)` 在同一条 UPDATE 回填：`None` 保持两列 NULL（旧调用形态），`[]` 写 `0`/`'[]'`（已投递零注入），未投递行两列 NULL 是合法半途信号；幂等与 retention 命中 0 行静默 no-op 不变，`injected_ids` 与注入台账按 `(session_id, memory_id)` join 对账。
 - 服务化骨架（协议 v0，2026-12-27）：新增 `service/`（`python -m service --port 0 --state-dir <dir>`）——loopback HTTP/1.1、`service.json` 原子写入（protocol/pid/port/token/started_at/server_version）、`GET /v1/health` 免鉴权、其余 `POST /v1/<method>` 需 `Authorization: Bearer <token>`、仅接受 loopback 来源、body ≤1MB、写类方法按 `(instance,id)` 幂等（TTL 10min / LRU 1024）；方法表 = 协议 v0 的 13 个（`instance.initialize/shutdown`、`prefetch`、`queue_prefetch`、`sync_turn`、`session.switch/end/pre_compress`、`memory.write`、`anchor.carrier`、`turn.start`、`tool.call`、`tools.list`）。`adapter/service_client.py` 为 stdlib 薄客户端（线程本地长连接、失败重读 `service.json` 重试一次、`call_degraded`）；`adapter/service_provider.py` 为 `LEDGER_TRANSPORT=service` 时的薄 provider（prefetch 失败→`""`、tool 失败→`{"error": ...}` 字符串、hooks/sync no-op、业务 400→`{"error": message}`）；`plugin/ledger/__init__.py` 按 `LEDGER_TRANSPORT`（默认 `inproc`）选择 provider；`plugin/install.py` 打包 `service/`。已知限制：Windows 硬杀进程不会清理 `service.json`（客户端对失效文件按服务不可用降级），优雅停止/热重启命令属下一批。
 - 单 scope 工具结果补齐 additive 键 `build_ms`（`SearchResult.build_ms`，与 `deadline_hit` 并列；`memory_search` 两条路径返回 `build_ms`）。
 - 入口校验（V1 批次 + #3b，2026-12-27）：`memory_search`/`memory_add` 的 `tags` 上限 **1024**（单 tag 仍 ≤128 字）；**新 `tags/kinds` 组合的 scope BM25 不再在请求线程同步构建**——`tiered_search`/`search` 经 `prepare(scopes=…)` 把所需 scope 并入后台单飞预热（`_warm_scope_keys` 并集；worker 用内存快照分片构建、让 GIL、GC 作用域暂停、安装前 gen/dv 校验），请求线程只在锁外等待 `WARM_WAIT_MS`（`memory_search` 用自身工具预算），超时降级返回空/已得部分并置 `deadline_hit=1`，请求路径 `build_ms=0`；增量 delta 也由 worker 应用；prefetch/queue_prefetch 原始 query 超 `MAX_RAW_QUERY_CHARS=65536` 先截尾并置 `query_used_flags` 末位 `raw_truncated`（不改前三 flag 相对顺序）；`memory_search` 工具参数：args JSON ≤256KB（超限返回 error 字符串）、`tags` ≤1024×128 字、`kind` ≤32、id ≤128；`memory_add` tags 同上限；`sync_turn` 改为截断+warning（user/assistant 各 ≤100k、`messages` 取最后 200 条且 ≤200k 字、turn 文本 ≤100k，不再整条丢弃）；`on_memory_write` content/previous ≤100k 截断+warning；`memory_duplicates` 结果分组 ≤200 并返回 `count/returned/truncated`；`memory_decay` `factor∈(0,1]`/`floor∈[0,1)`/`max_fraction∈(0,1]` 越界回退/clamp + `config_warning`；`anchor_carrier` ids ≤1000 且每 id ≤128、carrier ≤128；`_scope_cache` 加 LRU（`MAX_SCOPE_CACHE=16`，最旧淘汰）。
