@@ -47,8 +47,12 @@ def test_index_side_keeps_every_token():
 
 def test_jieba_branch_is_untouched():
     idx, q = retrieval.tokenizers("jieba")
-    assert q is retrieval.b4a_tok.query_tokens
+    # index side is the vendored tokenizer object itself (untouched)
     assert idx is retrieval.b4a_tok.both_tokens
+    # query side is wrapped by the ZH filter, which is the identity for any
+    # pure-EN query (no ZH stopword can match), so EN behaviour is unchanged.
+    text = "what is the log in error"
+    assert q(text) == retrieval.b4a_tok.query_tokens(text)
 
 
 def test_env_zero_restores_raw_bigram_query(monkeypatch):

@@ -153,6 +153,11 @@ class RecallEvent:
     # Additive column phase_json (frozen keys: prepare_ms, lock_wait_ms,
     # tiers_ms, other_ms, sync, dirty); {} on old rows = not recorded.
     phase: dict[str, Any] = field(default_factory=dict)
+    # Additive deliver detail (written only by ObsStore.record_delivery, never
+    # by insert_event): None = not delivered / legacy call, 0 + [] = delivered
+    # with zero injected memories.
+    injected: int | None = None
+    injected_ids: list[str] = field(default_factory=list)
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -216,6 +221,21 @@ def _safe_get(get: Any, key: str, default: Any) -> Any:
     return default if value is None else value
 
 
+def _parse_injected_ids(raw: Any) -> list[str]:
+    """Read-side JSON array of injected memory ids; NULL/missing/corrupt -> []."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw]
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(value, list):
+        return []
+    return [str(x) for x in value]
+
+
 def row_to_event(row: Any) -> RecallEvent:
     """db row (sqlite3.Row or mapping) -> RecallEvent (inverse of to_row)."""
     get = (lambda k: row[k]) if not isinstance(row, dict) else row.get
@@ -257,6 +277,8 @@ def row_to_event(row: Any) -> RecallEvent:
             if _safe_get(get, "phase_json", "")
             else {}
         ),
+        injected=_safe_get(get, "injected", None),
+        injected_ids=_parse_injected_ids(_safe_get(get, "injected_ids", None)),
     )
 
 

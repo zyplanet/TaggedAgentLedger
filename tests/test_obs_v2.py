@@ -370,6 +370,37 @@ def test_proxy_ref_signals_and_summary(tmp_path, monkeypatch):
         p.shutdown()
 
 
+def _lock_held(lock) -> bool:
+    """True when the CURRENT thread holds ``lock`` (3.11+ without version forks).
+
+    ``RLock.locked()`` only exists on 3.14+, and a bare
+    ``acquire(blocking=False)`` probe is useless on an RLock held by the same
+    thread (re-entrant: acquire succeeds and looks "unheld"). ``_is_owned()``
+    is the standard "held by this thread" check on 3.11-3.13; acquire/release
+    stays only as a last resort.
+    """
+    locked = getattr(lock, "locked", None)
+    if callable(locked):
+        return bool(locked())
+    owned = getattr(lock, "_is_owned", None)
+    if callable(owned):
+        return bool(owned())
+    got = lock.acquire(blocking=False)
+    if got:
+        lock.release()
+    return not got
+
+
+def test_lock_held_helper_true_and_false():
+    import threading
+
+    lock = threading.RLock()
+    assert _lock_held(lock) is False
+    with lock:
+        assert _lock_held(lock) is True
+    assert _lock_held(lock) is False
+
+
 def test_record_recall_runs_outside_provider_lock(tmp_path, monkeypatch):
     """E3: record path must not hold the provider lock."""
     monkeypatch.setenv("HERMES_MEMORY_DB", str(tmp_path / "ledger.db"))
@@ -383,7 +414,7 @@ def test_record_recall_runs_outside_provider_lock(tmp_path, monkeypatch):
         orig = p._obs.record_recall
 
         def spy(event):
-            seen.append(p._lock.locked())
+            seen.append(_lock_held(p._lock))
             return orig(event)
 
         p._obs.record_recall = spy

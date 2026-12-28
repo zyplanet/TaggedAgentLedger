@@ -286,6 +286,7 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 | `LEDGER_ENTRY_BUDGET_MS` | `7000` | 召回入口墙钟兜底（ms，钳制在 500–30000） |
 | `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` 工具的宽松截止（ms） |
 | `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤开关 |
+| `LEDGER_ZH_STOPWORDS` | `1` | 中文 query 闭类虚词过滤开关（只动查询侧，非法值回退默认并写 `config_warning`） |
 | `HERMES_MEMORY_OBS` | `1` | 观测总开关（`0` = 不建库、不读配置外文件） |
 | `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | 观测 sidecar 路径 |
 | `HERMES_MEMORY_OBS_CAP_BYTES` | 20MB | sidecar 容量硬上限 |
@@ -309,6 +310,8 @@ cron 任务体是 `plugin/ledger/cron/ledger_archive.py`，由 Hermes 的零模�
 它只是轻量客户端，向本机 ledger service 发 `POST /v1/maintenance.archive` 发起归档（不直接开库写；
 服务未运行时明确失败退出 1），由服务进程完成归档并顺手做 obs 的 rollup 与保留/容量清理（obs 失败不影响归档结果）。
 窗口模式是 `[now-Nh, now)`；也可以 `--date YYYY-MM-DD` 补固定某天。
+单条消息长度超过 `MAX_CONTENT_CHARS`（100_000）时按头部截断入库（保留前 99936 字 + 固定标记 `
+…[archiver truncated N chars]`），不再阻塞会话；截断次数在报告里另计 `truncated_oversize`（不计入对账分割和，该消息仍计入 `inserted`）。
 
 ## 设计原则
 
