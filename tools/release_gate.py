@@ -36,6 +36,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import http.client
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -201,8 +203,12 @@ def _service_mode_probe(work, db_src, sid, proj, q8k):
     env["PYTHONPATH"] = os.pathsep.join(
         [x for x in (env.get("PYTHONPATH"), agent_dir) if x]
     )  # the service process imports agent.memory_provider like the tests do
+    # production gateway interpreter (venv python, no jieba -> bigram) and an
+    # explicit branch pin so the probe cannot silently measure the jieba branch
+    venv_py = os.environ.get("LEDGER_GATE_SERVICE_PYTHON") or shutil.which("python") or sys.executable
+    env["LEDGER_TOKENIZER_BRANCH"] = "bigram"
     proc = subprocess.Popen(
-        [sys.executable, "-m", "service", "run", "--port", "0", "--state-dir", str(state)],
+        [venv_py, "-m", "service", "run", "--port", "0", "--state-dir", str(state)],
         cwd=str(ROOT), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
@@ -212,7 +218,22 @@ def _service_mode_probe(work, db_src, sid, proj, q8k):
             time.sleep(0.05)
         from adapter.service_client import ServiceClient
 
+        def _health() -> dict:
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", int(json.loads(sj.read_text(encoding="utf-8"))["port"]), timeout=5
+            )
+            try:
+                conn.request("GET", "/v1/health")
+                return (json.loads(conn.getresponse().read().decode("utf-8") or "{}").get("result") or {})
+            finally:
+                conn.close()
+
         client = ServiceClient(json_path=sj)
+        hp = _health()
+        branch = str(hp.get("tokenizer_branch") or "unknown")
+        out["tokenizer_branch"] = branch
+        out["branch_mismatch"] = branch != "bigram"
+        out["service_python"] = venv_py
         t0 = time.perf_counter()
         res = client.call("instance.initialize", params={"session_id": sid, "project": proj, "profile": "default"},
                           timeout=10.0)
@@ -223,13 +244,22 @@ def _service_mode_probe(work, db_src, sid, proj, q8k):
             t0 = time.perf_counter()
             client.call("tools.list", inst, {}, timeout=5.0)
             ipc.append(round((time.perf_counter() - t0) * 1000, 2))
-        warm = []
-        for _ in range(3):
+        # one untimed warm-up (cold global/scope build may take up to ~7s)
+        client.call_degraded("prefetch", inst, {"query": q8k + " warmup", "session_id": sid,
+                                                "budget_ms": 7600}, timeout=20.0, default=None)
+        warm, hits, counts, lens = [], [], [], []
+        for i in range(3):
             t0 = time.perf_counter()
-            client.call("prefetch", inst, {"query": q8k, "session_id": sid, "budget_ms": 7600}, timeout=7.6)
+            # distinct query text per round: exact repeats are deduped to count 0
+            r = client.call("prefetch", inst, {"query": f"{q8k} round{i}", "session_id": sid,
+                                               "budget_ms": 7600}, timeout=7.6)
             warm.append(round((time.perf_counter() - t0) * 1000, 1))
+            hits.append(bool(r.get("deadline_hit")))
+            counts.append(int(r.get("count") or 0))
+            lens.append(len(str(r.get("text") or "")))
         out.update({"ok": True, "ipc_p50_ms": pct(ipc, 0.5), "ipc_p95_ms": pct(ipc, 0.95),
-                    "warm_8k_prefetch_ms": warm})
+                    "warm_8k_prefetch_ms": warm, "deadline_hits": hits, "counts": counts,
+                    "text_lens": lens})
         client.call_degraded("instance.shutdown", inst, {}, timeout=2.0)
     except Exception as exc:  # INFO item only: never fail the gate here
         out["error"] = f"{type(exc).__name__}: {exc}"

@@ -554,6 +554,9 @@ def test_compat_missing_fields_and_unknown_fields(service_server, tmp_path):
         def call_degraded(self, method, instance="", params=None, *, timeout=None, default=None):
             return default
 
+        def identity(self):
+            return None  # same signature as ServiceClient.identity(); fail-open path
+
     prov = ServiceLedgerProvider()
     prov._client = _FakeClient()
     prov.initialize("s1", hermes_home=str(tmp_path), cwd="C:/work/alpha")

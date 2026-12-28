@@ -1019,6 +1019,8 @@ class LedgerProvider(MemoryProvider):
                 "session_id": session_id,
                 "query": query,
                 "count": len(selected),
+                "deadline_hit": bool(getattr(result, "deadline_hit", False)),
+                "warm_ready": bool(getattr(result, "warm_ready", True)),
                 "injected_ids": [ev.memory_id for ev in selected],
                 "items": [
                     {

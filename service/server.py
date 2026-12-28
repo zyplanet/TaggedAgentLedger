@@ -103,6 +103,7 @@ class ServiceState:
         # service-owned DB path (same source as every instance's LedgerStore);
         # maintenance.archive defaults to it and rejects any realpath mismatch
         self.db_path = _service_db_path()
+        self.tokenizer_branch = _service_tokenizer_branch()
         self.httpd: Any = None
         self.stop_event = threading.Event()
         self._active = 0
@@ -158,6 +159,9 @@ class ServiceState:
             "protocol": self.protocol,
             "server_version": self.server_version,
             "uptime_s": self.uptime(),
+            # static config (LEDGER_TOKENIZER_BRANCH=bigram|jieba, or the
+            # interpreter probe when unset); NOT index state, additive only
+            "tokenizer_branch": self.tokenizer_branch,
         }
 
     def idem_lookup(self, instance: str, req_id: str) -> dict[str, Any] | None:
@@ -210,6 +214,17 @@ class ServiceState:
                 provider.shutdown()
             except Exception:
                 pass
+
+
+def _service_tokenizer_branch() -> str:
+    """Effective tokenizer branch of this service process: explicit
+    LEDGER_TOKENIZER_BRANCH (bigram|jieba) wins, else interpreter probe."""
+    try:
+        from core.retrieval import tokenizer_branch
+
+        return tokenizer_branch()
+    except Exception:
+        return "unknown"
 
 
 def _service_db_path() -> str:
@@ -831,7 +846,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({**info, "pid_alive": alive}, ensure_ascii=False))
         return 0 if alive else 1
     httpd, state = create_server(port=args.port, state_dir=args.state_dir)
-    print(f"ledger-service listening on 127.0.0.1:{state.port} pid={state.pid} service_json={state.service_json}", flush=True)
+    print(
+        f"ledger-service listening on 127.0.0.1:{state.port} pid={state.pid} service_json={state.service_json} "
+        f"tokenizer_branch={state.tokenizer_branch} python={sys.executable}",
+        flush=True,
+    )
     serve(httpd, state)
     return 0
 

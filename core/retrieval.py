@@ -100,13 +100,28 @@ def tokenizer_available() -> bool:
     return b4a_tok.load_jieba() is not None
 
 
+TOKENIZER_BRANCH_ENV = "LEDGER_TOKENIZER_BRANCH"
+
+
+def env_tokenizer_branch() -> str | None:
+    """Explicit branch from ``LEDGER_TOKENIZER_BRANCH`` (bigram|jieba) or None."""
+    import os
+
+    raw = (os.environ.get(TOKENIZER_BRANCH_ENV) or "").strip().lower()
+    return raw if raw in ("jieba", "bigram") else None
+
+
 def tokenizers(force: str | None = None) -> TokenizerPair:
     """Return (index_fn, query_fn).
 
-    ``force`` is a test hook: ``"jieba"`` or ``"bigram"``. Without it the
-    choice is what the interpreter can import, cached for the process.
+    ``force`` is a test hook: ``"jieba"`` or ``"bigram"``. Without it an
+    explicit ``LEDGER_TOKENIZER_BRANCH`` env value wins (service processes pin
+    the branch instead of inheriting whatever the interpreter can import);
+    otherwise the choice is what the interpreter can import, cached for the
+    process.
     """
     global _CACHED_PAIR
+    force = force or env_tokenizer_branch()
     if force == "bigram":
         return b4a_tok.tokenize, _bigram_query
     if force == "jieba":
@@ -121,7 +136,8 @@ def tokenizers(force: str | None = None) -> TokenizerPair:
 
 def tokenizer_branch(force: str | None = None) -> str:
     """``"jieba"`` or ``"bigram"`` — recorded in stats so a benchmark run says
-    which tokeniser produced its numbers."""
+    which tokeniser produced its numbers. Explicit force / env wins."""
+    force = force or env_tokenizer_branch()
     if force in ("jieba", "bigram"):
         return force
     return "jieba" if tokenizer_available() else "bigram"

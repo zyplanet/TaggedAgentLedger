@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import os
 import json
 import sqlite3
 import threading
@@ -177,3 +178,84 @@ def test_maintenance_archive_fail_closed_when_db_path_unknown(service_server, mo
         {"id": "a3", "params": {"db_path": "C:/some/other.db"}}, state.token,
     )
     assert status == 400 and payload["error"]["code"] == "bad_request"
+
+
+def test_prefetch_response_carries_deadline_hit(service_server):
+    """Verifier defect 1: response deadline_hit must mirror the event flag."""
+    state, _ = service_server
+    inst = _init(state)
+    prov = state.instances[inst]
+    prov.prefetch = lambda *a, **k: ""  # freeze _last_recall to the probe dict
+    prov._last_recall = {
+        "session_id": "s1", "query": "x", "count": 0, "deadline_hit": True,
+        "warm_ready": False, "injected_ids": [], "items": [], "tiers": [],
+    }
+    status, payload = _raw_post(
+        state.port, "prefetch",
+        {"id": "dh", "instance": inst, "params": {"query": "x", "session_id": "s1"}},
+        state.token,
+    )
+    assert status == 200 and payload["ok"]
+    assert payload["result"]["deadline_hit"] is True
+
+
+def test_adapter_auto_reinitializes_after_service_restart(tmp_path, monkeypatch):
+    """Verifier defect 2 / §6.5(c): after the service restarts on the same
+    state-dir (new pid+port), the next prefetch re-initializes by itself."""
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    state_dir = tmp_path / "svc"
+    env = {**os.environ, "HERMES_MEMORY_DB": str(tmp_path / "ledger.db"),
+           "HERMES_MEMORY_HOME": str(tmp_path), "LEDGER_TOKENIZER_BRANCH": "bigram"}
+    agent_dir = os.environ.get("HERMES_AGENT_DIR") or str(
+        Path(os.environ.get("LOCALAPPDATA", "")) / "hermes" / "hermes-agent"
+    )
+    env["PYTHONPATH"] = os.pathsep.join([x for x in (env.get("PYTHONPATH"), str(root), agent_dir) if x])
+
+    def _start():
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "service", "run", "--port", "0", "--state-dir", str(state_dir)],
+            cwd=str(root), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        sj = state_dir / "service.json"
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError(f"service exited rc={proc.returncode}")
+            if sj.is_file():
+                try:
+                    info = json.loads(sj.read_text(encoding="utf-8"))
+                except Exception:
+                    info = {}
+                if info.get("port") and int(info.get("pid") or 0) == proc.pid:
+                    return proc, sj
+            time.sleep(0.05)
+        proc.kill()
+        raise AssertionError("service did not publish service.json")
+
+    monkeypatch.setenv("LEDGER_SERVICE_JSON", str(state_dir / "service.json"))
+    proc, _sj = _start()
+    try:
+        from adapter.service_provider import ServiceLedgerProvider
+
+        prov = ServiceLedgerProvider()
+        prov.initialize("s1", hermes_home=str(tmp_path), project="p")
+        assert prov.is_available()
+        old = prov._instance
+        assert prov.prefetch("部署 脚本", session_id="s1") is not None
+        proc.terminate()
+        proc.wait(timeout=20)  # down window: "" without exception
+        assert prov.prefetch("部署 脚本", session_id="s1") == ""
+        proc, _sj = _start()  # restart on the same state dir
+        assert prov.prefetch("部署 脚本", session_id="s1") is not None
+        assert prov.is_available() and prov._instance and prov._instance != old
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=15)
+        except Exception:
+            proc.kill()

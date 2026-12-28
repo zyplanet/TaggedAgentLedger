@@ -101,6 +101,15 @@ class ServiceClient:
                 self._tls.conn = None
             return self._info
 
+    def identity(self) -> tuple[int, int] | None:
+        """(pid, port) from service.json, or None; a changed identity means the
+        service restarted and every instance id is gone."""
+        try:
+            info = self._load_info()
+            return int(info.get("pid") or 0), int(info.get("port") or 0)
+        except Exception:
+            return None
+
     def _conn(self, force_new: bool = False):
         info = self._load_info(force=force_new)
         conn = getattr(self._tls, "conn", None)
