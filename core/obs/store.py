@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from . import model
 
@@ -65,7 +65,9 @@ DDL = (
       deadline_hit     INTEGER NOT NULL DEFAULT 0,
       warm_ready       INTEGER NOT NULL DEFAULT 0,
       build_ms         REAL    NOT NULL DEFAULT 0,
-      phase_json       TEXT    NOT NULL DEFAULT ''
+      phase_json       TEXT    NOT NULL DEFAULT '',
+      injected         INTEGER,
+      injected_ids     TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rq_day  ON recall_event(day)",
@@ -151,7 +153,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "search_source", "tiers_json", "items_json", "corpus_missing_json", "missed_json",
         "cold_start", "origin", "delivered_at", "channel",
         "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
-        "build_ms", "warm_ready", "phase_json",
+        "build_ms", "warm_ready", "phase_json", "injected", "injected_ids",
     ),
     "observe_ref": (
         "id", "ts", "day", "session_id", "memory_id", "event_id", "signal", "overlap_n",
@@ -186,6 +188,8 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("build_ms", "build_ms REAL NOT NULL DEFAULT 0"),
         ("warm_ready", "warm_ready INTEGER NOT NULL DEFAULT 0"),
         ("phase_json", "phase_json TEXT NOT NULL DEFAULT ''"),
+        ("injected", "injected INTEGER"),
+        ("injected_ids", "injected_ids TEXT"),
     ),
     "obs_daily": (
         ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),
@@ -520,14 +524,41 @@ class ObsStore:
         )
         return int(cur.lastrowid)
 
-    @_locked
-    def record_delivery(self, event_id: int, *, at: datetime | None = None) -> bool:
-        """C3 deliver segment: stamp ``delivered_at`` on one recall_event row.
+    @staticmethod
+    def _delivery_payload(
+        injected_ids: Sequence[str] | None,
+    ) -> tuple[int | None, str | None]:
+        """(injected, injected_ids JSON) for ``record_delivery``.
 
-        Idempotent (a second call is a no-op: ``AND delivered_at IS NULL``) and a
-        silent no-op when the row was already trimmed by retention (0 rows
-        matched, nothing resurrected). Returns True only when this call stamped
-        the row.
+        ``None`` -> (None, None): legacy call shape, only delivered_at is known.
+        ``[]`` -> (0, "[]"): delivered with zero injected memories.
+        Otherwise the ids keep input order (no dedup/sort), str()-normalised.
+        """
+        if injected_ids is None:
+            return None, None
+        if isinstance(injected_ids, (str, bytes)):
+            raise ValueError("injected_ids must be a sequence of ids")
+        try:
+            ids = [str(mid) for mid in injected_ids]
+        except TypeError as exc:
+            raise ValueError("injected_ids must be a sequence of ids") from exc
+        return len(ids), json.dumps(ids, ensure_ascii=False, separators=(",", ":"))
+
+    @_locked
+    def record_delivery(
+        self,
+        event_id: int,
+        *,
+        injected_ids: Sequence[str] | None = None,
+        at: datetime | None = None,
+    ) -> bool:
+        """C3 deliver segment: stamp ``delivered_at`` + injected detail on one row.
+
+        One UPDATE writes ``delivered_at``, ``injected`` and ``injected_ids``
+        (see ``_delivery_payload``). Idempotent (a second call is a no-op:
+        ``AND delivered_at IS NULL``) and a silent no-op when the row was
+        already trimmed by retention (0 rows matched, nothing resurrected).
+        Returns True only when this call stamped the row.
         """
         conn = self._connect()
         if conn is None:
@@ -535,9 +566,11 @@ class ObsStore:
         if self._read_only:
             raise sqlite3.OperationalError("obs schema is newer than this build")
         now = at or self._now()
+        injected, injected_json = self._delivery_payload(injected_ids)
         cur = conn.execute(
-            "UPDATE recall_event SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL",
-            (_utc_ms(now), int(event_id)),
+            "UPDATE recall_event SET delivered_at = ?, injected = ?, injected_ids = ?"
+            " WHERE id = ? AND delivered_at IS NULL",
+            (_utc_ms(now), injected, injected_json, int(event_id)),
         )
         return int(cur.rowcount or 0) == 1
 

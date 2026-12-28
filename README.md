@@ -286,6 +286,7 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 | `LEDGER_ENTRY_BUDGET_MS` | `7000` | 召回入口墙钟兜底（ms，钳制在 500–30000） |
 | `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` 工具的宽松截止（ms） |
 | `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤开关 |
+| `LEDGER_ZH_STOPWORDS` | `1` | 中文 query 闭类虚词过滤开关（只动查询侧，非法值回退默认并写 `config_warning`） |
 | `HERMES_MEMORY_OBS` | `1` | 观测总开关（`0` = 不建库、不读配置外文件） |
 | `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | 观测 sidecar 路径 |
 | `HERMES_MEMORY_OBS_CAP_BYTES` | 20MB | sidecar 容量硬上限 |
