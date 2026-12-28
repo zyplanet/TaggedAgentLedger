@@ -219,17 +219,38 @@ def _state_db(path: Path, rows: list[tuple[str, str | None, float | None]]) -> N
     conn.close()
 
 
-def test_archiver_stops_at_failed_message_and_keeps_watermark_back(tmp_path):
+def test_archiver_stops_at_failed_message_and_keeps_watermark_back(tmp_path, monkeypatch):
+    # A02 is triggered by a real (non-oversize) store.add failure: oversize
+    # messages are truncated and stored now, so they no longer block a session.
     root = tmp_path / "root"
-    _state_db(root / "state.db", [("s1", "正常一", None), ("s1", "超长" * 60000, None), ("s1", "正常三", None)])
+    _state_db(root / "state.db", [("s1", "正常一", None), ("s1", "正常二", None), ("s1", "正常三", None)])
     store = LedgerStore(tmp_path / "ledger.db", force_branch="bigram")
+    orig_add = store.add
+
+    def fail_second(*a, **k):
+        if k.get("text") == "正常二":
+            raise RuntimeError("boom")
+        return orig_add(*a, **k)
+
+    monkeypatch.setattr(store, "add", fail_second)
     try:
         since, until = archiver.day_window("2026-12-22")
         rep = archiver.archive(store, root, since=since, until=until)
         s = rep["profiles"]["default"]["sessions"][0]
         assert s["skipped_error"] == 1 and s["inserted"] == 1
+        assert s["fail_open_errors"] == 1
         assert store.watermark("default", "s1") == 1  # not past the failed row
         assert rep["reconciled"] is False
+        # third message was not inserted past the failing one
+        assert store.conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE kind = 'raw_turn'"
+        ).fetchone()[0] == 1
+        # rerun collides with the same failure, no duplicate row
+        rep2 = archiver.archive(store, root, since=since, until=until)
+        s2 = rep2["profiles"]["default"]["sessions"][0]
+        assert s2["skipped_error"] == 1 and s2["inserted"] == 0
+        assert store.watermark("default", "s1") == 1
+        assert store.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
     finally:
         store.close()
 
@@ -250,6 +271,7 @@ def test_archiver_error_entry_carries_every_key(tmp_path, monkeypatch):
         entry = rep["profiles"]["default"]["sessions"][0]
         assert entry["error"].startswith("RuntimeError")
         assert entry["fail_open_errors"] == 0 and entry["watermark_before"] == 0
+        assert entry["truncated_oversize"] == 0
         archiver.render_markdown(rep)  # must not KeyError
     finally:
         monkeypatch.setattr(archiver, "_archive_session", orig)

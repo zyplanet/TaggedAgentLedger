@@ -42,6 +42,8 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
 - **窗口模式**：rolling（默认 `[now-72h, now)`，覆盖“机器关了一晚”的补跑）或固定日 `--date YYYY-MM-DD`。
 - **幂等**：按 `(profile, session_id)` 维护 `archive_watermark`（最高已处理消息 rowid），重跑不重复插入；已由实时写入覆盖的消息会被跳过并计数。
 - **对账**：每个 session 满足 `candidates == inserted + skipped_*`，报告里逐条给出等式。
+- **超长消息**：单条 `len(text) > MAX_CONTENT_CHARS`（100_000）的消息截断入库——保留前 99_936 字 + 固定标记 `
+…[archiver truncated N chars]`，watermark 照常越过；该消息计入 `inserted`，截断次数另计辅助键 `truncated_oversize`（不进 `COUNT_KEYS` 求和，session/A01 错误 entry/profile/totals 与 markdown 的 `trunc` 列、Totals 行都带此键）。A02（`store.add` 真失败 → `skipped_error` + `blocked` + watermark 不越过）语义不变；`MAX_CONTENT_CHARS` 与 `store.add()` 的拒收不改。
 - 自动按 `projects.db` / `project_folders` / cwd 规则推断 `project:` 标签，**live 写入与归档共用同一条命名规则**。
 
 ### 2.5 可观测（Observability sidecar）
