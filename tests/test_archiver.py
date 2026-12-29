@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -13,6 +13,20 @@ import pytest
 from adapter import archiver
 from core import lifecycle
 from core.store import LedgerStore
+
+def _recent_day(days_ago: int = 1) -> str:
+    """Archive-window day relative to today.
+
+    ``archive()`` runs ``trim_raw_turns`` (RAW_TURN_RETENTION_DAYS = 7) right
+    after writing, so a hard-coded fixture date rots out of the tests as soon
+    as the wall clock moves past it; derive the day from ``now`` instead.
+    """
+    return (datetime.now(UTC) - timedelta(days=days_ago)).strftime("%Y-%m-%d")
+
+
+DAY = _recent_day(1)       # archive window day
+PREV_DAY = _recent_day(2)  # day before the window
+NEXT_DAY = _recent_day(0)  # today (outside the window)
 
 
 def _make_state_db(path: Path) -> sqlite3.Connection:
@@ -46,7 +60,7 @@ def _fixture_root(tmp_path: Path) -> Path:
     conn.execute(
         "INSERT INTO sessions (id, cwd, project_id, profile_name, last_activity_at, started_at)"
         " VALUES ('s-default', 'C:/work/proj-a', NULL, 'default', ?, ?)",
-        (_epoch("2026-12-22", 10), _epoch("2026-12-22", 9)),
+        (_epoch(DAY, 10), _epoch(DAY, 9)),
     )
     conn.commit()
     conn.close()
@@ -55,27 +69,27 @@ def _fixture_root(tmp_path: Path) -> Path:
     pconn.execute(
         "INSERT INTO sessions (id, cwd, project_id, profile_name, last_activity_at, started_at)"
         " VALUES ('sess-in', 'C:/work/proj-b', 'proj-x', 'dev', ?, ?)",
-        (_epoch("2026-12-22", 11), _epoch("2026-12-22", 9)),
+        (_epoch(DAY, 11), _epoch(DAY, 9)),
     )
     pconn.execute(
         "INSERT INTO sessions (id, cwd, project_id, profile_name, last_activity_at, started_at)"
         " VALUES ('sess-out', 'C:/work/proj-b', NULL, 'dev', ?, ?)",
-        (_epoch("2026-12-21", 11), _epoch("2026-12-21", 9)),
+        (_epoch(PREV_DAY, 11), _epoch(PREV_DAY, 9)),
     )
     # NULL last_activity_at falls back to started_at
     pconn.execute(
         "INSERT INTO sessions (id, cwd, project_id, profile_name, last_activity_at, started_at)"
         " VALUES ('sess-null-activity', 'C:/work/proj-c', NULL, 'dev', NULL, ?)",
-        (_epoch("2026-12-22", 8),),
+        (_epoch(DAY, 8),),
     )
     rows = [
-        ("sess-in", "user", "TPOT 延迟上限是多少？vllm 的 WAL 并发", _epoch("2026-12-22", 11), 0, 1),
-        ("sess-in", "assistant", "30ms，用 WAL + busy_timeout=5000", _epoch("2026-12-22", 11), 0, 1),
-        ("sess-in", "assistant", "", _epoch("2026-12-22", 11), 0, 1),  # empty
-        ("sess-in", "assistant", "压缩摘要占位", _epoch("2026-12-22", 11), 1, 1),  # compressed
-        ("sess-in", "assistant", "失活消息", _epoch("2026-12-22", 11), 0, 0),  # inactive
-        ("sess-out", "user", "窗口外的消息", _epoch("2026-12-21", 11), 0, 1),
-        ("sess-null-activity", "user", "回退到 started_at 的消息", _epoch("2026-12-22", 8), 0, 1),
+        ("sess-in", "user", "TPOT 延迟上限是多少？vllm 的 WAL 并发", _epoch(DAY, 11), 0, 1),
+        ("sess-in", "assistant", "30ms，用 WAL + busy_timeout=5000", _epoch(DAY, 11), 0, 1),
+        ("sess-in", "assistant", "", _epoch(DAY, 11), 0, 1),  # empty
+        ("sess-in", "assistant", "压缩摘要占位", _epoch(DAY, 11), 1, 1),  # compressed
+        ("sess-in", "assistant", "失活消息", _epoch(DAY, 11), 0, 0),  # inactive
+        ("sess-out", "user", "窗口外的消息", _epoch(PREV_DAY, 11), 0, 1),
+        ("sess-null-activity", "user", "回退到 started_at 的消息", _epoch(DAY, 8), 0, 1),
     ]
     pconn.executemany(
         "INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active)"
@@ -87,8 +101,8 @@ def _fixture_root(tmp_path: Path) -> Path:
     return root
 
 
-def _window(day: str = "2026-12-22") -> tuple[float, float]:
-    return archiver.day_window(day)
+def _window(day: str | None = None) -> tuple[float, float]:
+    return archiver.day_window(day or DAY)
 
 
 # -- windows / discovery -----------------------------------------------------
@@ -197,8 +211,8 @@ def test_skip_live_written_respects_prefix_boundary_and_line_segments(tmp_path):
     root = tmp_path / "root"
     conn = _make_state_db(root / "state.db")
     sessions = [
-        ("sess-short", "C:/work/p", None, "default", _epoch("2026-12-22"), _epoch("2026-12-22")),
-        ("sess-short-extension", "C:/work/p", None, "default", _epoch("2026-12-22"), _epoch("2026-12-22")),
+        ("sess-short", "C:/work/p", None, "default", _epoch(DAY), _epoch(DAY)),
+        ("sess-short-extension", "C:/work/p", None, "default", _epoch(DAY), _epoch(DAY)),
     ]
     conn.executemany(
         "INSERT INTO sessions (id, cwd, project_id, profile_name, last_activity_at, started_at)"
@@ -208,10 +222,10 @@ def test_skip_live_written_respects_prefix_boundary_and_line_segments(tmp_path):
     conn.executemany(
         "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?,?,?,?)",
         [
-            ("sess-short", "user", "TPOT 延迟上限是多少", _epoch("2026-12-22")),
-            ("sess-short-extension", "user", "TPOT 延迟上限是多少", _epoch("2026-12-22")),
-            ("sess-short-extension", "assistant", "30ms", _epoch("2026-12-22")),
-            ("sess-short-extension", "user", "30", _epoch("2026-12-23")),  # substring, not a line
+            ("sess-short", "user", "TPOT 延迟上限是多少", _epoch(DAY)),
+            ("sess-short-extension", "user", "TPOT 延迟上限是多少", _epoch(DAY)),
+            ("sess-short-extension", "assistant", "30ms", _epoch(DAY)),
+            ("sess-short-extension", "user", "30", _epoch(NEXT_DAY)),  # substring, not a line
         ],
     )
     conn.commit()
@@ -227,7 +241,7 @@ def test_skip_live_written_respects_prefix_boundary_and_line_segments(tmp_path):
             session_id="sess-short-extension",
             source="turn",
         )
-        since, until = archiver.day_window("2026-12-22")
+        since, until = archiver.day_window(DAY)
         report = archiver.archive(store, root, since=since, until=until)
         sess = {s["session_id"]: s for s in report["profiles"]["default"]["sessions"]}
         # sess-short must NOT be skipped just because sess-short-extension has the same text
@@ -364,7 +378,7 @@ def test_cli_main_writes_report(tmp_path, capsys):
     rc = archiver.main(
         [
             "--hermes-root", str(root),
-            "--date", "2026-12-22",
+            "--date", DAY,
             "--db", str(tmp_path / "ledger.db"),
             "--report", str(report_path),
         ]
@@ -515,7 +529,7 @@ def test_cli_lookback_mode_env_override_and_invalid_fallback(tmp_path, monkeypat
     assert _json.loads(capsys.readouterr().out)["window"]["lookback_hours"] == 6.0
 
     # --date still works and reports date mode
-    archiver.main(["--hermes-root", str(root), "--db", str(db), "--date", "2026-12-22", "--json"])
+    archiver.main(["--hermes-root", str(root), "--db", str(db), "--date", DAY, "--json"])
     out = _json.loads(capsys.readouterr().out)
     assert out["window"]["mode"] == "date" and "lookback_hours" not in out["window"]
 
@@ -547,11 +561,11 @@ def test_archived_project_tag_equals_sync_turn_tag(tmp_path):
     conn.execute(
         "INSERT INTO sessions (id, cwd, project_id, profile_name, last_activity_at, started_at)"
         " VALUES ('s-lora', ?, 'p_078a50f2', 'default', ?, ?)",
-        (ws, _epoch("2026-12-22"), _epoch("2026-12-22")),
+        (ws, _epoch(DAY), _epoch(DAY)),
     )
     conn.execute(
         "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-lora','user','cuda 训练配置',?)",
-        (_epoch("2026-12-22"),),
+        (_epoch(DAY),),
     )
     conn.commit()
     conn.close()
@@ -599,11 +613,11 @@ def test_unknown_project_id_without_cwd_falls_back_to_general(tmp_path):
     conn.execute(
         "INSERT INTO sessions (id, cwd, project_id, profile_name, last_activity_at, started_at)"
         " VALUES ('s-nocwd', NULL, 'p_abc123', 'default', ?, ?)",
-        (_epoch("2026-12-22"), _epoch("2026-12-22")),
+        (_epoch(DAY), _epoch(DAY)),
     )
     conn.execute(
         "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-nocwd','user','无 cwd 的会话',?)",
-        (_epoch("2026-12-22"),),
+        (_epoch(DAY),),
     )
     conn.commit()
     conn.close()
