@@ -30,7 +30,7 @@ DDL = (
     """
     CREATE TABLE IF NOT EXISTS recall_event (
       id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      ts             TEXT    NOT NULL,
+      ts             TEXT    NOT NULL,  -- search time (when prefetch searched)
       day            TEXT    NOT NULL,
       session_id     TEXT    NOT NULL,
       profile        TEXT,
@@ -56,7 +56,7 @@ DDL = (
       missed_json    TEXT    NOT NULL DEFAULT '[]',
       cold_start     INTEGER NOT NULL DEFAULT 0,
       origin         TEXT    NOT NULL DEFAULT 'live',
-      delivered_at   TEXT,
+      delivered_at   TEXT,              -- delivery time (NULL = not delivered/not observed)
       channel        TEXT    NOT NULL DEFAULT 'recall'
                      CHECK(channel IN ('recall','tool')),
       query_used_trim  TEXT    NOT NULL DEFAULT '',
@@ -66,8 +66,8 @@ DDL = (
       warm_ready       INTEGER NOT NULL DEFAULT 0,
       build_ms         REAL    NOT NULL DEFAULT 0,
       phase_json       TEXT    NOT NULL DEFAULT '',
-      injected         INTEGER,
-      injected_ids     TEXT
+      injected         INTEGER,  -- delivery segment: count of injected memories (NULL = not recorded/legacy, never 0)
+      injected_ids     TEXT      -- delivery segment: JSON array of injected memory ids
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rq_day  ON recall_event(day)",
@@ -124,6 +124,7 @@ DDL = (
       corpus_missing_terms TEXT NOT NULL DEFAULT '{}',
       cold_n         INTEGER NOT NULL DEFAULT 0,
       cold_max_ms    REAL    NOT NULL DEFAULT 0,
+      delivery_json  TEXT    NOT NULL DEFAULT '{}',
       rollup_at      TEXT NOT NULL,
       rollup_seq     INTEGER NOT NULL
     )
@@ -166,7 +167,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "long_query_low_cov", "repeat_query_n", "ref_rows", "ref_memories", "cache_n",
         "search_n", "max_dur_ms", "multiline_n", "multiline_zero_hit_n", "missing_occ_n",
         "template_missing_n", "ref_lexical_n", "ref_searched_n", "corpus_missing_terms",
-        "cold_n", "cold_max_ms", "rollup_at", "rollup_seq",
+        "cold_n", "cold_max_ms", "delivery_json", "rollup_at", "rollup_seq",
     ),
     "obs_memory_day": ("day", "memory_id", "injected_n", "ref_n", "last_tier"),
 }
@@ -194,6 +195,9 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "obs_daily": (
         ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),
         ("cold_max_ms", "cold_max_ms REAL NOT NULL DEFAULT 0"),
+        # issue #2: three-state delivery bucket per day; old rows read '{}'
+        # (unknown, counted as uncovered_events, never 0).
+        ("delivery_json", "delivery_json TEXT NOT NULL DEFAULT '{}'"),
     ),
 }
 
@@ -217,11 +221,11 @@ DAILY_COLS = (
     "repeat_query_n", "ref_rows", "ref_memories", "cache_n", "search_n", "max_dur_ms",
     "multiline_n", "multiline_zero_hit_n", "missing_occ_n", "template_missing_n",
     "ref_lexical_n", "ref_searched_n", "corpus_missing_terms", "cold_n", "cold_max_ms",
-    "rollup_at",
+    "delivery_json", "rollup_at",
 )
 DAILY_JSON_COLS = (
     "count_hist", "coverage_hist", "dur_hist", "search_dur_hist", "tier_funnel",
-    "drop_reason", "missing_terms", "top_queries", "corpus_missing_terms",
+    "drop_reason", "missing_terms", "top_queries", "corpus_missing_terms", "delivery_json",
 )
 
 _REF_SQL = (
