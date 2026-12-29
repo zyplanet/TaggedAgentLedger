@@ -17,7 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -56,6 +56,10 @@ def _hermes_python() -> str | None:
     return cand if probe.returncode == 0 else None
 
 
+# yesterday UTC: archive() trims raw_turns older than 7 days after writing
+ARCHIVE_DAY = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 def _epoch(day: str, hour: int = 12) -> float:
     y, m, d = (int(x) for x in day.split("-"))
     return datetime(y, m, d, hour, tzinfo=UTC).timestamp()
@@ -80,11 +84,11 @@ def _fixture_root(tmp: Path) -> Path:
         conn.execute(
             "INSERT INTO sessions VALUES (?,?,?,?,?,?)",
             (session, "C:/work/cron-proj", None, "dev" if "dev" in rel else "default",
-             _epoch("2026-12-22"), _epoch("2026-12-22")),
+             _epoch(ARCHIVE_DAY), _epoch(ARCHIVE_DAY)),
         )
         conn.executemany(
             "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?,?,?,?)",
-            [(session, "user", text, _epoch("2026-12-22")) for text in msgs],
+            [(session, "user", text, _epoch(ARCHIVE_DAY)) for text in msgs],
         )
         conn.commit()
         conn.close()
@@ -151,7 +155,7 @@ def test_archive_script_runs_standalone_and_is_idempotent(tmp_path, request):
     env = {
         **os.environ,
         "LEDGER_ARCHIVE_ROOT": str(root),
-        "LEDGER_ARCHIVE_DATE": "2026-12-22",
+        "LEDGER_ARCHIVE_DATE": ARCHIVE_DAY,
         "LEDGER_ARCHIVE_REPORT_DIR": str(report_dir),
         "HERMES_MEMORY_DB": str(db),
     }
@@ -163,7 +167,7 @@ def test_archive_script_runs_standalone_and_is_idempotent(tmp_path, request):
     assert first.returncode == 0, first.stderr
     assert "reconciled=True" in first.stdout
     assert "inserted=3" in first.stdout
-    report_file = report_dir / "archive-2026-12-22.md"
+    report_file = report_dir / f"archive-{ARCHIVE_DAY}.md"
     assert report_file.is_file()
     md = report_file.read_text(encoding="utf-8")
     assert "Per-session reconciliation" in md and "sess-cro" in md

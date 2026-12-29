@@ -6,7 +6,7 @@ Acceptance points follow issues/batch5_archiver_oversize.md §3.
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,11 @@ import pytest
 from adapter import archiver
 from core.store import MAX_CONTENT_CHARS, LedgerStore
 
-TS = datetime(2026, 12, 22, 12, tzinfo=UTC).timestamp()
+_TS_DT = (datetime.now(UTC) - timedelta(days=1)).replace(
+    hour=12, minute=0, second=0, microsecond=0
+)
+TS = _TS_DT.timestamp()  # yesterday noon: inside the 7-day retention window
+TS_DAY = _TS_DT.strftime("%Y-%m-%d")
 
 
 def _state_db(path: Path, contents: list[tuple[str, str]]) -> None:
@@ -46,7 +50,7 @@ def _rows(store: LedgerStore) -> list[dict]:
 
 
 def _archive(store: LedgerStore, root: Path, *, dry_run: bool = False) -> dict:
-    since, until = archiver.day_window("2026-12-22")
+    since, until = archiver.day_window(TS_DAY)
     return archiver.archive(store, root, since=since, until=until, dry_run=dry_run)
 
 
@@ -153,7 +157,7 @@ def test_oversize_cli_exit_zero_and_marker(tmp_path, capsys):
     root = tmp_path / "root"
     _state_db(root / "state.db", [("s1", "正常一"), ("s1", big), ("s1", "正常三")])
     db = tmp_path / "ledger.db"
-    rc = archiver.main(["--hermes-root", str(root), "--date", "2026-12-22", "--db", str(db), "--json"])
+    rc = archiver.main(["--hermes-root", str(root), "--date", TS_DAY, "--db", str(db), "--json"])
     assert rc == 0
     out = capsys.readouterr().out
     import json
