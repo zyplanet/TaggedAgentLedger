@@ -17,6 +17,14 @@ from core import lifecycle, retrieval
 from core.store import LedgerStore
 
 
+ARCHIVE_DAY = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _archive_ts(hour: int = 12) -> float:
+    y, m, d = (int(x) for x in ARCHIVE_DAY.split("-"))
+    return datetime(y, m, d, hour, tzinfo=UTC).timestamp()
+
+
 @pytest.fixture
 def store(tmp_path):
     s = LedgerStore(tmp_path / "ledger.db", force_branch="bigram")
@@ -208,7 +216,7 @@ def _state_db(path: Path, rows: list[tuple[str, str | None, float | None]]) -> N
         "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,"
         " content TEXT, timestamp REAL, _compressed_summary TEXT, active INTEGER);"
     )
-    ts = datetime(2026, 12, 22, 12, tzinfo=UTC).timestamp()
+    ts = _archive_ts()
     conn.execute("INSERT INTO sessions VALUES ('s1', 'C:/work/p', NULL, 'default', ?, ?)", (ts, ts))
     for sid, content, stamp in rows:
         conn.execute(
@@ -234,7 +242,7 @@ def test_archiver_stops_at_failed_message_and_keeps_watermark_back(tmp_path, mon
 
     monkeypatch.setattr(store, "add", fail_second)
     try:
-        since, until = archiver.day_window("2026-12-22")
+        since, until = archiver.day_window(ARCHIVE_DAY)
         rep = archiver.archive(store, root, since=since, until=until)
         s = rep["profiles"]["default"]["sessions"][0]
         assert s["skipped_error"] == 1 and s["inserted"] == 1
@@ -266,7 +274,7 @@ def test_archiver_error_entry_carries_every_key(tmp_path, monkeypatch):
 
     monkeypatch.setattr(archiver, "_archive_session", boom)
     try:
-        since, until = archiver.day_window("2026-12-22")
+        since, until = archiver.day_window(ARCHIVE_DAY)
         rep = archiver.archive(store, root, since=since, until=until)
         entry = rep["profiles"]["default"]["sessions"][0]
         assert entry["error"].startswith("RuntimeError")
@@ -290,7 +298,7 @@ def test_archiver_concurrent_runs_do_not_duplicate(tmp_path):
         return orig(self, *a, **k)
 
     LedgerStore.watermark = slow  # type: ignore[assignment]
-    since, until = archiver.day_window("2026-12-22")
+    since, until = archiver.day_window(ARCHIVE_DAY)
     errs: list[BaseException] = []
 
     def run():

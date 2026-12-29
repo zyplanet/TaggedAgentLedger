@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,14 @@ from adapter import archiver
 from adapter.provider import LedgerProvider
 from adapter.topics import resolve_project
 from core.store import LedgerStore
+
+
+ARCHIVE_DAY = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _archive_ts(hour: int = 12) -> float:
+    y, m, d = (int(x) for x in ARCHIVE_DAY.split("-"))
+    return datetime(y, m, d, hour, tzinfo=UTC).timestamp()
 
 PROJECTS_DDL = """
 CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -190,7 +198,7 @@ def _state_db(path: Path, sessions) -> None:
         " role TEXT, content TEXT, timestamp REAL,"
         " _compressed_summary INTEGER DEFAULT 0, active INTEGER DEFAULT 1);"
     )
-    ts = datetime(2026, 12, 22, 12, tzinfo=UTC).timestamp()
+    ts = _archive_ts()
     for sid, cwd, pid, text in sessions:
         conn.execute("INSERT INTO sessions VALUES (?,?,?, 'dev', ?, ?)", (sid, cwd, pid, ts, ts))
         conn.execute(
@@ -212,7 +220,7 @@ def test_archiver_and_live_agree_via_projects_db(root, tmp_path, monkeypatch):
     )
     store = LedgerStore(tmp_path / "ledger.db", force_branch="bigram")
     try:
-        since = datetime(2026, 12, 22, tzinfo=UTC).timestamp()
+        since = _archive_ts(hour=0)
         until = since + 86400
         report = archiver.archive(store, root, since=since, until=until)
         assert report["reconciled"] is True

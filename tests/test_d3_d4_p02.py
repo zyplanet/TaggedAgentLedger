@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,14 @@ import pytest
 from adapter import archiver
 from adapter.provider import LedgerProvider
 from core.store import LedgerStore
+
+
+ARCHIVE_DAY = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _archive_ts(hour: int = 12) -> float:
+    y, m, d = (int(x) for x in ARCHIVE_DAY.split("-"))
+    return datetime(y, m, d, hour, tzinfo=UTC).timestamp()
 
 
 def _provider(tmp_path, monkeypatch):
@@ -63,7 +71,7 @@ def test_archiver_active_pushdown_null_counts_as_active(tmp_path):
         " role TEXT, content TEXT, timestamp REAL,"
         " _compressed_summary INTEGER DEFAULT 0, active INTEGER);"
     )
-    ts = datetime(2026, 12, 22, 12, tzinfo=UTC).timestamp()
+    ts = _archive_ts()
     conn.execute("INSERT INTO sessions VALUES ('s1','C:/work/p',NULL,'default',?,?)", (ts, ts))
     conn.executemany(
         "INSERT INTO messages (session_id, role, content, timestamp, _compressed_summary, active)"
@@ -80,7 +88,7 @@ def test_archiver_active_pushdown_null_counts_as_active(tmp_path):
 
     store = LedgerStore(tmp_path / "ledger.db", force_branch="bigram")
     try:
-        since, until = archiver.day_window("2026-12-22")
+        since, until = archiver.day_window(ARCHIVE_DAY)
         report = archiver.archive(store, root, since=since, until=until)
         s = report["profiles"]["default"]["sessions"][0]
         assert s["candidates"] == 4
