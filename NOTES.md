@@ -58,6 +58,20 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
 
 **生命周期与硬约束**：原始事件保留 **14 天**，sidecar 硬上限 **20MB**（超出时从最旧日整日删 raw，**今天永不删**；仍超则 VACUUM 并在 `obs_meta.cap_overflow` 标记）；`obs_daily`/`obs_memory_day` 保留 180 天；rollup 只收 `origin='live'`（回放数据永不固化进日汇总）；维护跑在现有 3 小时归档 cron 里，每天一个短事务。
 
+### 2.6 tags：`role` 只属于 `raw_turn`
+
+- `role`（`role:user` / `role:assistant`）的语义是「这句话是谁说的」，**只对 `kind='raw_turn'` 行有意义**；
+  非对话行（`fact` / `preference` / `procedure` / `entity` / `decision` 等）不携带 `role:*` tag。
+- 迁移教训：一次历史迁移把旧的 `role` 列搬进 tags 时沿用了列默认值 `user`，把「调用方没说」固化成了一次
+  未声明。**迁移类改动必须按 `source` 推导语义，不得沿用列默认值**。
+- 写入侧已正确：`on_memory_write`（add/replace，`source=memory_mirror`）与 `memory_add`（`source=tool`）不写
+  `role:` tag。历史脏行用 `tools/clean_role_tags.py` 按语义谓词清洗
+  （`kind != 'raw_turn' AND (' ' || tags || ' ') LIKE '% role:user %'`，不分存活/死行、不按 scope/source 过滤）；
+  因为 `supersede` 把 tags 合并为并集（继承且不回填），残留的脏行会一代代续播，**清洗必须一次覆盖全部存活
+  脏行**。脚本不碰 `graveyard`（已删除历史不参与继承与召回，保留策略 = 保留原样、不追溯清洗）。
+- 清洗只改 `memories.tags`（移除精确等于 `role:user` 的 token、其余顺序不变），默认 dry-run、`--apply` 单事务、
+  幂等可重跑；`role:user` 是唯一被清的历史语义值，不写 `role:agent`、不动 `raw_turn` 行。
+
 ---
 
 ## 3. 目录结构

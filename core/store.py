@@ -2719,6 +2719,7 @@ class LedgerStore:
                     version=mem.version,
                     coverage=coverage,
                     missing_terms=missing,
+                    source=str(mem.source or ""),
                 )
             )
         # Stable tie-break contract: (-score, memory id) over the whole scored

@@ -1099,7 +1099,11 @@ class LedgerProvider(MemoryProvider):
             ev.content, query,
             branch=getattr(self._store, "branch", None) if self._store is not None else None,
         )
-        return f"- [{tier}] ({ev.kind}) {self._author_label(ev, tier)}{text}"
+        # #5: only mirrored agent notes carry the marker; it sits after the
+        # author label and before the text. turn/archive/tool rows stay
+        # byte-identical to the pre-#5 rendering.
+        note = "[agent-note] " if (ev.source or "") == "memory_mirror" else ""
+        return f"- [{tier}] ({ev.kind}) {self._author_label(ev, tier)}{note}{text}"
 
     def _assemble(
         self,
@@ -1896,6 +1900,9 @@ def _evidence_json(ev: Evidence) -> dict[str, Any]:
         "text": ev.content,
         "coverage": ev.coverage,
         "missing_terms": list(ev.missing_terms),
+        # #5: appended at the end so existing key order stays stable; same
+        # whitelist as memories.source (inproc + service tool.call share this).
+        "source": ev.source or "",
     }
 
 
