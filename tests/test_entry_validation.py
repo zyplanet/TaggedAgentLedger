@@ -89,6 +89,9 @@ def test_tiered_search_phase_clean_and_external_write(store, db_path):
         other.close()
     ext = store.tiered_search(q, session_id="s1", project="p1", profile="dev")
     assert ext.phase["dirty"] == "external"
+    # in-process store `other` already published the new state on the shared
+    # entry; this store re-checks SQLite (dv changed) and adopts it with the
+    # publisher's label (overlay -> incremental)
     assert ext.phase["sync"] == "incremental"
     assert ext.build_ms > 0
 

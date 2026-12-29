@@ -121,6 +121,27 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
   rolled 天时精确字段为 `None`、`exact_basis="none"`、`exact_note="rolled_days_in_window"`（不拿旧桶伪造精确值）。
   rollup 不算分位（只累加直方图）。`render_health` 末尾固定输出 `quantile_method` 脚注行。
 
+### 2.8 obs 热 store 外部写检测（issue #1 主张四）
+
+- **缺陷**：`_sync_index` 的 adopt 分支（`st.index is not None and not _store_dirty`）原来看不到 `dv != _dv_seen`，
+  直接把本进程 `entry.current` 当新状态采纳并把 `_dv_seen = dv` 抹平 → 热 store 在跨进程写（cron archiver /
+  service / 另一个 Hermes 进程）之后**永远看不到新行**，直到重启。修复：adopt 分支条件加 `and dv == self._dv_seen`；
+  `dv` 变了就走既有 `_publish_from_meta(reason="external")` 路径（>128 行走 overlay、≤128 行 / branch_switch 走
+  `_full_state_from_db`）。不引入 watermark/新表/新列，不改 `_classify`/overlay 机制/锁顺序。
+- **无变化也是 clean**：`_classify` 无 added/removed/changed（只写 `injection_ledger`/watermark/`tokens` 等不改
+  meta 快照的列）时 `_publish_from_meta` 不发布新 state，`_sync_index` 按 `entry.epoch` 未变标 `sync=clean dirty=none`
+  （不产生新 overlay 层）。
+- **标签语义（冻结）**：
+  - `sync=full dirty=external build_ms≈0`（0.001–0.05ms）= adopt 了同进程另一 store 已发布的 state（不是重建）；
+  - 外部行变化后的正路标签：>128 行 → `sync=incremental dirty=external build_ms>0`（overlay / 含删除走
+    `removed_ids` shadow）；≤128 行或 branch_switch → `sync=full dirty=external`（`_full_state_from_db` 重建，
+    kind 一律 `full`）；无 meta 变化 → `sync=clean dirty=none`。
+  - 「为什么没走增量」看 `phase_json.sync/dirty` 与行数阈值（`SMALL_STATE_REBUILD_ROWS=128`），不新增
+    `rebuild_reason` 字段/列。
+- **已知可接受代价（不优化）**：外部进程写完、同进程 A 先同步发布新 state 后，同进程 B 的 `dv` 也已变化，
+  B 会再从 meta 同步一次（与 A 的发布重叠但幂等，cost ≈ meta 扫描 + 少量 overlay 行，量级 ms，不是全量重建）。
+- 验收只认探针：热 store 跨进程 add/update/delete → 新行可见且标签如上（现网 38 列窗口内无正样本，仅作无回归辅助行）。
+
 ---
 
 ## 3. 目录结构

@@ -743,14 +743,27 @@ class LedgerStore:
             return entry.current
         info = self._classify(new_order, new_meta, old.snapshot or {}, old.row_order)
         added, removed, changed = info["added"], info["removed"], info["changed"]
+        if not added and not removed and not changed and not force_full:
+            # Snapshot unchanged (ledger/watermark/tokens-only writes from
+            # another connection): nothing to publish, keep the current state.
+            # The caller labels this sync "clean" (issue #1 claim 4 §2.2.3).
+            return old
         small = len(new_order) <= self.SMALL_STATE_REBUILD_ROWS
         if force_full or info["branch_switch"] or small:
             rows_map, tokens, base, index = self._full_state_from_db(new_order, new_meta)
+            # Issue #1 §2.2.2: an EXTERNAL write that takes the full-rebuild
+            # path (<=128 rows / branch switch) is labelled a full publish
+            # (sync=full dirty=external). Local small-store writes keep the
+            # historical label so pending-sync semantics (_plan_sync, local
+            # mark_dirty -> "incremental") and their tests stay unchanged.
+            if reason == "external":
+                kind = "full"
+            else:
+                kind = "incremental" if (added or changed) and not removed else "full"
             return self._publish_locked(
                 rows=rows_map, tokens=tokens, snapshot=new_meta, row_order=new_order,
                 index=index, base=base, layers=(), overlay_ids=set(),
-                removed_ids=set(), scopes={}, scope_order=(), kind="incremental"
-                if (added or changed) and not removed else "full",
+                removed_ids=set(), scopes={}, scope_order=(), kind=kind,
             )
 
         # ---- overlay path: base stays immutable; delta goes to overlay -------
@@ -1671,8 +1684,18 @@ class LedgerStore:
                 return ms
             return 0.0
         t0 = time.perf_counter()
-        if st is not None and st.index is not None and not self._store_dirty:
-            # another store in this process already published a newer state
+        if (
+            st is not None
+            and st.index is not None
+            and not self._store_dirty
+            and dv == self._dv_seen
+        ):
+            # Another store in this process already published a newer state AND
+            # this connection saw no external commit since the last sync.
+            # Without the ``dv == self._dv_seen`` guard a warm store silently
+            # adopted a stale published state after an out-of-process write
+            # (cron archiver / service / another Hermes process) and the new
+            # rows stayed invisible until restart (issue #1 claim 4).
             self._last_sync_kind = (
                 "incremental" if st.kind in ("incremental", "overlay") else "full"
             )
@@ -1695,12 +1718,24 @@ class LedgerStore:
             meta_rows = self._meta_rows()
         if lock_held:
             was_local = self._store_dirty
+            epoch_before = entry.epoch
+            prev_synced = self._synced_epoch
             self._publish_from_meta(meta_rows, dv, reason="local" if was_local else "external")
             self._store_dirty = False
-            self._last_dirty_kind = "local" if was_local else "external"
-            self._last_sync_kind = (
-                "incremental" if entry.last_publish_kind in ("incremental", "overlay") else "full"
-            )
+            st_now = entry.current
+            if entry.epoch == epoch_before and (st_now is None or st_now.epoch == prev_synced):
+                # no meta change (ledger/watermark/tokens-only external write):
+                # nothing published and no newer shared state -> clean
+                self._last_dirty_kind = "none"
+                self._last_sync_kind = "clean"
+            else:
+                writer = getattr(st_now, "last_writer", None)
+                self._last_dirty_kind = (
+                    "local" if (was_local or writer == self._writer_token) else "external"
+                )
+                self._last_sync_kind = (
+                    "incremental" if entry.last_publish_kind in ("incremental", "overlay") else "full"
+                )
             self._pending_sync_kind = None
             self._pending_dirty_kind = None
             self._synced_epoch = entry.epoch
@@ -1708,12 +1743,22 @@ class LedgerStore:
         else:
             with entry.build_lock:
                 was_local = self._store_dirty
+                epoch_before = entry.epoch
+                prev_synced = self._synced_epoch
                 self._publish_from_meta(meta_rows, dv, reason="local" if was_local else "external")
                 self._store_dirty = False
-                self._last_dirty_kind = "local" if was_local else "external"
-                self._last_sync_kind = (
-                    "incremental" if entry.last_publish_kind in ("incremental", "overlay") else "full"
-                )
+                st_now = entry.current
+                if entry.epoch == epoch_before and (st_now is None or st_now.epoch == prev_synced):
+                    self._last_dirty_kind = "none"
+                    self._last_sync_kind = "clean"
+                else:
+                    writer = getattr(st_now, "last_writer", None)
+                    self._last_dirty_kind = (
+                        "local" if (was_local or writer == self._writer_token) else "external"
+                    )
+                    self._last_sync_kind = (
+                        "incremental" if entry.last_publish_kind in ("incremental", "overlay") else "full"
+                    )
                 self._pending_sync_kind = None
                 self._pending_dirty_kind = None
                 self._synced_epoch = entry.epoch
