@@ -242,7 +242,7 @@ C 表需要 6,976 行冻结副本（`B3_SOURCE_DB`，默认 `_references/asof-69
 
 ## 观测与调优
 
-每次 `prefetch` 往 `ledger_obs.db` 写一行 `recall_event`：清洗后实际送检的 query、四层漏斗、注入条目、缺词与全库缺词、`deadline_hit` / `warm_ready` / `build_ms` / `phase_json` 等。投递按 `delivered_at` / `injected` 记三态（`undelivered` / `injected_missing` / `recorded`，NULL 明细永不当 0），`health` 只在窗口内没有 rolled 天时给出按 `k=q*(n-1)` 线性插值的 `p50_exact` / `p95_exact`（直方图字段仍是 `_est` 桶估计），`join-claims` 默认按 `delivered_at`（±120 s）把事件的期望注入 id 与 claim 台账对齐。观测路径全部 fail-open，出错只记 `suppressed_writes`，绝不影响召回。
+每次 `prefetch` 往 `ledger_obs.db` 写一行 `recall_event`：清洗后实际送检的 query、四层漏斗、注入条目、缺词与全库缺词、`deadline_hit` / `warm_ready` / `build_ms` / `phase_json` 等。投递按 `delivered_at` / `injected` 记三态（`undelivered` / `injected_missing` / `recorded`，NULL 明细永不当 0），`health` 只在窗口内没有 rolled 天时给出按 `k=q*(n-1)` 线性插值的 `p50_exact` / `p95_exact`（排除 `cold_start` 与模板短路，直方图字段仍是 `_est` 桶估计），`join-claims` 默认按 `delivered_at`（±120 s）把事件的期望注入 id 与 claim 台账对齐。观测路径全部 fail-open，出错只记 `suppressed_writes`，绝不影响召回。
 
 ```bash
 # 在 <HERMES_HOME>/plugins/ledger 或源码仓库根目录下执行
@@ -275,6 +275,7 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 | `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` 工具的宽松截止（ms） |
 | `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤开关 |
 | `LEDGER_ZH_STOPWORDS` | `1` | 中文 query 闭类虚词过滤开关（只动查询侧，非法值回退默认并写 `config_warning`） |
+| `LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES` | 空 | 额外模板头部前缀白名单（`;` 或换行分隔、4–64 字符、最多 16 条；内置五族已默认生效：`[discussion:`、`[internal notification`、`[important: background process `、`[async delegation batch complete`、`@url:`；非法条目跳过并写入 `config_warning`） |
 | `HERMES_MEMORY_OBS` | `1` | 观测总开关（`0` = 不建库、不读配置外文件） |
 | `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | 观测 sidecar 路径 |
 | `HERMES_MEMORY_OBS_CAP_BYTES` | `20MB` | sidecar 容量硬上限 |

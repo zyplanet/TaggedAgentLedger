@@ -117,7 +117,8 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
 - `hist_percentile` 保留不动，但只是**桶估计**（`target=max(1, q*total)` 桶内线性；`HISTS['dur']` 17 桶
   `0-1,1-2,2-5,…,60000-120000,>120000ms`，末桶开区间取下沿），字段一律带 `_est`，**不得叫分位**。
 - `health.quantile_method = "linear(k=q*(n-1))"`；`latency_ms` 增 `p50_exact/p95_exact/exact_n/exact_basis/exact_note`
-  （`search_ms` 增 `p50_exact/p95_exact`）：精确总体 = 窗口内 origin 过滤后、`cold_start==0` 的 raw 行；窗口含任何
+  （`search_ms` 增 `p50_exact/p95_exact`）：精确总体 = 窗口内 origin 过滤后、`cold_start==0` **且
+  `matched_prefix==''`**（排除模板短路，issue #1）的 raw 行；窗口含任何
   rolled 天时精确字段为 `None`、`exact_basis="none"`、`exact_note="rolled_days_in_window"`（不拿旧桶伪造精确值）。
   rollup 不算分位（只累加直方图）。`render_health` 末尾固定输出 `quantile_method` 脚注行。
 
@@ -141,6 +142,33 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
 - **已知可接受代价（不优化）**：外部进程写完、同进程 A 先同步发布新 state 后，同进程 B 的 `dv` 也已变化，
   B 会再从 meta 同步一次（与 A 的发布重叠但幂等，cost ≈ meta 扫描 + 少量 overlay 行，量级 ms，不是全量重建）。
 - 验收只认探针：热 store 跨进程 add/update/delete → 新行可见且标签如上（现网 38 列窗口内无正样本，仅作无回归辅助行）。
+
+**模板/通知类 query 头部短路（issue #1 主张一，2026-12-29）**：
+
+- 白名单五族（字节级、只在 index 0 匹配，不 strip/casefold/正则、不泛化 `[xxx:`）：
+  `[discussion:`、`[internal notification`、`[important:`（**复合**：其后可选一个空格再要求
+  `background process ` 机器头，`[important: 用户正文]`/`[member-quoted important: …]` 不命中）、
+  `[async delegation batch complete`、`@url:`；`[async delegation complete — deleg_…]` 不命中（不擅自加第六前缀）。
+  运维扩展：`LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES`（`;`/换行分隔、4–64 字符、无控制字符、不得只含 `[`/空白、
+  去重保留首个、≤16 条；非法条目跳过并写 `config_warning`，文案
+  `invalid LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES entry {e!r}; ignored`）。实现：`core/query_clean.py`
+  `match_template_prefix()` / `parse_template_prefixes()`（纯函数，不读 env）。
+- 接线：`queue_prefetch` / `prefetch` 在 `clean_prefetch_query` **之前**判定；命中即不碰 store（不取/清 cache、
+  不 claim、不触索引/预热），`prefetch` 写一条 recall_event（**不调 `skip_prefetch`**）后返回 `""`；`queue_prefetch`
+  命中直接返回并清掉该 session 的缓存。命中计数由 obs 记录（`matched_prefix` + daily `shortcircuit_n`/`shortcircuit_prefix`）。
+- 事件形态（`build_event(..., matched_prefix=...)` 冻结）：`outcome='empty'`（**不改 CHECK**，身份 = `matched_prefix != ''`，
+  派生谓词 `effective_empty = outcome=='empty' AND matched_prefix==''`）、`count/candidates/skipped_ledger/query_terms=0`
+  （跳过 `_query_terms`，不触分词器）、`warm_ready=1`、`deadline_hit=0`、`cold_start=0`、`build_ms=0`、`search_ms=0`、
+  `search_source='search'`、`query_used_trim/len/flags=''/0/''`、`phase={}`、`tiers=[]`、`items=[]`、`coverage=None`、
+  `duration_ms` = 实测耗时。新列 `recall_event.matched_prefix TEXT NOT NULL DEFAULT ''`（additive，schema_version 仍 1，
+  旧行 `''`）。
+- 统计口径：sc 进 `events`、字面 `ok_n/empty_n/error_n`、`delivery` 三态与 `shortcircuit_n/shortcircuit_prefix`
+  （`obs_daily` additive 两列，旧行 0/`'{}'`），**不进** `zero_hit_n`、`dedup_empty_n`、count/coverage/dur/search_dur 直方图、
+  `max_dur_ms`、`cold_n`、`search_n/cache_n`、`repeat_query_n`、`multiline_n/multiline_zero_hit_n`、
+  `missing_terms/template_missing_n`、`top_queries`、`long_query_low_cov`，也不进 #2 的 `p50_exact/p95_exact/exact_n`
+  与 `bad_queries`/`advice` 的 raw-detail 统计（R2/R3/R4 样本/R7/Q3 分桶）。`health` 输出
+  `shortcircuit={"n","rate","prefixes"}` 与 `empty_n_effective = empty_n - shortcircuit_n`；`zero_hit_rate` 分母仍
+  `events`（含 sc）、分子已排除 sc。`render_health` `events` 行显示 `effective_empty=`，并新增 `shortcircuit` 行。
 
 ---
 

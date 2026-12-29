@@ -175,6 +175,10 @@ def _new_agg() -> dict[str, Any]:
         # events on rolled days whose obs_daily row predates delivery_json
         # ('{}' = unknown): counted here, never folded into the buckets.
         "delivery_uncovered": 0,
+        # issue #1: template short-circuit counter + per-prefix map; sc rows
+        # are excluded from every quality/latency counter below.
+        "shortcircuit_n": 0,
+        "shortcircuit_prefix": Counter(),
     }
 
 
@@ -248,6 +252,17 @@ def _add_daily(agg: dict[str, Any], row: dict[str, Any]) -> None:
             dst[k] += int(dj.get(k) or 0)
     else:
         agg["delivery_uncovered"] += n
+    # issue #1: short-circuit counters from the rolled row (old rows read 0/'{}')
+    agg["shortcircuit_n"] += int(row.get("shortcircuit_n") or 0)
+    sp = row.get("shortcircuit_prefix")
+    if isinstance(sp, str):
+        try:
+            sp = json.loads(sp) if sp else {}
+        except ValueError:
+            sp = {}
+    if isinstance(sp, dict):
+        for k, v in sp.items():
+            agg["shortcircuit_prefix"][str(k)] += int(v or 0)
 
 
 def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, str]]) -> None:
@@ -258,14 +273,6 @@ def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, s
         agg["empty_n"] += 1
     else:
         agg["error_n"] += 1
-    if e.outcome != "error" and e.count == 0 and e.candidates == 0:
-        agg["zero_hit_n"] += 1
-    if e.outcome != "error" and e.count == 0 and e.candidates > 0:
-        agg["dedup_empty_n"] += 1
-    if e.count > 0:
-        agg["hit_n"] += 1
-    agg["injected_n"] += int(e.count)
-    agg["candidates_n"] += int(e.candidates)
     # issue #2: three-state delivery accounting (delivered_at / injected).
     dstate = model.delivery_state(e)
     dl = agg["delivery"]
@@ -281,6 +288,23 @@ def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, s
         dl["missing"] += 1
     else:
         dl["undelivered"] += 1
+    if e.matched_prefix:
+        # issue #1 §3.5: short-circuit rows count in events / literal outcome /
+        # delivery buckets and their own counters only; never in quality or
+        # latency statistics (zero_hit, dedup_empty, hit_n, injected_n,
+        # histograms, max, cold, search_source, repeat, multiline, missing
+        # terms, top_queries, R3).
+        agg["shortcircuit_n"] += 1
+        agg["shortcircuit_prefix"][str(e.matched_prefix)] += 1
+        return
+    if e.outcome != "error" and e.count == 0 and e.candidates == 0:
+        agg["zero_hit_n"] += 1
+    if e.outcome != "error" and e.count == 0 and e.candidates > 0:
+        agg["dedup_empty_n"] += 1
+    if e.count > 0:
+        agg["hit_n"] += 1
+    agg["injected_n"] += int(e.count)
+    agg["candidates_n"] += int(e.candidates)
     model.hist_add(agg["count_hist"], e.count, "count")
     if e.count > 0 and e.coverage_min is not None:
         model.hist_add(agg["coverage_hist"], e.coverage_min, "coverage")
@@ -410,6 +434,9 @@ def collect(
     # detail rows for traces / buckets: raw rows in the window for the origins asked
     detail_events = store.raw_events_between(first, last, origins=origin_list)
     detail_refs = store.raw_refs_between(first, last, origins=origin_list)
+    # issue #1: search-quality baselines (R2/R3/R7/Q3 buckets, exact quantiles)
+    # exclude template short-circuits (matched_prefix != "").
+    search_events = [e for e in detail_events if not e.matched_prefix]
 
     memory_day: dict[str, dict[str, Any]] = {}
     if live_only:
@@ -450,6 +477,7 @@ def collect(
         "daily": daily_rows,
         "agg": agg,
         "events": detail_events,
+        "search_events": search_events,
         "refs": detail_refs,
         "memory_day": memory_day,
         "raw_day_count": len(raw_basis_days),
@@ -578,6 +606,7 @@ def _is_multiline(event: model.RecallEvent) -> bool:
 
 def _r3_split(events: Sequence[model.RecallEvent]) -> dict[str, Any]:
     """R3 v2.3 buckets over raw detail events (classification lives in model.r3_bucket)."""
+    events = [e for e in events if not e.matched_prefix]  # issue #1: sc excluded
     pool = low = cleaned = legacy = 0
     flags_dist: Counter[str] = Counter()
     for e in events:
@@ -727,7 +756,7 @@ def advice(
     _r8: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     data = _data if _data is not None else collect(store, window, now=now, origins=origins)
-    m = _summary_metrics(data["agg"], data["events"])
+    m = _summary_metrics(data["agg"], data["search_events"])
     T = model.THRESHOLDS
     n = m["events"]
     out: dict[str, Any] = {
@@ -817,7 +846,7 @@ def advice(
             {"query_hash": e.query_hash, "query_len": e.query_len, "ts": e.ts,
              "count": e.count, "candidates": e.candidates}
             for e in sorted(
-                (e for e in data["events"] if model.r3_bucket(e) == "eligible"),
+                (e for e in data["search_events"] if model.r3_bucket(e) == "eligible"),
                 key=lambda e: (-e.query_len, e.ts),
             )[:3]
         ]
@@ -835,7 +864,7 @@ def advice(
 
     # R4 repeat query
     if m["repeat_query_rate"] >= T["r4_repeat_query_rate"]:
-        rep = _repeat_split(data["events"])
+        rep = _repeat_split(data["search_events"])
         add("R4", "repeat_query_rate", {"rate": m["repeat_query_rate"], "n": m["repeat_query_n"],
                                         "zero_hit": rep["zero_hit"], "hit_rate": rep["hit_rate"]},
             T["r4_repeat_query_rate"],
@@ -1009,7 +1038,20 @@ def health(
     origins: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     data = collect(store, window, now=now, origins=origins)
-    m = _summary_metrics(data["agg"], data["events"], data["memory_day"])
+    m = _summary_metrics(data["agg"], data["search_events"], data["memory_day"])
+    # -- issue #1: template short-circuit block ---------------------------------
+    sc_counter = data["agg"]["shortcircuit_prefix"]
+    sc_top = dict(sorted(sc_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:16])
+    sc_other = sum(v for k, v in sc_counter.items() if k not in sc_top)
+    if sc_other:
+        sc_top["_other"] = sc_other
+    sc_n = int(data["agg"]["shortcircuit_n"])
+    shortcircuit = {
+        "n": sc_n,
+        "rate": _rate(sc_n, m["events"]),
+        "prefixes": sc_top,
+    }
+    empty_n_effective = int(m["empty_n"]) - sc_n
     # -- issue #2: delivery block (three states, never NULL-as-0) ------------
     dl = data["agg"]["delivery"]
     recorded_n = int(dl["recorded"])
@@ -1033,7 +1075,9 @@ def health(
         exact_basis = "none"
         exact_note = "rolled_days_in_window"
     else:
-        pop = [e for e in data["events"] if not e.cold_start]
+        # issue #2 exact population; issue #1: template short-circuits are
+        # excluded as well (cold starts and matched_prefix != "").
+        pop = [e for e in data["events"] if not e.cold_start and not e.matched_prefix]
         durs = [float(e.duration_ms) for e in pop]
         srs = [float(e.search_ms) for e in pop]
         p50_exact = _round(model.linear_quantile(durs, 0.50), 3)
@@ -1070,6 +1114,8 @@ def health(
         "events": m["events"],
         "ok_n": m["ok_n"],
         "empty_n": m["empty_n"],
+        "empty_n_effective": empty_n_effective,
+        "shortcircuit": shortcircuit,
         "error_n": m["error_n"],
         "error_rate": m["error_rate"],
         "hit_rate": m["hit_rate"],
@@ -1444,7 +1490,7 @@ def bad_queries(
     origins: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     data = collect(store, window, now=now, origins=origins)
-    events = [e for e in data["events"] if not session or e.session_id == session]
+    events = [e for e in data["search_events"] if not session or e.session_id == session]
     T = model.THRESHOLDS
 
     def dim(name: str, buckets: list[tuple[str, list[model.RecallEvent]]]) -> list[dict[str, Any]]:
@@ -1531,7 +1577,7 @@ def summary_block(
     store: ObsStore, now: datetime | None = None
 ) -> dict[str, Any]:
     data = collect(store, "24h", now=now)
-    m = _summary_metrics(data["agg"], data["events"], data["memory_day"])
+    m = _summary_metrics(data["agg"], data["search_events"], data["memory_day"])
     adv = advice(store, "24h", now=now, _data=data)
     top_drop = sorted(m["drop_reason"].items(), key=lambda kv: -kv[1])[:3]
     return {
@@ -1586,7 +1632,11 @@ def render_health(d: dict[str, Any]) -> str:
     lines = [
         f"== Q1 HEALTH window={d['window']} ({d['from_day']} → {d['to_day']}, "
         f"raw_days={d['raw_days']}, rolled_days={d['rolled_days']}, origins={','.join(d['origins'])}) ==",
-        f"events          : {d['events']}  (ok={d['ok_n']} empty={d['empty_n']} error={d['error_n']})",
+        f"events          : {d['events']}  (ok={d['ok_n']} empty={d['empty_n']} "
+        f"effective_empty={d.get('empty_n_effective', d['empty_n'])} error={d['error_n']})",
+        f"shortcircuit   : n={d['shortcircuit']['n']} rate={d['shortcircuit']['rate']:.2f} "
+        "prefixes=[" + (", ".join(f"{k}={v}" for k, v in d["shortcircuit"]["prefixes"].items()) or "")
+        + "]  (excluded from latency/zero_hit/template/repeat/search_source/R3/R7)",
         f"hit_rate        : {d['hit_rate']:.2f}   zero_hit={d['zero_hit_rate']:.2f}   "
         f"dedup_empty={d['dedup_empty_rate']:.2f} ({d['dedup_empty_n']})   error_rate={d['error_rate']:.2f}",
         f"latency_ms      : p50_exact={_fmt(lat.get('p50_exact'))}  p95_exact={_fmt(lat.get('p95_exact'))}  "
@@ -1634,8 +1684,9 @@ def render_health(d: dict[str, Any]) -> str:
         f"retention={'ok' if not d['obs_health']['last_cleanup_error'] else 'ERROR: ' + d['obs_health']['last_cleanup_error']}"
         + ("  cap_overflow=1" if d["obs_health"].get("cap_overflow") else ""),
         f"verdict         : {d['verdict']}",
-        "quantile_method : p*_exact=linear k=q*(n-1) on raw values (only when no rolled day in window); "
-        "p*_est=linear-in-bucket estimate over dur hist (buckets 0-1..120000+ms, last bucket open)",
+        "quantile_method : p*_exact=linear k=q*(n-1) on raw values (only when no rolled day in window; "
+        "excludes cold starts and template short-circuits); p*_est=linear-in-bucket estimate over dur "
+        "hist (buckets 0-1..120000+ms, last bucket open)",
     ]
     return "\n".join(lines)
 

@@ -67,7 +67,8 @@ DDL = (
       build_ms         REAL    NOT NULL DEFAULT 0,
       phase_json       TEXT    NOT NULL DEFAULT '',
       injected         INTEGER,  -- delivery segment: count of injected memories (NULL = not recorded/legacy, never 0)
-      injected_ids     TEXT      -- delivery segment: JSON array of injected memory ids
+      injected_ids     TEXT,     -- delivery segment: JSON array of injected memory ids
+      matched_prefix   TEXT    NOT NULL DEFAULT ''  -- template short-circuit literal ('' = normal search / old row)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rq_day  ON recall_event(day)",
@@ -125,6 +126,8 @@ DDL = (
       cold_n         INTEGER NOT NULL DEFAULT 0,
       cold_max_ms    REAL    NOT NULL DEFAULT 0,
       delivery_json  TEXT    NOT NULL DEFAULT '{}',
+      shortcircuit_n INTEGER NOT NULL DEFAULT 0,
+      shortcircuit_prefix TEXT NOT NULL DEFAULT '{}',
       rollup_at      TEXT NOT NULL,
       rollup_seq     INTEGER NOT NULL
     )
@@ -155,6 +158,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "cold_start", "origin", "delivered_at", "channel",
         "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
         "build_ms", "warm_ready", "phase_json", "injected", "injected_ids",
+        "matched_prefix",
     ),
     "observe_ref": (
         "id", "ts", "day", "session_id", "memory_id", "event_id", "signal", "overlap_n",
@@ -167,7 +171,8 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "long_query_low_cov", "repeat_query_n", "ref_rows", "ref_memories", "cache_n",
         "search_n", "max_dur_ms", "multiline_n", "multiline_zero_hit_n", "missing_occ_n",
         "template_missing_n", "ref_lexical_n", "ref_searched_n", "corpus_missing_terms",
-        "cold_n", "cold_max_ms", "delivery_json", "rollup_at", "rollup_seq",
+        "cold_n", "cold_max_ms", "delivery_json", "shortcircuit_n", "shortcircuit_prefix",
+        "rollup_at", "rollup_seq",
     ),
     "obs_memory_day": ("day", "memory_id", "injected_n", "ref_n", "last_tier"),
 }
@@ -191,6 +196,8 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("phase_json", "phase_json TEXT NOT NULL DEFAULT ''"),
         ("injected", "injected INTEGER"),
         ("injected_ids", "injected_ids TEXT"),
+        # issue #1: template short-circuit literal; old rows read ''
+        ("matched_prefix", "matched_prefix TEXT NOT NULL DEFAULT ''"),
     ),
     "obs_daily": (
         ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),
@@ -198,6 +205,9 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         # issue #2: three-state delivery bucket per day; old rows read '{}'
         # (unknown, counted as uncovered_events, never 0).
         ("delivery_json", "delivery_json TEXT NOT NULL DEFAULT '{}'"),
+        # issue #1: short-circuit count + per-prefix map; old rows read 0/'{}'
+        ("shortcircuit_n", "shortcircuit_n INTEGER NOT NULL DEFAULT 0"),
+        ("shortcircuit_prefix", "shortcircuit_prefix TEXT NOT NULL DEFAULT '{}'"),
     ),
 }
 
@@ -221,11 +231,12 @@ DAILY_COLS = (
     "repeat_query_n", "ref_rows", "ref_memories", "cache_n", "search_n", "max_dur_ms",
     "multiline_n", "multiline_zero_hit_n", "missing_occ_n", "template_missing_n",
     "ref_lexical_n", "ref_searched_n", "corpus_missing_terms", "cold_n", "cold_max_ms",
-    "delivery_json", "rollup_at",
+    "delivery_json", "shortcircuit_n", "shortcircuit_prefix", "rollup_at",
 )
 DAILY_JSON_COLS = (
     "count_hist", "coverage_hist", "dur_hist", "search_dur_hist", "tier_funnel",
     "drop_reason", "missing_terms", "top_queries", "corpus_missing_terms", "delivery_json",
+    "shortcircuit_prefix",
 )
 
 _REF_SQL = (
