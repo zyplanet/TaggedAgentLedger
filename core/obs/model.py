@@ -2,12 +2,25 @@
 
 No sqlite, no adapter imports — ``build_event`` is a pure function so tests can
 pin ``now`` and replay fixtures without a database (design §5.1).
+
+Quantile vocabulary (issue #2, frozen):
+
+* ``HISTS['dur']`` buckets are ``0-1, 1-2, 2-5, 5-10, 10-20, 20-50, 50-100,
+  100-200, 200-500, 500-1000, 1000-2000, 2000-5000, 5000-10000, 10000-20000,
+  20000-60000, 60000-120000, >120000 ms`` (17 buckets, last one open-ended).
+* ``hist_percentile`` is a **bucket estimate** (linear inside the bucket with
+  ``target = max(1, q * total)``); it is NOT the linear order-statistic
+  definition ``k = q * (n - 1)``, so every field derived from it carries the
+  ``_est`` suffix and is never called an exact quantile.
+* Exact quantiles are computed only from raw values with
+  ``linear_quantile`` (``k = q * (n - 1)``, linear interpolation).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from collections import Counter
@@ -107,7 +120,17 @@ def _maybe_json(payload: Any) -> dict[str, Any]:
 
 @dataclass(slots=True)
 class RecallEvent:
-    """One prefetch event; mirrors ``recall_event`` columns one-to-one."""
+    """One prefetch event; mirrors ``recall_event`` columns one-to-one.
+
+    Delivery columns (written only by ``ObsStore.record_delivery``; read-only
+    on this dataclass, never in ``ROW_COLUMNS``/``to_row``):
+
+    - ``delivered_at IS NULL`` -> ``undelivered``;
+    - ``delivered_at IS NOT NULL AND injected IS NULL`` -> ``injected_missing``
+      (legacy call shape, never backfilled, never read as 0);
+    - ``injected IS NOT NULL`` -> ``recorded`` (``0`` = delivered with zero
+      injected memories).
+    """
 
     ts: str
     day: str
@@ -155,9 +178,18 @@ class RecallEvent:
     phase: dict[str, Any] = field(default_factory=dict)
     # Additive deliver detail (written only by ObsStore.record_delivery, never
     # by insert_event): None = not delivered / legacy call, 0 + [] = delivered
-    # with zero injected memories.
+    # with zero injected memories. Delivery states (issue #2, frozen):
+    #   delivered_at IS NULL                        -> "undelivered"
+    #   delivered_at IS NOT NULL AND injected NULL  -> "injected_missing" (legacy, never backfilled, never 0)
+    #   injected IS NOT NULL                        -> "recorded" (0 = delivered with zero injected)
     injected: int | None = None
     injected_ids: list[str] = field(default_factory=list)
+    # Read-only (issue #2): written only by record_delivery; never in
+    # ROW_COLUMNS / to_row. NULL when the event never reached the deliver segment.
+    delivered_at: str | None = None
+    # Read-only: recall_event.id when the row was loaded from the sidecar
+    # (None for events built in memory) — used by join-claims samples.
+    event_id: int | None = None
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -279,7 +311,53 @@ def row_to_event(row: Any) -> RecallEvent:
         ),
         injected=_safe_get(get, "injected", None),
         injected_ids=_parse_injected_ids(_safe_get(get, "injected_ids", None)),
+        delivered_at=_safe_get(get, "delivered_at", None),
+        event_id=(
+            int(_safe_get(get, "id", None))
+            if _safe_get(get, "id", None) is not None
+            else None
+        ),
     )
+
+
+DELIVERY_STATES = ("undelivered", "injected_missing", "recorded")
+
+
+def delivery_state(event: Any) -> str:
+    """Three-state delivery classification (issue #2, frozen).
+
+    ``undelivered`` (delivered_at NULL), ``injected_missing`` (delivered_at set
+    but injected NULL: legacy rows / old call shape; must never be read as 0),
+    ``recorded`` (injected NOT NULL, including 0 = delivered with zero injected
+    memories). Never coerce NULL to 0 anywhere.
+    """
+    if not getattr(event, "delivered_at", None):
+        return "undelivered"
+    if getattr(event, "injected", None) is None:
+        return "injected_missing"
+    return "recorded"
+
+
+def parse_utc_ts(value: Any) -> datetime | None:
+    """Parse an obs/ledger timestamp into an aware UTC datetime; None on failure.
+
+    Accepts ``...Z``, ``...+00:00`` and any ISO-8601 offset; a naive value is
+    read as UTC (obs timestamps are written in UTC). Never raises (read path).
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _query_terms(query: str) -> int:
@@ -563,6 +641,11 @@ def hist_add(hist: Sequence[int], value: float, name: str) -> None:
 def hist_percentile(hist: Sequence[int], name: str, q: float) -> tuple[float | None, bool]:
     """Estimate a quantile from a fixed-bucket histogram (linear in bucket).
 
+    Bucket **estimate**, NOT the ``k = q * (n - 1)`` exact quantile definition
+    (use ``linear_quantile`` on raw values for exact quantiles). The target is
+    ``max(1, q * total)`` inside the bucket that crosses it; the open-ended last
+    bucket returns its lower edge.
+
     Returns ``(value, is_open)``: None for an empty histogram; when the quantile
     falls in the open-ended last bucket the value is that bucket's lower edge
     and ``is_open`` is True (E29-1: reports print ``>=<boundary>``).
@@ -592,6 +675,29 @@ def hist_percentile_est(hist: Sequence[int], name: str, q: float) -> float | Non
     """Value-only convenience wrapper (see ``hist_percentile``)."""
     value, _is_open = hist_percentile(hist, name, q)
     return value
+
+
+def linear_quantile(values: Sequence[float], q: float) -> float | None:
+    """Exact sample quantile by linear interpolation on sorted raw values.
+
+    Frozen formula (issue #2): ``k = q * (n - 1)``, ``f = floor(k)``,
+    ``c = min(f + 1, n - 1)`` -> ``v[f] + (v[c] - v[f]) * (k - f)``.
+    Returns the **unrounded** float; ``None`` for an empty sequence;
+    ``ValueError`` when ``q`` is outside ``[0, 1]``. The input is not mutated.
+    """
+    qf = float(q)
+    if not (0.0 <= qf <= 1.0):
+        raise ValueError(f"q must be within [0, 1], got {q!r}")
+    vals = sorted(float(v) for v in values)
+    n = len(vals)
+    if n == 0:
+        return None
+    k = qf * (n - 1)
+    f = int(math.floor(k))
+    c = min(f + 1, n - 1)
+    if f == c:
+        return vals[f]
+    return vals[f] + (vals[c] - vals[f]) * (k - f)
 
 
 def hist_max_upper(hist: Sequence[int], name: str) -> float | None:
@@ -758,6 +864,8 @@ __all__ = [
     "add_days",
     "build_event",
     "day_range",
+    "delivery_state",
+    "DELIVERY_STATES",
     "drop_reasons",
     "empty_hist",
     "hist_add",
@@ -767,8 +875,10 @@ __all__ = [
     "hist_percentile_est",
     "hist_sum",
     "is_template_shape",
+    "linear_quantile",
     "local_day",
     "parse_r7_env_override",
+    "parse_utc_ts",
     "window_bounds",
     "item_projection",
     "iter_terms",

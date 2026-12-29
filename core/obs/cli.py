@@ -5,7 +5,15 @@
     python -m core.obs.cli why-query   [--query Q | --hash H] [--window] [--session X]
     python -m core.obs.cli bad-queries [--window] [--session X]
     python -m core.obs.cli advice      [--window]
+    python -m core.obs.cli join-claims [--window 7d] [--align delivered_at|ts]
+                                       [--tolerance-s 120] [--session X]
     python -m core.obs.cli maintenance [--window ignored]
+
+``join-claims`` joins each windowed recall_event's expected injected ids
+(``injected_ids``; legacy rows fall back to ``items_json`` ids) against the
+main ledger's ``injection_ledger`` claims. Default alignment is the delivery
+time (``delivered_at``, ±120 s adjustable); ``--align ts`` uses the search
+time and prints a clock-basis warning.
 
 Common flags: ``--json`` (same dict as the text output), ``--include-origin
 replay,fixture`` (default: live only — E13), ``--obs-db`` (default: env/next to
@@ -91,6 +99,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_t.add_argument("--memory-id", dest="memory_id_opt", default=None)
     p_t.add_argument("--query", default=None)
     p_t.add_argument("--hash", dest="query_hash", default=None)
+    p_j = sub.add_parser("join-claims")
+    common(p_j, top=False)
+    p_j.add_argument("--align", choices=("delivered_at", "ts"), default="delivered_at",
+                     help="clock basis for matching claims (default: delivered_at)")
+    p_j.add_argument("--tolerance-s", dest="tolerance_s", type=int, default=120,
+                     help="|injected_at - aligned_ts| tolerance in seconds (clamped to [0, 3600])")
     return parser
 
 
@@ -128,6 +142,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "advice":
             d = report.advice(store, _window(args, "7d"), now=now, main_store=main_store, origins=origins)
             print(json.dumps(d, ensure_ascii=False, default=str) if args.json else report.render_advice(d))
+            return 0
+
+        if args.cmd == "join-claims":
+            if args.align == "ts":
+                print(report.ALIGN_TS_WARNING, file=sys.stderr)
+            d = report.join_claims(
+                store, _window(args, "7d"), now=now, main_store=main_store, origins=origins,
+                align=args.align, tolerance_s=args.tolerance_s, session=args.session,
+            )
+            print(json.dumps(d, ensure_ascii=False, default=str) if args.json
+                  else report.render_join_claims(d))
             return 0
 
         if args.cmd == "bad-queries":

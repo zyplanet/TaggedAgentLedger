@@ -256,7 +256,11 @@ Scripts write work databases to the system temp directory and do not dirty the c
 
 Each `prefetch` writes one `recall_event` row into `ledger_obs.db`: the cleaned query actually searched, the
 four-tier funnel, injected items, missing terms and corpus-missing terms, `deadline_hit` / `warm_ready` / `build_ms`
-/ `phase_json`, and more. The whole observation path is fail-open: failures only bump `suppressed_writes` and never
+/ `phase_json`, and more. Delivery is kept in three states over `delivered_at` / `injected` (`undelivered` /
+`injected_missing` / `recorded`; a NULL detail count is never read as 0), `health` reports `p50_exact` / `p95_exact`
+with the linear `k=q*(n-1)` formula only when the window has no rolled day (histogram fields stay `_est` bucket
+estimates), and `join-claims` matches each event's expected injected ids against the claim ledger on `delivered_at`
+(±120 s) by default. The whole observation path is fail-open: failures only bump `suppressed_writes` and never
 touch recall.
 
 ```bash

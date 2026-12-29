@@ -71,6 +71,55 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
   脏行**。脚本不碰 `graveyard`（已删除历史不参与继承与召回，保留策略 = 保留原样、不追溯清洗）。
 - 清洗只改 `memories.tags`（移除精确等于 `role:user` 的 token、其余顺序不变），默认 dry-run、`--apply` 单事务、
   幂等可重跑；`role:user` 是唯一被清的历史语义值，不写 `role:agent`、不动 `raw_turn` 行。
+- 只读验收口径：`--db` dry-run 用 `file:...?mode=ro` 打开；本机 WAL 库上 SQLite 会建立 0 字节 `-wal` 与 32KB `-shm`
+  辅助文件，主库 sha/字节与全部行逐位不变——验收“只读”以**主库 sha256 + 行数据**为准，不看目录项/mtime。
+
+### 2.7 obs 投递三态、时钟基准与分位式（issue #2）
+
+**投递三态（`delivered_at` / `injected`，不加列、不回填，NULL 永不当 0）**：
+
+| 状态 | 谓词 | 含义 |
+|---|---|---|
+| `undelivered` | `delivered_at IS NULL` | 事件未到投递段（`injected`/`injected_ids` 也 NULL） |
+| `injected_missing` | `delivered_at IS NOT NULL AND injected IS NULL` | 加列前/旧调用投递的 legacy 行，**不可回填、不得当 0** |
+| `recorded` | `injected IS NOT NULL` | 投递段已发生；`injected=0` 且 `injected_ids='[]'` = 投递但零注入 |
+
+- `injected` / `injected_ids` **只由** `ObsStore.record_delivery` 一条 UPDATE 写（`AND delivered_at IS NULL` 幂等）；
+  `RecallEvent.delivered_at` 是只读字段（不进 `ROW_COLUMNS`/`to_row`）；判定函数唯一：`core.obs.model.delivery_state()`。
+- `obs_daily.delivery_json`（additive，schema_version 仍 1，旧行 `'{}'`）键冻结：
+  `{"delivered","undelivered","recorded","missing","injected_sum","zero_n"}`，满足
+  `recorded + missing == delivered`、`delivered + undelivered == events`；`injected_sum` 只累加 `recorded` 行，
+  `zero_n` 数 `injected == 0` 的 `recorded` 行。
+- `health["delivery"]`：`covered_events / delivered_n / undelivered_n / recorded_n / missing_n / injected_sum / zero_n /
+  avg_per_recorded (= injected_sum / recorded_n，只对 recorded 行) / detail_coverage (= recorded_n / delivered_n) /
+  uncovered_events`；旧 rolled 行（`delivery_json='{}'`）计入 `uncovered_events`（unknown），不进任何分母、不算 0。
+- **`obs_daily.injected_n` / `obs_memory_day.injected_n` 是「检索侧注入条目数」（`sum(count)` / `items_json` 行数），
+  与投递列 `recall_event.injected` 不是同一口径**；列名与数值冻结不变。
+
+**时钟基准**：
+
+| 字段 | 含义 | 格式 |
+|---|---|---|
+| `recall_event.ts` | 搜索时刻（prefetch 发起） | `%Y-%m-%dT%H:%M:%S.mmmZ` |
+| `recall_event.delivered_at` | 投递时刻（宿主落库后 `record_delivery` 写） | 同上 |
+| `injection_ledger.injected_at` | claim 时刻（`claim_injections` 写） | `%Y-%m-%dT%H:%M:%S+00:00` |
+
+- `python -m core.obs.cli join-claims` 把窗口内事件的期望注入 id（`injected_ids`；legacy 行回退 `items_json`）与主库
+  `injection_ledger` 按 `(session_id, memory_id)` + 时刻容差 join：**默认 `--align delivered_at`、`--tolerance-s 120`**
+  （clamp `[0, 3600]`）；`--align ts` 是显式降级（stderr 打 `WARNING: --align ts uses search time...`，JSON
+  `align_warning` 非空）。同一 join 不得拿 `ts` 当投递时刻，否则跨分钟投递会被误判成 `zero_claim`。
+- 时间解析唯一入口 `core.obs.model.parse_utc_ts`（`...Z` / `+00:00` / 无时区按 UTC；失败返回 None 不抛）。
+
+**分位式（冻结）**：
+
+- 原始值分位唯一公式 `core.obs.model.linear_quantile(values, q)`：`k = q*(n-1)`，`f=floor(k)`，`c=min(f+1,n-1)`，
+  `f==c` 取 `v[f]`，否则 `v[f]+(v[c]-v[f])*(k-f)`；返回未四舍五入 float，空 → None，`q∉[0,1]` → ValueError。
+- `hist_percentile` 保留不动，但只是**桶估计**（`target=max(1, q*total)` 桶内线性；`HISTS['dur']` 17 桶
+  `0-1,1-2,2-5,…,60000-120000,>120000ms`，末桶开区间取下沿），字段一律带 `_est`，**不得叫分位**。
+- `health.quantile_method = "linear(k=q*(n-1))"`；`latency_ms` 增 `p50_exact/p95_exact/exact_n/exact_basis/exact_note`
+  （`search_ms` 增 `p50_exact/p95_exact`）：精确总体 = 窗口内 origin 过滤后、`cold_start==0` 的 raw 行；窗口含任何
+  rolled 天时精确字段为 `None`、`exact_basis="none"`、`exact_note="rolled_days_in_window"`（不拿旧桶伪造精确值）。
+  rollup 不算分位（只累加直方图）。`render_health` 末尾固定输出 `quantile_method` 脚注行。
 
 ---
 
