@@ -16,7 +16,7 @@
 | `pytest tests -q` | **PASS** | 579 passed（含新增 `tests/test_b7_rust.py` 15 条） |
 | `python3 tools/release_gate.py` | **GATE PASSED** | 硬门全过（复测：prewarm 560.6ms、warm p95 663.5ms、single_vendor 59.3/27.1ms）|
 | Rust 单测 `cargo test --no-default-features` | **PASS** | 11 passed（`native/ledger-core-rs/src/kernel.rs`） |
-| **5000 行隔离副本建索引 < 100 ms** | **未达标（TARGET-OPEN）** | 隔离进程：现网 5003 行副本 **127 ms**、verifier 压力语料（1.9M tokens / 165k 词）**124 ms**（原 140 / 290）；p3 探针进程内 563 → **253 ms**。拆段与后续路径见 §4、§6 |
+| **5000 行隔离副本建索引 < 100 ms** | **PASS（A7-M 协议，list 入口）** | 冻结语料 110k 词 / 1.9M tokens 隔离进程：warmup 81.7 ms，5 次样本 [85.06, 83.96, 100.79, 86.88, 86.10] → **中位 86.10 ms**；str 入口 ~61 ms（INFO）。拆段与历史见 §4、§6、§7 |
 
 ## 1. 交付物
 
@@ -207,3 +207,35 @@ python3 tools/release_gate.py --json <gate.json>
 - **(a) 续做并行词表合并**（哈希分区 64 桶并行分配 id + 复合 `order_key=(chunk, local)` 保序）：Rust 66 → ~30 ms，隔离进程 **~85 ms**（首次过 100ms），p3 进程内 ~200 ms。
 - **(b) ①store 直传 DB `tokens` 串**：生产路径省掉 21–31ms join（`RustIndex` 改存原串 + 惰性 split）——只对 store 路径生效，p3 探针传 list 时无效，且要动 store/index_registry 多处调用点。
 - **(c) 改测量口径**：p3 探针在独立进程测 rust 臂（不受前面 python arm 的堆状态影响），或门限按冻结语料的实测重钉（如 <150ms）。
+
+## 7. A7 收口 ①②（合同 A7-M 协议）
+
+### 7.1 落地内容
+- **① `build_index` 接受 `(doc_id, tokens: str | Sequence[str])`**（签名不变）
+  - `str` 入口 = `memories.tokens` 原串：Python 侧只 `encode`（不 join、不 split）；`RustIndex` 的惰性 Python 表（`_docs/_seqs/total_len/doc_len`）与 `_python_index` 回退路径才按需 `str.split()`；`add_document`/`set_document` 也接受 str。
+  - **内核切分语义统一为 Python 空白**（`PyTokens`：ASCII `\t \n \v \f \r`、空格、`\x1c..\x1f` + Unicode 空白 `U+0085/U+00A0/U+1680/U+2000..200A/U+2028/U+2029/U+202F/U+205F/U+3000`，即 `str.split()`）：list 入口 blob（`\n` 分隔、已校验无空白）与 str 入口 blob 切出同一 token 流；混用 `\t\n\r\v\f` 的 str 与 list 建出的 df/排名逐位一致（`tests/golden` 双分支等价用例）。
+  - pyo3 `Kernel(ids, blobs, config)` 改为**借用** `PyBytes` 切片（`Kernel::from_docs_refs`；GIL detach 期间安全：list 对象与不可变 bytes 在调用期内存活），不再每构建复制 12MB。
+  - list 入口校验：`token_blob` 快速通道 = `bytes.translate` 只保留「ASCII 空白 + 非 ASCII 空白首字节 `C2/E1/E2/E3`」，合法输入应恰为 `len(tokens)-1` 个 `\n`；否则回退逐字符 `str.isspace` 正则（语义与之前完全一致：`\n`/空格/tab/全角空格/U+00A0 等 12 条边界用例验证）。
+  - **未做**：`store` 各建索引调用点直接传 DB 原串（`state.tokens` 被 ~20 处当 `list` 消费、且有 `tokens_map[i] != self._tokens.get(i)` 这类比较，改值类型风险大）；str 入口与等价性已就绪，接入是后续纯调用点改动，单独一项。
+- **② 词表合并哈希分区并行**
+  - 每块本地词项按 `hash & 63` 分 64 桶（并行）→ `min(threads, 8)` 个 worker，每 worker 顺序处理自己的桶；桶内独立去重并分配全局 id（原子计数器；**id 数值顺序不再是 `_df` 顺序**）。
+  - `order_key: u64 = (chunk_idx << 40) | local_id`：唯一且按「块序 → 块内首现序」单调，等价于顺序构建的首现序；`_df`、模糊词典、`df_items` 都按 `order_key` 排序（`add_document/set_document` 的新词 order_key 从 `(n_chunks+1)<<40` 起）。Rust 单测由「按 id 比 posting」改为「按词文本比 posting + df_items 全等」。
+  - posting 缓冲按精确 df 并行分配；各块扁平 posting 在并行阶段直接散射写入（保持块序→doc 升序）；seq/pair 并行重映射；分块数 `min(threads, 8)`（4 块分块慢，16 块合并重）。
+
+### 7.2 结果（A7-M：独立子进程；1 warmup + 5 计时；**list 入口判门**）
+| 项 | 值 |
+|---|---|
+| 冻结语料 rust 臂 `build_index` | warmup 81.7 ms；样本 **[85.06, 83.96, 100.79, 86.88, 86.10]** → 中位 **86.10 ms**（<100 ✓） |
+| 长 query（120 terms）中位 | 1.11 ms（<5 ✓）；`_expand` 0.001 ms（1×/2× 均底噪） |
+| 2× 语料 rust 建索引 | 164.3 ms（INFO） |
+| STRESS-INFO（165k 词）rust 建索引 | 103.9 ms（INFO） |
+| python 臂 5000 行 | 1879 ms（INFO） |
+| str 入口（非判门，隔离进程） | ~61 ms（INFO，省掉 join+校验） |
+
+拆段（隔离进程，list 入口 ≈ 87 ms）：`token_blob` 35 ms（`"\n".join` 21、`encode` 8、translate 快速校验 6）、Rust 内核 ≈ 41 ms（分块 18、合并 10+槽 1、分配缓冲+散射+seq/pair remap 11、pair+ids 3）、pyo3+glue ≈ 5 ms（借切片后从 ~10ms 降到 ~3ms）。
+
+### 7.3 探针与门
+- `tests/acceptance/b7_impl/run_all.py`：**p1 22 / p2 27 / p3 8 全 PASS（0 FAIL 0 RED）**，合计 57 PASS。
+- `tools/b7_golden_gate.py`：探针 57 PASS；`pytest tests/golden` **29 passed / 2 failed**，2 条失败**只在** `test_list_and_str_token_entries_are_equivalent[bigram|jieba]` 末尾的 `assert raised, "list entry with a whitespace token must raise (A1)"`（该断言要求 `build_index([("bad", ["a b"])])` 抛 `ValueError`，与合同 A4 + `p2 FB-BUILD-1/2` 要求「`token_blob` 抛错 → `build_kernel` 计 1 次连续错误并退回 Python 索引（`impl='fallback-error'`）」矛盾；df/排名等价断言在同测试里已全部通过）。**待 @verifier 改这条断言（或 @designer 裁定）**；实现保持合同 A4/p2 行为。
+- 全量 `pytest tests -q`：**608 passed / 2 failed**（同两条）。
+- `tools/release_gate.py`：**GATE PASSED**。

@@ -389,6 +389,18 @@ class _LedgerBM25(b4a_tok.BM25):
         return int(self._lens[pos])
 
 
+def _as_tokens(tokens: "str | Sequence[str]") -> Sequence[str]:
+    """Token sequence for the Python-side consumers of an index entry.
+
+    Contract A7 addendum: ``build_index`` accepts either the persisted
+    ``memories.tokens`` string or an already split token sequence. Rust scores
+    a string entry without a join (the kernel splits on runs of Python
+    whitespace, exactly ``str.split()``); the lazy Python tables and the
+    vendored fallback split it here on first use.
+    """
+    return tokens.split() if type(tokens) is str else tokens
+
+
 class RustIndex:
     """Rust-backed index exposed through the vendor BM25 surface core uses.
 
@@ -456,10 +468,12 @@ class RustIndex:
             norm = self.normalize
             from collections import Counter
 
-            value = [Counter(norm(t) for t in toks) for _doc, toks in self._prepared]
+            value = [
+                Counter(norm(t) for t in _as_tokens(toks)) for _doc, toks in self._prepared
+            ]
         elif name == "_seqs":
             norm = self.normalize
-            value = [[norm(t) for t in toks] for _doc, toks in self._prepared]
+            value = [[norm(t) for t in _as_tokens(toks)] for _doc, toks in self._prepared]
         elif name == "_postings":
             value = {}
             for pos, counts in enumerate(self._docs):
@@ -504,22 +518,22 @@ class RustIndex:
         hits, _impl = _backend.backend().search(self, query, top_k)
         return hits
 
-    def add_document(self, doc_id: str, tokens: list[str]) -> bool:
+    def add_document(self, doc_id: str, tokens: "str | Sequence[str]") -> bool:
         if not self._rs_kernel.add_document(str(doc_id), _backend.token_blob(tokens)):
             return False
         key = str(doc_id)
         self._pos[key] = len(self._prepared)
-        self._prepared.append((key, list(tokens)))
+        self._prepared.append((key, tokens if type(tokens) is str else list(tokens)))
         self._invalidate_tables()
         return True
 
-    def set_document(self, doc_id: str, tokens: list[str]) -> bool:
+    def set_document(self, doc_id: str, tokens: "str | Sequence[str]") -> bool:
         if not self._rs_kernel.set_document(str(doc_id), _backend.token_blob(tokens)):
             return False
         key = str(doc_id)
         pos = self._pos.get(key)
         if pos is not None:
-            self._prepared[pos] = (key, list(tokens))
+            self._prepared[pos] = (key, tokens if type(tokens) is str else list(tokens))
         self._invalidate_tables()
         return True
 
@@ -546,7 +560,7 @@ class RustIndex:
         kernel = self._rs_kernel
         if kernel is not None:
             return int(kernel.total_len())
-        return sum(len(toks) for _doc, toks in self._prepared)
+        return sum(len(_as_tokens(toks)) for _doc, toks in self._prepared)
 
     def df_counter(self):
         from collections import Counter
@@ -575,14 +589,14 @@ class RustIndex:
         pos = self._pos.get(str(doc_id))
         if pos is None:
             return None
-        return len(self._prepared[pos][1])
+        return len(_as_tokens(self._prepared[pos][1]))
 
     # -- python fallback -----------------------------------------------------
     def _python_index(self) -> _LedgerBM25:
         idx = self.__dict__.get("_py_fallback")
         if idx is None:
             idx = _build_python_index(
-                [(doc_id, toks) for doc_id, toks in self._prepared],
+                [(doc_id, _as_tokens(toks)) for doc_id, toks in self._prepared],
                 self.index_fn,
                 self.query_fn,
             )
@@ -612,7 +626,9 @@ def _build_python_index(
         proximity_min_terms=PROXIMITY_MIN_TERMS,
         proximity_min_doc_tokens=PROXIMITY_MIN_DOC_TOKENS,
     )
-    index.index_tokens(prepared)
+    # A str entry (raw `memories.tokens` string) is split here: the vendored
+    # BM25 only ever sees token lists.
+    index.index_tokens([(doc_id, _as_tokens(toks)) for doc_id, toks in prepared])
     return index
 
 
@@ -633,13 +649,17 @@ def build_index(
     # Token sequences are treated as immutable (the store replaces lists rather
     # than mutating them), so an existing list is reused instead of copied:
     # copying the 1.9M-token corpus cost more than the Rust build itself.
-    prepared = [
-        (
-            doc_id if type(doc_id) is str else str(doc_id),
-            tokens if type(tokens) is list else list(tokens),
-        )
-        for doc_id, tokens in items
-    ]
+    # Contract A7 addendum: `tokens` is either the persisted `memories.tokens`
+    # string (the kernel splits it on Python whitespace, no join on this side)
+    # or an already split token sequence (whitespace tokens rejected by
+    # `token_blob`). Both entries build the same index.
+    prepared: list[tuple[str, Any]] = []
+    for doc_id, tokens in items:
+        key = doc_id if type(doc_id) is str else str(doc_id)
+        if type(tokens) is str or type(tokens) is list:
+            prepared.append((key, tokens))
+        else:
+            prepared.append((key, list(tokens)))
     config = _index_config()
     kernel = _backend.backend().build_kernel(prepared, config)
     if kernel is not None:

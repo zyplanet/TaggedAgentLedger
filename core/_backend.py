@@ -113,7 +113,13 @@ _WS_OTHER = re.compile(
 )
 
 
-def token_blob(tokens: Sequence[str]) -> bytes:
+#: Keep-set for the fast `token_blob` validation pass: ASCII whitespace bytes
+#: plus the UTF-8 lead bytes of non-ASCII whitespace characters.
+_KEEP_BYTES = frozenset(b" \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f\xc2\xe1\xe2\xe3")
+_DROP_BYTES = bytes(b for b in range(256) if b not in _KEEP_BYTES)
+
+
+def token_blob(tokens: "str | Sequence[str]") -> bytes:
     """``\\n``-joined UTF-8 token blob for the Rust kernel (contract A1).
 
     The kernel frames documents by splitting on ``\\n`` and treats every other
@@ -125,12 +131,27 @@ def token_blob(tokens: Sequence[str]) -> bytes:
     Bytes, not str: pyo3 copies a PyBytes payload straight into Rust, while a
     non-ASCII Python str costs a per-document transcode there.
     """
+    if type(tokens) is str:
+        # Raw persisted `memories.tokens` string (contract A7 addendum): no
+        # join here; the kernel splits it on runs of Python whitespace, which
+        # is exactly ``str.split()``, so this equals the list entry's blob.
+        return tokens.encode("utf-8")
     text = "\n".join(tokens)
-    if text.count("\n") != max(0, len(tokens) - 1):
-        raise ValueError("token contains a newline")
-    if _WS_OTHER.search(text):
-        raise ValueError("token contains whitespace")
-    return text.encode("utf-8")
+    blob = text.encode("utf-8")
+    # Fast validation pass: delete every byte except ASCII whitespace and the
+    # UTF-8 lead bytes that can start a non-ASCII whitespace character
+    # (C2/E1/E2/E3 cover U+0080..U+0FFF, which holds every one of them). Valid
+    # input leaves exactly the `len(tokens) - 1` newline separators. Anything
+    # else — other ASCII whitespace, a newline inside a token, or a lead byte
+    # — falls back to the exact per-character scan below.
+    expected = max(0, len(tokens) - 1)
+    kept = blob.translate(None, _DROP_BYTES)
+    if len(kept) != expected or kept.count(b"\n") != expected:
+        if blob.count(b"\n") != expected:
+            raise ValueError("token contains a newline")
+        if _WS_OTHER.search(text):
+            raise ValueError("token contains whitespace")
+    return blob
 
 
 class Backend:
