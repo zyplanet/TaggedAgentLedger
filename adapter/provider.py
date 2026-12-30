@@ -43,7 +43,14 @@ from core.obs.api import ObsRecorder
 from core.obs.model import build_event as _build_obs_event
 from core.paths import backup_paths as _backup_paths
 from core.paths import resolve_db_path
-from core.query_clean import MAX_TOOL_QUERY_CHARS, clean_prefetch_query, truncate_text
+from core.query_clean import (
+    ENV_TEMPLATE_SHORTCIRCUIT_PREFIXES,
+    MAX_TOOL_QUERY_CHARS,
+    clean_prefetch_query,
+    match_template_prefix,
+    parse_template_prefixes,
+    truncate_text,
+)
 
 RAW_TURN_MAX_CHARS = 8000  # raw_turn storage cap (head 4000 + newline + tail 3999)
 from core.store import (
@@ -341,7 +348,7 @@ def parse_tool_deadline(raw: Any) -> tuple[float, str | None]:
 
 
 def _load_search_config() -> tuple[
-    tuple[int, int, int, int], int, int, float, float, float, float, str | None
+    tuple[int, int, int, int], int, int, float, float, float, float, tuple[str, ...], str | None
 ]:
     """Tier budgets / limits / coverage admission / deadline from env.
 
@@ -383,6 +390,12 @@ def _load_search_config() -> tuple[
     warnings = [
         w for w in (warning, deadline_warning, tool_warning, warm_warning, zh_warning) if w
     ]
+    # issue #1 claim 1: operator-supplied template short-circuit prefixes.
+    template_prefixes, tpl_warning = parse_template_prefixes(
+        os.environ.get(ENV_TEMPLATE_SHORTCIRCUIT_PREFIXES, "")
+    )
+    if tpl_warning:
+        warnings.append(tpl_warning)
     cap = budget_cap(budgets, (True, True, True, True), True)
     if cap > final_limit:
         warnings.append(
@@ -391,7 +404,7 @@ def _load_search_config() -> tuple[
         )
     return budgets, final_limit, per_tier, min_coverage, deadline_ms, tool_deadline_ms, (
         warm_wait_ms
-    ), ("; ".join(warnings) if warnings else None)
+    ), template_prefixes, ("; ".join(warnings) if warnings else None)
 
 
 class LedgerProvider(MemoryProvider):
@@ -423,6 +436,7 @@ class LedgerProvider(MemoryProvider):
         self._deadline_ms = DEFAULT_SEARCH_DEADLINE_MS
         self._tool_deadline_ms = DEFAULT_TOOL_DEADLINE_MS
         self._warm_wait_ms = DEFAULT_WARM_WAIT_MS
+        self._template_prefixes: tuple[str, ...] = ()
         self._config_warning: str | None = None
         self._prefetch_cache: dict[str, tuple[str, TieredResult]] = {}
         # Recall batches whose carrier message row is not known yet: sid -> FIFO list
@@ -529,6 +543,7 @@ class LedgerProvider(MemoryProvider):
                 self._deadline_ms,
                 self._tool_deadline_ms,
                 self._warm_wait_ms,
+                self._template_prefixes,
                 self._config_warning,
             ) = _load_search_config()
             self._prefetch_cache = {}
@@ -691,10 +706,16 @@ class LedgerProvider(MemoryProvider):
         P0-B: the query is cleaned here (same pure function as ``prefetch``) and
         the used text is both the search input and the cache key.
         """
+        sid = session_id or self._session_id
+        # issue #1 claim 1: byte-exact template/notification match runs BEFORE
+        # cleaning; a hit never searches and drops any warmed cache for sid.
+        if match_template_prefix(query, self._template_prefixes) is not None:
+            with self._lock:
+                self._prefetch_cache.pop(sid, None)
+            return
         used = clean_prefetch_query(query).text
         if not used:
             return
-        sid = session_id or self._session_id
         store = self._store
         if store is None:
             return
@@ -740,6 +761,19 @@ class LedgerProvider(MemoryProvider):
                 phase_extra = {"budget_source": "client", "client_budget_ms": max(0, b)}
             else:
                 phase_extra = {"budget_source": "default", "client_budget_ms": 0}
+        prefix = match_template_prefix(query, self._template_prefixes)
+        if prefix is not None:
+            # issue #1 §3.3: a template/notification head never touches the
+            # store (no cache take, no claim, no index/prewarm); one
+            # recall_event with matched_prefix is recorded and "" returned.
+            # skip_prefetch() is NOT called: short-circuits DO produce a row.
+            started_sc = _time.perf_counter()
+            self._remember_recall(sid, query, [], None)
+            self._record_obs(
+                sid, query, [], None, started_sc,
+                used_query="", used_flags=(), matched_prefix=prefix,
+            )
+            return ""
         cleaned = clean_prefetch_query(query)
         used = cleaned.text
         used_flags = cleaned.flags
@@ -913,6 +947,7 @@ class LedgerProvider(MemoryProvider):
         elapsed_ms: float | None = None,
         used_query: str | None = None,
         used_flags: Sequence[str] = (),
+        matched_prefix: str = "",
     ) -> int | None:
         """Write one obs recall event; runs outside ``self._lock`` (design §2.2).
 
@@ -951,6 +986,7 @@ class LedgerProvider(MemoryProvider):
                 warm_ready=bool(getattr(result, "warm_ready", True)),
                 build_ms=float(getattr(result, "build_ms", 0.0) or 0.0),
                 phase=getattr(result, "phase", None),
+                matched_prefix=matched_prefix,
             )
             row_id = obs.record_recall(event)
             # E4: rare-word sets for the batch come from the cached df table; an
@@ -1099,7 +1135,11 @@ class LedgerProvider(MemoryProvider):
             ev.content, query,
             branch=getattr(self._store, "branch", None) if self._store is not None else None,
         )
-        return f"- [{tier}] ({ev.kind}) {self._author_label(ev, tier)}{text}"
+        # #5: only mirrored agent notes carry the marker; it sits after the
+        # author label and before the text. turn/archive/tool rows stay
+        # byte-identical to the pre-#5 rendering.
+        note = "[agent-note] " if (ev.source or "") == "memory_mirror" else ""
+        return f"- [{tier}] ({ev.kind}) {self._author_label(ev, tier)}{note}{text}"
 
     def _assemble(
         self,
@@ -1896,6 +1936,9 @@ def _evidence_json(ev: Evidence) -> dict[str, Any]:
         "text": ev.content,
         "coverage": ev.coverage,
         "missing_terms": list(ev.missing_terms),
+        # #5: appended at the end so existing key order stays stable; same
+        # whitelist as memories.source (inproc + service tool.call share this).
+        "source": ev.source or "",
     }
 
 

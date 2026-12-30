@@ -13,6 +13,7 @@ contribute counts only, and every report states ``raw_days``/``rolled_days``.
 
 from __future__ import annotations
 
+import json
 import os
 import statistics
 from collections import Counter
@@ -44,6 +45,9 @@ class MainReader:
 
     def __init__(self, conn: Any) -> None:
         self.conn = conn
+        # issue #2: set True by claims_for_sessions when the main ledger has no
+        # injection_ledger table (legacy/partial db) — never raises.
+        self.claims_table_missing = False
 
     @classmethod
     def from_path(cls, path: str | os.PathLike[str]) -> "MainReader":
@@ -85,6 +89,44 @@ class MainReader:
         except Exception:
             pass
 
+    def claims_for_sessions(
+        self, sessions: Iterable[str]
+    ) -> dict[tuple[str, str], list[datetime]]:
+        """Injection-ledger claim times grouped by ``(session_id, memory_id)``.
+
+        Read-only; ``injection_ledger`` is chunked by ≤400 session ids. Time
+        filtering is left to the caller (parsed as UTC). A missing table (old or
+        partial main db) returns ``{}`` and flips ``claims_table_missing`` — it
+        never raises. No index is created, nothing is written.
+        """
+        ids = [str(s) for s in dict.fromkeys(sessions) if s]
+        if not ids:
+            return {}
+        try:
+            has = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'injection_ledger'"
+            ).fetchone()
+        except Exception:
+            has = None
+        if has is None:
+            self.claims_table_missing = True
+            return {}
+        out: dict[tuple[str, str], list[datetime]] = {}
+        for k in range(0, len(ids), 400):
+            chunk = ids[k : k + 400]
+            ph = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                "SELECT session_id, memory_id, injected_at FROM injection_ledger"
+                f" WHERE session_id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                dt = model.parse_utc_ts(r["injected_at"])
+                if dt is None:
+                    continue
+                out.setdefault((str(r["session_id"]), str(r["memory_id"])), []).append(dt)
+        return out
+
 
 # --------------------------------------------------------------------------- #
 # window collection
@@ -125,6 +167,18 @@ def _new_agg() -> dict[str, Any]:
         "ref_searched_n": 0,
         "cold_n": 0,
         "cold_max_ms": 0.0,
+        # issue #2: three-state delivery buckets; NULL is never coerced to 0.
+        "delivery": {
+            "delivered": 0, "undelivered": 0, "recorded": 0, "missing": 0,
+            "injected_sum": 0, "zero_n": 0,
+        },
+        # events on rolled days whose obs_daily row predates delivery_json
+        # ('{}' = unknown): counted here, never folded into the buckets.
+        "delivery_uncovered": 0,
+        # issue #1: template short-circuit counter + per-prefix map; sc rows
+        # are excluded from every quality/latency counter below.
+        "shortcircuit_n": 0,
+        "shortcircuit_prefix": Counter(),
     }
 
 
@@ -184,6 +238,31 @@ def _add_daily(agg: dict[str, Any], row: dict[str, Any]) -> None:
     cold_row_max = float(row.get("cold_max_ms") or 0.0)
     if cold_row_max > agg["cold_max_ms"]:
         agg["cold_max_ms"] = round(cold_row_max, 3)
+    # issue #2: delivery buckets from obs_daily.delivery_json; an old rolled row
+    # ('{}') is unknown -> uncovered_events, never 0 and never a denominator.
+    dj = row.get("delivery_json")
+    if isinstance(dj, str):
+        try:
+            dj = json.loads(dj) if dj else {}
+        except ValueError:
+            dj = {}
+    if isinstance(dj, dict) and dj:
+        dst = agg["delivery"]
+        for k in ("delivered", "undelivered", "recorded", "missing", "injected_sum", "zero_n"):
+            dst[k] += int(dj.get(k) or 0)
+    else:
+        agg["delivery_uncovered"] += n
+    # issue #1: short-circuit counters from the rolled row (old rows read 0/'{}')
+    agg["shortcircuit_n"] += int(row.get("shortcircuit_n") or 0)
+    sp = row.get("shortcircuit_prefix")
+    if isinstance(sp, str):
+        try:
+            sp = json.loads(sp) if sp else {}
+        except ValueError:
+            sp = {}
+    if isinstance(sp, dict):
+        for k, v in sp.items():
+            agg["shortcircuit_prefix"][str(k)] += int(v or 0)
 
 
 def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, str]]) -> None:
@@ -194,6 +273,30 @@ def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, s
         agg["empty_n"] += 1
     else:
         agg["error_n"] += 1
+    # issue #2: three-state delivery accounting (delivered_at / injected).
+    dstate = model.delivery_state(e)
+    dl = agg["delivery"]
+    if dstate == "recorded":
+        dl["delivered"] += 1
+        dl["recorded"] += 1
+        val = int(e.injected)
+        dl["injected_sum"] += val
+        if val == 0:
+            dl["zero_n"] += 1
+    elif dstate == "injected_missing":
+        dl["delivered"] += 1
+        dl["missing"] += 1
+    else:
+        dl["undelivered"] += 1
+    if e.matched_prefix:
+        # issue #1 §3.5: short-circuit rows count in events / literal outcome /
+        # delivery buckets and their own counters only; never in quality or
+        # latency statistics (zero_hit, dedup_empty, hit_n, injected_n,
+        # histograms, max, cold, search_source, repeat, multiline, missing
+        # terms, top_queries, R3).
+        agg["shortcircuit_n"] += 1
+        agg["shortcircuit_prefix"][str(e.matched_prefix)] += 1
+        return
     if e.outcome != "error" and e.count == 0 and e.candidates == 0:
         agg["zero_hit_n"] += 1
     if e.outcome != "error" and e.count == 0 and e.candidates > 0:
@@ -331,6 +434,9 @@ def collect(
     # detail rows for traces / buckets: raw rows in the window for the origins asked
     detail_events = store.raw_events_between(first, last, origins=origin_list)
     detail_refs = store.raw_refs_between(first, last, origins=origin_list)
+    # issue #1: search-quality baselines (R2/R3/R7/Q3 buckets, exact quantiles)
+    # exclude template short-circuits (matched_prefix != "").
+    search_events = [e for e in detail_events if not e.matched_prefix]
 
     memory_day: dict[str, dict[str, Any]] = {}
     if live_only:
@@ -371,6 +477,7 @@ def collect(
         "daily": daily_rows,
         "agg": agg,
         "events": detail_events,
+        "search_events": search_events,
         "refs": detail_refs,
         "memory_day": memory_day,
         "raw_day_count": len(raw_basis_days),
@@ -499,6 +606,7 @@ def _is_multiline(event: model.RecallEvent) -> bool:
 
 def _r3_split(events: Sequence[model.RecallEvent]) -> dict[str, Any]:
     """R3 v2.3 buckets over raw detail events (classification lives in model.r3_bucket)."""
+    events = [e for e in events if not e.matched_prefix]  # issue #1: sc excluded
     pool = low = cleaned = legacy = 0
     flags_dist: Counter[str] = Counter()
     for e in events:
@@ -648,7 +756,7 @@ def advice(
     _r8: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     data = _data if _data is not None else collect(store, window, now=now, origins=origins)
-    m = _summary_metrics(data["agg"], data["events"])
+    m = _summary_metrics(data["agg"], data["search_events"])
     T = model.THRESHOLDS
     n = m["events"]
     out: dict[str, Any] = {
@@ -738,7 +846,7 @@ def advice(
             {"query_hash": e.query_hash, "query_len": e.query_len, "ts": e.ts,
              "count": e.count, "candidates": e.candidates}
             for e in sorted(
-                (e for e in data["events"] if model.r3_bucket(e) == "eligible"),
+                (e for e in data["search_events"] if model.r3_bucket(e) == "eligible"),
                 key=lambda e: (-e.query_len, e.ts),
             )[:3]
         ]
@@ -756,7 +864,7 @@ def advice(
 
     # R4 repeat query
     if m["repeat_query_rate"] >= T["r4_repeat_query_rate"]:
-        rep = _repeat_split(data["events"])
+        rep = _repeat_split(data["search_events"])
         add("R4", "repeat_query_rate", {"rate": m["repeat_query_rate"], "n": m["repeat_query_n"],
                                         "zero_hit": rep["zero_hit"], "hit_rate": rep["hit_rate"]},
             T["r4_repeat_query_rate"],
@@ -930,7 +1038,55 @@ def health(
     origins: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     data = collect(store, window, now=now, origins=origins)
-    m = _summary_metrics(data["agg"], data["events"], data["memory_day"])
+    m = _summary_metrics(data["agg"], data["search_events"], data["memory_day"])
+    # -- issue #1: template short-circuit block ---------------------------------
+    sc_counter = data["agg"]["shortcircuit_prefix"]
+    sc_top = dict(sorted(sc_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:16])
+    sc_other = sum(v for k, v in sc_counter.items() if k not in sc_top)
+    if sc_other:
+        sc_top["_other"] = sc_other
+    sc_n = int(data["agg"]["shortcircuit_n"])
+    shortcircuit = {
+        "n": sc_n,
+        "rate": _rate(sc_n, m["events"]),
+        "prefixes": sc_top,
+    }
+    empty_n_effective = int(m["empty_n"]) - sc_n
+    # -- issue #2: delivery block (three states, never NULL-as-0) ------------
+    dl = data["agg"]["delivery"]
+    recorded_n = int(dl["recorded"])
+    delivered_n = int(dl["delivered"])
+    delivery = {
+        "covered_events": delivered_n + int(dl["undelivered"]),
+        "delivered_n": delivered_n,
+        "undelivered_n": int(dl["undelivered"]),
+        "recorded_n": recorded_n,
+        "missing_n": int(dl["missing"]),
+        "injected_sum": int(dl["injected_sum"]),
+        "zero_n": int(dl["zero_n"]),
+        "avg_per_recorded": (dl["injected_sum"] / recorded_n) if recorded_n else None,
+        "detail_coverage": (recorded_n / delivered_n) if delivered_n else None,
+        "uncovered_events": int(data["agg"].get("delivery_uncovered", 0)),
+    }
+    # -- issue #2: exact quantiles only when the window has no rolled day ----
+    if data["rolled_days"]:
+        p50_exact = p95_exact = s_p50_exact = s_p95_exact = None
+        exact_n: int | None = None
+        exact_basis = "none"
+        exact_note = "rolled_days_in_window"
+    else:
+        # issue #2 exact population; issue #1: template short-circuits are
+        # excluded as well (cold starts and matched_prefix != "").
+        pop = [e for e in data["events"] if not e.cold_start and not e.matched_prefix]
+        durs = [float(e.duration_ms) for e in pop]
+        srs = [float(e.search_ms) for e in pop]
+        p50_exact = _round(model.linear_quantile(durs, 0.50), 3)
+        p95_exact = _round(model.linear_quantile(durs, 0.95), 3)
+        s_p50_exact = _round(model.linear_quantile(srs, 0.50), 3)
+        s_p95_exact = _round(model.linear_quantile(srs, 0.95), 3)
+        exact_n = len(pop)
+        exact_basis = "raw"
+        exact_note = ""
     r8 = None
     if main_store is not None and "live" in data["origins"]:
         try:
@@ -958,6 +1114,8 @@ def health(
         "events": m["events"],
         "ok_n": m["ok_n"],
         "empty_n": m["empty_n"],
+        "empty_n_effective": empty_n_effective,
+        "shortcircuit": shortcircuit,
         "error_n": m["error_n"],
         "error_rate": m["error_rate"],
         "hit_rate": m["hit_rate"],
@@ -966,9 +1124,15 @@ def health(
         "dedup_empty_n": m["dedup_empty_n"],
         "dedup_empty_rate": m["dedup_empty_rate"],
         "latency_ms": {"p50_est": m["p50_ms_est"], "p95_est": m["p95_ms_est"], "max": m["max_ms"],
-                       "p50_open": m["p50_ms_open"], "p95_open": m["p95_ms_open"]},
+                       "p50_open": m["p50_ms_open"], "p95_open": m["p95_ms_open"],
+                       "p50_exact": p50_exact, "p95_exact": p95_exact,
+                       "exact_n": exact_n, "exact_basis": exact_basis,
+                       "exact_note": exact_note},
         "search_ms": {"p50_est": m["search_p50_ms_est"], "p95_est": m["search_p95_ms_est"],
-                      "p50_open": m["search_p50_ms_open"], "p95_open": m["search_p95_ms_open"]},
+                      "p50_open": m["search_p50_ms_open"], "p95_open": m["search_p95_ms_open"],
+                      "p50_exact": s_p50_exact, "p95_exact": s_p95_exact},
+        "quantile_method": "linear(k=q*(n-1))",
+        "delivery": delivery,
         "cold_start": {"n": m["cold_n"], "max": m["cold_max_ms"]},
         "search_source": {"cache": m["search_source"]["cache"], "search": m["search_source"]["search"],
                           "cache_share": m["cache_share"]},
@@ -1008,6 +1172,133 @@ def health(
         "flags": flagged,
         "verdict": verdict,
     }
+
+
+# --------------------------------------------------------------------------- #
+# join-claims (issue #2, claim 2): recall_event <-> injection_ledger join
+# --------------------------------------------------------------------------- #
+
+ALIGN_MODES = ("delivered_at", "ts")
+JOIN_DEFAULT_TOLERANCE_S = 120
+JOIN_MAX_TOLERANCE_S = 3600
+JOIN_SAMPLE_LIMIT = 20
+ALIGN_TS_WARNING = (
+    "WARNING: --align ts uses search time, not delivery time; "
+    "zero-injection may be a clock-basis artifact"
+)
+
+
+def join_claims(
+    store: ObsStore,
+    window: str = "7d",
+    *,
+    now: datetime | None = None,
+    main_store: Any = None,
+    origins: Sequence[str] | None = None,
+    align: str = "delivered_at",
+    tolerance_s: int = JOIN_DEFAULT_TOLERANCE_S,
+    session: str | None = None,
+) -> dict[str, Any]:
+    """Join each recall_event's expected injected ids against injection_ledger.
+
+    Clock basis (frozen): obs ``ts`` is the search time, ``delivered_at`` the
+    delivery time, ``injection_ledger.injected_at`` the claim time. The default
+    align is ``delivered_at`` (``--align ts`` is an explicit degraded mode that
+    sets ``align_warning``). A claim matches when a ledger row exists for the
+    same ``(session_id, memory_id)`` and
+    ``|injected_at - aligned_ts| <= tolerance_s`` (parsed UTC instants, never
+    string comparison).
+
+    Expected ids: ``injected_ids`` when ``injected IS NOT NULL``; a legacy row
+    (``injected IS NULL``) falls back to the ids in ``items_json``. Rows with
+    no expected ids (``injected=0`` / ``injected_ids='[]'`` / empty items) are
+    counted in ``skipped_no_ids``. Rolled days with no raw rows are counted in
+    ``rolled_no_raw_days`` and skipped (no error).
+    """
+    if align not in ALIGN_MODES:
+        raise ValueError(f"align must be one of {ALIGN_MODES}, got {align!r}")
+    tol = max(0, min(int(tolerance_s), JOIN_MAX_TOLERANCE_S))
+    now = now or store._now()
+    origin_list = tuple(origins) if origins else ("live",)
+    live_only = origin_list == ("live",)
+    first, last, _hours = model.window_bounds(now, window)
+    days = model.day_range(first, last)
+    rolled = store.rolled_days(first, last) if live_only else set()
+    raw_events = store.raw_events_between(first, last, origins=origin_list)
+    raw_days = {e.day for e in raw_events}
+    rolled_no_raw_days = sum(1 for d in days if d in rolled and d not in raw_days)
+    events = [e for e in raw_events if not session or e.session_id == session]
+
+    out: dict[str, Any] = {
+        "window": window,
+        "align": align,
+        "tolerance_s": tol,
+        "align_warning": ALIGN_TS_WARNING if align == "ts" else None,
+        "events": len(events),
+        "delivered": 0,
+        "undelivered": 0,
+        "skipped_no_time": 0,
+        "joinable": 0,
+        "skipped_no_ids": 0,
+        "matched": 0,
+        "partial": 0,
+        "zero_claim": 0,
+        "rolled_no_raw_days": rolled_no_raw_days,
+        "main_claims_table_missing": False,
+        "samples": [],
+    }
+    claims: dict[tuple[str, str], list[datetime]] = {}
+    if main_store is None:
+        out["main_claims_table_missing"] = True
+    elif events:
+        claims = main_store.claims_for_sessions([e.session_id for e in events])
+        out["main_claims_table_missing"] = bool(
+            getattr(main_store, "claims_table_missing", False)
+        )
+    samples: list[dict[str, Any]] = []
+    for e in events:
+        delivered_at = getattr(e, "delivered_at", None)
+        if delivered_at:
+            out["delivered"] += 1
+        else:
+            out["undelivered"] += 1
+        aligned = model.parse_utc_ts(delivered_at if align == "delivered_at" else e.ts)
+        if aligned is None:
+            out["skipped_no_time"] += 1
+            continue
+        if getattr(e, "injected", None) is not None:
+            ids = [str(x) for x in (e.injected_ids or [])]
+        else:
+            # legacy fallback: injected_ids may predate the detail columns
+            ids = [str(it.get("id")) for it in (e.items or []) if it.get("id")]
+        ids = [x for x in dict.fromkeys(ids) if x]
+        if not ids:
+            out["skipped_no_ids"] += 1
+            continue
+        out["joinable"] += 1
+        hits = 0
+        for mid in ids:
+            stamps = claims.get((e.session_id, mid), [])
+            if any(abs((c - aligned).total_seconds()) <= tol for c in stamps):
+                hits += 1
+        if hits == len(ids):
+            out["matched"] += 1
+        elif hits > 0:
+            out["partial"] += 1
+        else:
+            out["zero_claim"] += 1
+        if hits < len(ids) and len(samples) < JOIN_SAMPLE_LIMIT:
+            samples.append({
+                "event_id": getattr(e, "event_id", None),
+                "session_id": e.session_id,
+                "ts": e.ts,
+                "delivered_at": delivered_at,
+                "expected": len(ids),
+                "matched": hits,
+                "zero": hits == 0,
+            })
+    out["samples"] = samples
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1199,7 +1490,7 @@ def bad_queries(
     origins: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     data = collect(store, window, now=now, origins=origins)
-    events = [e for e in data["events"] if not session or e.session_id == session]
+    events = [e for e in data["search_events"] if not session or e.session_id == session]
     T = model.THRESHOLDS
 
     def dim(name: str, buckets: list[tuple[str, list[model.RecallEvent]]]) -> list[dict[str, Any]]:
@@ -1286,7 +1577,7 @@ def summary_block(
     store: ObsStore, now: datetime | None = None
 ) -> dict[str, Any]:
     data = collect(store, "24h", now=now)
-    m = _summary_metrics(data["agg"], data["events"], data["memory_day"])
+    m = _summary_metrics(data["agg"], data["search_events"], data["memory_day"])
     adv = advice(store, "24h", now=now, _data=data)
     top_drop = sorted(m["drop_reason"].items(), key=lambda kv: -kv[1])[:3]
     return {
@@ -1341,12 +1632,18 @@ def render_health(d: dict[str, Any]) -> str:
     lines = [
         f"== Q1 HEALTH window={d['window']} ({d['from_day']} → {d['to_day']}, "
         f"raw_days={d['raw_days']}, rolled_days={d['rolled_days']}, origins={','.join(d['origins'])}) ==",
-        f"events          : {d['events']}  (ok={d['ok_n']} empty={d['empty_n']} error={d['error_n']})",
+        f"events          : {d['events']}  (ok={d['ok_n']} empty={d['empty_n']} "
+        f"effective_empty={d.get('empty_n_effective', d['empty_n'])} error={d['error_n']})",
+        f"shortcircuit   : n={d['shortcircuit']['n']} rate={d['shortcircuit']['rate']:.2f} "
+        "prefixes=[" + (", ".join(f"{k}={v}" for k, v in d["shortcircuit"]["prefixes"].items()) or "")
+        + "]  (excluded from latency/zero_hit/template/repeat/search_source/R3/R7)",
         f"hit_rate        : {d['hit_rate']:.2f}   zero_hit={d['zero_hit_rate']:.2f}   "
         f"dedup_empty={d['dedup_empty_rate']:.2f} ({d['dedup_empty_n']})   error_rate={d['error_rate']:.2f}",
-        f"latency_ms      : p50_est={_lat(lat['p50_est'], lat.get('p50_open'))}  "
+        f"latency_ms      : p50_exact={_fmt(lat.get('p50_exact'))}  p95_exact={_fmt(lat.get('p95_exact'))}  "
+        f"p50_est={_lat(lat['p50_est'], lat.get('p50_open'))}  "
         f"p95_est={_lat(lat['p95_est'], lat.get('p95_open'))}  "
-        f"max={_fmt(lat['max'])}  | search_ms p95_est="
+        f"max={_fmt(lat['max'])}  | search_ms p50_exact={_fmt(d['search_ms'].get('p50_exact'))}  "
+        f"p95_exact={_fmt(d['search_ms'].get('p95_exact'))}  p95_est="
         f"{_lat(d['search_ms']['p95_est'], d['search_ms'].get('p95_open'))}",
         f"cold_start      : n={d['cold_start']['n']}  max={_fmt(d['cold_start']['max'])}  "
         "(excluded from latency hists / R7)",
@@ -1354,6 +1651,10 @@ def render_health(d: dict[str, Any]) -> str:
         f"(cache_share={d['search_source']['cache_share']:.2f})",
         f"coverage        : p50_est={_fmt(d['coverage']['p50_est'])}  low(<0.4)={d['coverage']['low_rate']:.2f}",
         f"injected        : {d['injected']['rows']} rows / {d['injected']['events']} events (avg {d['injected']['avg']:.1f})",
+        f"delivery        : delivered={d['delivery']['delivered_n']} recorded={d['delivery']['recorded_n']} "
+        f"missing={d['delivery']['missing_n']} undelivered={d['delivery']['undelivered_n']} "
+        f"avg_per_recorded={_fmt(round(d['delivery']['avg_per_recorded'], 2) if d['delivery']['avg_per_recorded'] is not None else None)} "
+        "(NULL≠0; avg 仅对 recorded 行)",
         "drop_reason     : " + " ".join(f"{k}={v}" for k, v in d["drop_reason"].items()),
         "tier_funnel     : " + (
             " | ".join(
@@ -1383,7 +1684,29 @@ def render_health(d: dict[str, Any]) -> str:
         f"retention={'ok' if not d['obs_health']['last_cleanup_error'] else 'ERROR: ' + d['obs_health']['last_cleanup_error']}"
         + ("  cap_overflow=1" if d["obs_health"].get("cap_overflow") else ""),
         f"verdict         : {d['verdict']}",
+        "quantile_method : p*_exact=linear k=q*(n-1) on raw values (only when no rolled day in window; "
+        "excludes cold starts and template short-circuits); p*_est=linear-in-bucket estimate over dur "
+        "hist (buckets 0-1..120000+ms, last bucket open)",
     ]
+    return "\n".join(lines)
+
+
+def render_join_claims(d: dict[str, Any]) -> str:
+    lines = [
+        f"== JOIN-CLAIMS window={d['window']} align={d['align']} tolerance_s={d['tolerance_s']} ==",
+        f"events={d['events']} delivered={d['delivered']} undelivered={d['undelivered']} "
+        f"skipped_no_time={d['skipped_no_time']} joinable={d['joinable']} skipped_no_ids={d['skipped_no_ids']}",
+        f"matched={d['matched']} partial={d['partial']} zero_claim={d['zero_claim']} "
+        f"rolled_no_raw_days={d['rolled_no_raw_days']} "
+        f"main_claims_table_missing={int(bool(d['main_claims_table_missing']))}",
+    ]
+    if d.get("align_warning"):
+        lines.append(f"align_warning   : {d['align_warning']}")
+    for s in d.get("samples", []):
+        lines.append(
+            f"  - event={s['event_id']} session={s['session_id']} ts={s['ts']} "
+            f"delivered_at={s['delivered_at']} expected={s['expected']} matched={s['matched']}"
+        )
     return "\n".join(lines)
 
 

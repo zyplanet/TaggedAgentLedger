@@ -58,6 +58,118 @@ Hermes 的 `state.db`（全部会话消息）→ 账本的确定性归档，无�
 
 **生命周期与硬约束**：原始事件保留 **14 天**，sidecar 硬上限 **20MB**（超出时从最旧日整日删 raw，**今天永不删**；仍超则 VACUUM 并在 `obs_meta.cap_overflow` 标记）；`obs_daily`/`obs_memory_day` 保留 180 天；rollup 只收 `origin='live'`（回放数据永不固化进日汇总）；维护跑在现有 3 小时归档 cron 里，每天一个短事务。
 
+### 2.6 tags：`role` 只属于 `raw_turn`
+
+- `role`（`role:user` / `role:assistant`）的语义是「这句话是谁说的」，**只对 `kind='raw_turn'` 行有意义**；
+  非对话行（`fact` / `preference` / `procedure` / `entity` / `decision` 等）不携带 `role:*` tag。
+- 迁移教训：一次历史迁移把旧的 `role` 列搬进 tags 时沿用了列默认值 `user`，把「调用方没说」固化成了一次
+  未声明。**迁移类改动必须按 `source` 推导语义，不得沿用列默认值**。
+- 写入侧已正确：`on_memory_write`（add/replace，`source=memory_mirror`）与 `memory_add`（`source=tool`）不写
+  `role:` tag。历史脏行用 `tools/clean_role_tags.py` 按语义谓词清洗
+  （`kind != 'raw_turn' AND (' ' || tags || ' ') LIKE '% role:user %'`，不分存活/死行、不按 scope/source 过滤）；
+  因为 `supersede` 把 tags 合并为并集（继承且不回填），残留的脏行会一代代续播，**清洗必须一次覆盖全部存活
+  脏行**。脚本不碰 `graveyard`（已删除历史不参与继承与召回，保留策略 = 保留原样、不追溯清洗）。
+- 清洗只改 `memories.tags`（移除精确等于 `role:user` 的 token、其余顺序不变），默认 dry-run、`--apply` 单事务、
+  幂等可重跑；`role:user` 是唯一被清的历史语义值，不写 `role:agent`、不动 `raw_turn` 行。
+- 只读验收口径：`--db` dry-run 用 `file:...?mode=ro` 打开；本机 WAL 库上 SQLite 会建立 0 字节 `-wal` 与 32KB `-shm`
+  辅助文件，主库 sha/字节与全部行逐位不变——验收“只读”以**主库 sha256 + 行数据**为准，不看目录项/mtime。
+
+### 2.7 obs 投递三态、时钟基准与分位式（issue #2）
+
+**投递三态（`delivered_at` / `injected`，不加列、不回填，NULL 永不当 0）**：
+
+| 状态 | 谓词 | 含义 |
+|---|---|---|
+| `undelivered` | `delivered_at IS NULL` | 事件未到投递段（`injected`/`injected_ids` 也 NULL） |
+| `injected_missing` | `delivered_at IS NOT NULL AND injected IS NULL` | 加列前/旧调用投递的 legacy 行，**不可回填、不得当 0** |
+| `recorded` | `injected IS NOT NULL` | 投递段已发生；`injected=0` 且 `injected_ids='[]'` = 投递但零注入 |
+
+- `injected` / `injected_ids` **只由** `ObsStore.record_delivery` 一条 UPDATE 写（`AND delivered_at IS NULL` 幂等）；
+  `RecallEvent.delivered_at` 是只读字段（不进 `ROW_COLUMNS`/`to_row`）；判定函数唯一：`core.obs.model.delivery_state()`。
+- `obs_daily.delivery_json`（additive，schema_version 仍 1，旧行 `'{}'`）键冻结：
+  `{"delivered","undelivered","recorded","missing","injected_sum","zero_n"}`，满足
+  `recorded + missing == delivered`、`delivered + undelivered == events`；`injected_sum` 只累加 `recorded` 行，
+  `zero_n` 数 `injected == 0` 的 `recorded` 行。
+- `health["delivery"]`：`covered_events / delivered_n / undelivered_n / recorded_n / missing_n / injected_sum / zero_n /
+  avg_per_recorded (= injected_sum / recorded_n，只对 recorded 行) / detail_coverage (= recorded_n / delivered_n) /
+  uncovered_events`；旧 rolled 行（`delivery_json='{}'`）计入 `uncovered_events`（unknown），不进任何分母、不算 0。
+- **`obs_daily.injected_n` / `obs_memory_day.injected_n` 是「检索侧注入条目数」（`sum(count)` / `items_json` 行数），
+  与投递列 `recall_event.injected` 不是同一口径**；列名与数值冻结不变。
+
+**时钟基准**：
+
+| 字段 | 含义 | 格式 |
+|---|---|---|
+| `recall_event.ts` | 搜索时刻（prefetch 发起） | `%Y-%m-%dT%H:%M:%S.mmmZ` |
+| `recall_event.delivered_at` | 投递时刻（宿主落库后 `record_delivery` 写） | 同上 |
+| `injection_ledger.injected_at` | claim 时刻（`claim_injections` 写） | `%Y-%m-%dT%H:%M:%S+00:00` |
+
+- `python -m core.obs.cli join-claims` 把窗口内事件的期望注入 id（`injected_ids`；legacy 行回退 `items_json`）与主库
+  `injection_ledger` 按 `(session_id, memory_id)` + 时刻容差 join：**默认 `--align delivered_at`、`--tolerance-s 120`**
+  （clamp `[0, 3600]`）；`--align ts` 是显式降级（stderr 打 `WARNING: --align ts uses search time...`，JSON
+  `align_warning` 非空）。同一 join 不得拿 `ts` 当投递时刻，否则跨分钟投递会被误判成 `zero_claim`。
+- 时间解析唯一入口 `core.obs.model.parse_utc_ts`（`...Z` / `+00:00` / 无时区按 UTC；失败返回 None 不抛）。
+
+**分位式（冻结）**：
+
+- 原始值分位唯一公式 `core.obs.model.linear_quantile(values, q)`：`k = q*(n-1)`，`f=floor(k)`，`c=min(f+1,n-1)`，
+  `f==c` 取 `v[f]`，否则 `v[f]+(v[c]-v[f])*(k-f)`；返回未四舍五入 float，空 → None，`q∉[0,1]` → ValueError。
+- `hist_percentile` 保留不动，但只是**桶估计**（`target=max(1, q*total)` 桶内线性；`HISTS['dur']` 17 桶
+  `0-1,1-2,2-5,…,60000-120000,>120000ms`，末桶开区间取下沿），字段一律带 `_est`，**不得叫分位**。
+- `health.quantile_method = "linear(k=q*(n-1))"`；`latency_ms` 增 `p50_exact/p95_exact/exact_n/exact_basis/exact_note`
+  （`search_ms` 增 `p50_exact/p95_exact`）：精确总体 = 窗口内 origin 过滤后、`cold_start==0` **且
+  `matched_prefix==''`**（排除模板短路，issue #1）的 raw 行；窗口含任何
+  rolled 天时精确字段为 `None`、`exact_basis="none"`、`exact_note="rolled_days_in_window"`（不拿旧桶伪造精确值）。
+  rollup 不算分位（只累加直方图）。`render_health` 末尾固定输出 `quantile_method` 脚注行。
+
+### 2.8 obs 热 store 外部写检测（issue #1 主张四）
+
+- **缺陷**：`_sync_index` 的 adopt 分支（`st.index is not None and not _store_dirty`）原来看不到 `dv != _dv_seen`，
+  直接把本进程 `entry.current` 当新状态采纳并把 `_dv_seen = dv` 抹平 → 热 store 在跨进程写（cron archiver /
+  service / 另一个 Hermes 进程）之后**永远看不到新行**，直到重启。修复：adopt 分支条件加 `and dv == self._dv_seen`；
+  `dv` 变了就走既有 `_publish_from_meta(reason="external")` 路径（>128 行走 overlay、≤128 行 / branch_switch 走
+  `_full_state_from_db`）。不引入 watermark/新表/新列，不改 `_classify`/overlay 机制/锁顺序。
+- **无变化也是 clean**：`_classify` 无 added/removed/changed（只写 `injection_ledger`/watermark/`tokens` 等不改
+  meta 快照的列）时 `_publish_from_meta` 不发布新 state，`_sync_index` 按 `entry.epoch` 未变标 `sync=clean dirty=none`
+  （不产生新 overlay 层）。
+- **标签语义（冻结）**：
+  - `sync=full dirty=external build_ms≈0`（0.001–0.05ms）= adopt 了同进程另一 store 已发布的 state（不是重建）；
+  - 外部行变化后的正路标签：>128 行 → `sync=incremental dirty=external build_ms>0`（overlay / 含删除走
+    `removed_ids` shadow）；≤128 行或 branch_switch → `sync=full dirty=external`（`_full_state_from_db` 重建，
+    kind 一律 `full`）；无 meta 变化 → `sync=clean dirty=none`。
+  - 「为什么没走增量」看 `phase_json.sync/dirty` 与行数阈值（`SMALL_STATE_REBUILD_ROWS=128`），不新增
+    `rebuild_reason` 字段/列。
+- **已知可接受代价（不优化）**：外部进程写完、同进程 A 先同步发布新 state 后，同进程 B 的 `dv` 也已变化，
+  B 会再从 meta 同步一次（与 A 的发布重叠但幂等，cost ≈ meta 扫描 + 少量 overlay 行，量级 ms，不是全量重建）。
+- 验收只认探针：热 store 跨进程 add/update/delete → 新行可见且标签如上（现网 38 列窗口内无正样本，仅作无回归辅助行）。
+
+**模板/通知类 query 头部短路（issue #1 主张一，2026-12-29）**：
+
+- 白名单五族（字节级、只在 index 0 匹配，不 strip/casefold/正则、不泛化 `[xxx:`）：
+  `[discussion:`、`[internal notification`、`[important:`（**复合**：其后可选一个空格再要求
+  `background process ` 机器头，`[important: 用户正文]`/`[member-quoted important: …]` 不命中）、
+  `[async delegation batch complete`、`@url:`；`[async delegation complete — deleg_…]` 不命中（不擅自加第六前缀）。
+  运维扩展：`LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES`（`;`/换行分隔、4–64 字符、无控制字符、不得只含 `[`/空白、
+  去重保留首个、≤16 条；非法条目跳过并写 `config_warning`，文案
+  `invalid LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES entry {e!r}; ignored`）。实现：`core/query_clean.py`
+  `match_template_prefix()` / `parse_template_prefixes()`（纯函数，不读 env）。
+- 接线：`queue_prefetch` / `prefetch` 在 `clean_prefetch_query` **之前**判定；命中即不碰 store（不取/清 cache、
+  不 claim、不触索引/预热），`prefetch` 写一条 recall_event（**不调 `skip_prefetch`**）后返回 `""`；`queue_prefetch`
+  命中直接返回并清掉该 session 的缓存。命中计数由 obs 记录（`matched_prefix` + daily `shortcircuit_n`/`shortcircuit_prefix`）。
+- 事件形态（`build_event(..., matched_prefix=...)` 冻结）：`outcome='empty'`（**不改 CHECK**，身份 = `matched_prefix != ''`，
+  派生谓词 `effective_empty = outcome=='empty' AND matched_prefix==''`）、`count/candidates/skipped_ledger/query_terms=0`
+  （跳过 `_query_terms`，不触分词器）、`warm_ready=1`、`deadline_hit=0`、`cold_start=0`、`build_ms=0`、`search_ms=0`、
+  `search_source='search'`、`query_used_trim/len/flags=''/0/''`、`phase={}`、`tiers=[]`、`items=[]`、`coverage=None`、
+  `duration_ms` = 实测耗时。新列 `recall_event.matched_prefix TEXT NOT NULL DEFAULT ''`（additive，schema_version 仍 1，
+  旧行 `''`）。
+- 统计口径：sc 进 `events`、字面 `ok_n/empty_n/error_n`、`delivery` 三态与 `shortcircuit_n/shortcircuit_prefix`
+  （`obs_daily` additive 两列，旧行 0/`'{}'`），**不进** `zero_hit_n`、`dedup_empty_n`、count/coverage/dur/search_dur 直方图、
+  `max_dur_ms`、`cold_n`、`search_n/cache_n`、`repeat_query_n`、`multiline_n/multiline_zero_hit_n`、
+  `missing_terms/template_missing_n`、`top_queries`、`long_query_low_cov`，也不进 #2 的 `p50_exact/p95_exact/exact_n`
+  与 `bad_queries`/`advice` 的 raw-detail 统计（R2/R3/R4 样本/R7/Q3 分桶）。`health` 输出
+  `shortcircuit={"n","rate","prefixes"}` 与 `empty_n_effective = empty_n - shortcircuit_n`；`zero_hit_rate` 分母仍
+  `events`（含 sc）、分子已排除 sc。`render_health` `events` 行显示 `effective_empty=`，并新增 `shortcircuit` 行。
+
 ---
 
 ## 3. 目录结构

@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COPY_DIRS = ("core", "adapter", "vendor", "service")
-COPY_FILES = ("NOTICE", "README.md", "NOTES.md")
+COPY_FILES = ("NOTICE", "README.md", "README.zh-CN.md", "NOTES.md")
 
 
 def is_real_profile_home(hermes_home: Path) -> bool:

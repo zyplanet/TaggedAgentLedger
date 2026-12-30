@@ -2,12 +2,25 @@
 
 No sqlite, no adapter imports — ``build_event`` is a pure function so tests can
 pin ``now`` and replay fixtures without a database (design §5.1).
+
+Quantile vocabulary (issue #2, frozen):
+
+* ``HISTS['dur']`` buckets are ``0-1, 1-2, 2-5, 5-10, 10-20, 20-50, 50-100,
+  100-200, 200-500, 500-1000, 1000-2000, 2000-5000, 5000-10000, 10000-20000,
+  20000-60000, 60000-120000, >120000 ms`` (17 buckets, last one open-ended).
+* ``hist_percentile`` is a **bucket estimate** (linear inside the bucket with
+  ``target = max(1, q * total)``); it is NOT the linear order-statistic
+  definition ``k = q * (n - 1)``, so every field derived from it carries the
+  ``_est`` suffix and is never called an exact quantile.
+* Exact quantiles are computed only from raw values with
+  ``linear_quantile`` (``k = q * (n - 1)``, linear interpolation).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from collections import Counter
@@ -107,7 +120,17 @@ def _maybe_json(payload: Any) -> dict[str, Any]:
 
 @dataclass(slots=True)
 class RecallEvent:
-    """One prefetch event; mirrors ``recall_event`` columns one-to-one."""
+    """One prefetch event; mirrors ``recall_event`` columns one-to-one.
+
+    Delivery columns (written only by ``ObsStore.record_delivery``; read-only
+    on this dataclass, never in ``ROW_COLUMNS``/``to_row``):
+
+    - ``delivered_at IS NULL`` -> ``undelivered``;
+    - ``delivered_at IS NOT NULL AND injected IS NULL`` -> ``injected_missing``
+      (legacy call shape, never backfilled, never read as 0);
+    - ``injected IS NOT NULL`` -> ``recorded`` (``0`` = delivered with zero
+      injected memories).
+    """
 
     ts: str
     day: str
@@ -155,9 +178,22 @@ class RecallEvent:
     phase: dict[str, Any] = field(default_factory=dict)
     # Additive deliver detail (written only by ObsStore.record_delivery, never
     # by insert_event): None = not delivered / legacy call, 0 + [] = delivered
-    # with zero injected memories.
+    # with zero injected memories. Delivery states (issue #2, frozen):
+    #   delivered_at IS NULL                        -> "undelivered"
+    #   delivered_at IS NOT NULL AND injected NULL  -> "injected_missing" (legacy, never backfilled, never 0)
+    #   injected IS NOT NULL                        -> "recorded" (0 = delivered with zero injected)
     injected: int | None = None
     injected_ids: list[str] = field(default_factory=list)
+    # Read-only (issue #2): written only by record_delivery; never in
+    # ROW_COLUMNS / to_row. NULL when the event never reached the deliver segment.
+    delivered_at: str | None = None
+    # Read-only: recall_event.id when the row was loaded from the sidecar
+    # (None for events built in memory) — used by join-claims samples.
+    event_id: int | None = None
+    # Additive column (issue #1 claim 1): the matched template/notification
+    # prefix literal for a short-circuited query; "" = normal search / old row.
+    # Short-circuit identity is ``matched_prefix != ""`` (outcome stays "empty").
+    matched_prefix: str = ""
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -198,6 +234,7 @@ class RecallEvent:
                 if self.phase
                 else ""
             ),
+            str(self.matched_prefix or "")[:64],
         )
 
 
@@ -208,7 +245,7 @@ ROW_COLUMNS = (
     "search_ms", "search_source", "tiers_json", "items_json",
     "corpus_missing_json", "missed_json", "cold_start", "origin",
     "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
-    "build_ms", "warm_ready", "phase_json",
+    "build_ms", "warm_ready", "phase_json", "matched_prefix",
 )
 
 
@@ -279,7 +316,54 @@ def row_to_event(row: Any) -> RecallEvent:
         ),
         injected=_safe_get(get, "injected", None),
         injected_ids=_parse_injected_ids(_safe_get(get, "injected_ids", None)),
+        delivered_at=_safe_get(get, "delivered_at", None),
+        event_id=(
+            int(_safe_get(get, "id", None))
+            if _safe_get(get, "id", None) is not None
+            else None
+        ),
+        matched_prefix=str(_safe_get(get, "matched_prefix", "") or "")[:64],
     )
+
+
+DELIVERY_STATES = ("undelivered", "injected_missing", "recorded")
+
+
+def delivery_state(event: Any) -> str:
+    """Three-state delivery classification (issue #2, frozen).
+
+    ``undelivered`` (delivered_at NULL), ``injected_missing`` (delivered_at set
+    but injected NULL: legacy rows / old call shape; must never be read as 0),
+    ``recorded`` (injected NOT NULL, including 0 = delivered with zero injected
+    memories). Never coerce NULL to 0 anywhere.
+    """
+    if not getattr(event, "delivered_at", None):
+        return "undelivered"
+    if getattr(event, "injected", None) is None:
+        return "injected_missing"
+    return "recorded"
+
+
+def parse_utc_ts(value: Any) -> datetime | None:
+    """Parse an obs/ledger timestamp into an aware UTC datetime; None on failure.
+
+    Accepts ``...Z``, ``...+00:00`` and any ISO-8601 offset; a naive value is
+    read as UTC (obs timestamps are written in UTC). Never raises (read path).
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _query_terms(query: str) -> int:
@@ -425,6 +509,7 @@ def build_event(
     build_ms: float = 0.0,
     phase: Mapping[str, Any] | None = None,
     warm_ready: bool = True,
+    matched_prefix: str = "",
 ) -> RecallEvent:
     _assert_warm_invariant(bool(deadline_hit), bool(warm_ready))
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
@@ -482,6 +567,52 @@ def build_event(
     ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + (
         f"{now.microsecond // 1000:03d}Z"
     )
+    sc_prefix = str(matched_prefix or "")[:64]
+    if sc_prefix:
+        # Template short-circuit event (issue #1 §3.4, frozen shape): no search
+        # ran. Identity is ``matched_prefix != ""``; ``outcome`` stays the
+        # literal "empty" (the CHECK constraint is frozen). No tokenizer call
+        # (query_terms = 0), no phase, no tiers/items; duration_ms is the
+        # measured elapsed time, search_ms/build_ms are 0.
+        count = 0
+        candidates = 0
+        skipped_ledger = 0
+        coverage_min = None
+        coverage_max = None
+        outcome = "empty"
+        err = ""
+        tiers_payload: list[dict[str, Any]] = []
+        items_payload: list[dict[str, Any]] = []
+        corpus_missing = []
+        missed = []
+        query_terms_value = 0
+        search_ms_value = 0.0
+        source = "search"
+        cold_flag = 0
+        query_used_trim = ""
+        query_used_len = 0
+        query_used_flags = ""
+        deadline_flag = 0
+        warm_ready_flag = 1
+        build_ms_value = 0.0
+        phase_value: dict[str, Any] = {}
+    else:
+        tiers_payload = cap_tiers_json([tier_projection(t) for t in tier_traces])
+        items_payload = [item_projection(ev) for ev in injected[:MAX_ITEMS]]
+        query_terms_value = _query_terms(raw_query)
+        coverage_min = min(covs) if covs else None
+        coverage_max = max(covs) if covs else None
+        search_ms_value = round(float(timings.get("search_ms") or 0.0), 3)
+        cold_flag = 1 if cold_start else 0
+        query_used_trim = norm_query(raw_query if used_query is None else used_query)[
+            :MAX_QUERY_TRIM
+        ]
+        query_used_len = len(raw_query if used_query is None else used_query)
+        query_used_flags = ",".join(str(f) for f in (used_flags or ()) if str(f))
+        deadline_flag = 1 if deadline_hit else 0
+        warm_ready_flag = 1 if warm_ready else 0
+        build_ms_value = round(float(build_ms or 0.0), 3)
+        phase_value = phase_projection(phase if phase is not None else getattr(result, "phase", None))
     return RecallEvent(
         ts=ts,
         day=local.strftime("%Y-%m-%d"),
@@ -491,35 +622,34 @@ def build_event(
         query_hash=query_hash(normalized),
         query_trim=normalized[:MAX_QUERY_TRIM],
         query_len=len(raw_query),
-        query_terms=_query_terms(raw_query),
+        query_terms=query_terms_value,
         # query_trim collapses whitespace (frozen §3.1), so line structure for
         # Q3's template dimension must be captured here (errata E15).
         query_lines=max(1, len([ln for ln in raw_query.splitlines() if ln.strip()])),
         count=count,
         candidates=candidates,
         skipped_ledger=skipped_ledger,
-        coverage_min=min(covs) if covs else None,
-        coverage_max=max(covs) if covs else None,
+        coverage_min=coverage_min,
+        coverage_max=coverage_max,
         outcome=outcome,
         error=err,
         duration_ms=round(float(timings.get("duration_ms") or 0.0), 3),
-        search_ms=round(float(timings.get("search_ms") or 0.0), 3),
+        search_ms=search_ms_value,
         search_source=source,
-        tiers=cap_tiers_json([tier_projection(t) for t in tier_traces]),
-        items=[item_projection(ev) for ev in injected[:MAX_ITEMS]],
+        tiers=tiers_payload,
+        items=items_payload,
         corpus_missing=corpus_missing,
         missed=missed,
-        cold_start=1 if cold_start else 0,
+        cold_start=cold_flag,
         origin=origin,
-        query_used_trim=norm_query(raw_query if used_query is None else used_query)[
-            :MAX_QUERY_TRIM
-        ],
-        query_used_len=len(raw_query if used_query is None else used_query),
-        query_used_flags=",".join(str(f) for f in (used_flags or ()) if str(f)),
-        deadline_hit=1 if deadline_hit else 0,
-        warm_ready=1 if warm_ready else 0,
-        build_ms=round(float(build_ms or 0.0), 3),
-        phase=phase_projection(phase if phase is not None else getattr(result, "phase", None)),
+        query_used_trim=query_used_trim,
+        query_used_len=query_used_len,
+        query_used_flags=query_used_flags,
+        deadline_hit=deadline_flag,
+        warm_ready=warm_ready_flag,
+        build_ms=build_ms_value,
+        phase=phase_value,
+        matched_prefix=sc_prefix,
     )
 
 
@@ -563,6 +693,11 @@ def hist_add(hist: Sequence[int], value: float, name: str) -> None:
 def hist_percentile(hist: Sequence[int], name: str, q: float) -> tuple[float | None, bool]:
     """Estimate a quantile from a fixed-bucket histogram (linear in bucket).
 
+    Bucket **estimate**, NOT the ``k = q * (n - 1)`` exact quantile definition
+    (use ``linear_quantile`` on raw values for exact quantiles). The target is
+    ``max(1, q * total)`` inside the bucket that crosses it; the open-ended last
+    bucket returns its lower edge.
+
     Returns ``(value, is_open)``: None for an empty histogram; when the quantile
     falls in the open-ended last bucket the value is that bucket's lower edge
     and ``is_open`` is True (E29-1: reports print ``>=<boundary>``).
@@ -592,6 +727,29 @@ def hist_percentile_est(hist: Sequence[int], name: str, q: float) -> float | Non
     """Value-only convenience wrapper (see ``hist_percentile``)."""
     value, _is_open = hist_percentile(hist, name, q)
     return value
+
+
+def linear_quantile(values: Sequence[float], q: float) -> float | None:
+    """Exact sample quantile by linear interpolation on sorted raw values.
+
+    Frozen formula (issue #2): ``k = q * (n - 1)``, ``f = floor(k)``,
+    ``c = min(f + 1, n - 1)`` -> ``v[f] + (v[c] - v[f]) * (k - f)``.
+    Returns the **unrounded** float; ``None`` for an empty sequence;
+    ``ValueError`` when ``q`` is outside ``[0, 1]``. The input is not mutated.
+    """
+    qf = float(q)
+    if not (0.0 <= qf <= 1.0):
+        raise ValueError(f"q must be within [0, 1], got {q!r}")
+    vals = sorted(float(v) for v in values)
+    n = len(vals)
+    if n == 0:
+        return None
+    k = qf * (n - 1)
+    f = int(math.floor(k))
+    c = min(f + 1, n - 1)
+    if f == c:
+        return vals[f]
+    return vals[f] + (vals[c] - vals[f]) * (k - f)
 
 
 def hist_max_upper(hist: Sequence[int], name: str) -> float | None:
@@ -758,6 +916,8 @@ __all__ = [
     "add_days",
     "build_event",
     "day_range",
+    "delivery_state",
+    "DELIVERY_STATES",
     "drop_reasons",
     "empty_hist",
     "hist_add",
@@ -767,8 +927,10 @@ __all__ = [
     "hist_percentile_est",
     "hist_sum",
     "is_template_shape",
+    "linear_quantile",
     "local_day",
     "parse_r7_env_override",
+    "parse_utc_ts",
     "window_bounds",
     "item_projection",
     "iter_terms",

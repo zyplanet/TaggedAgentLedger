@@ -256,7 +256,11 @@ Scripts write work databases to the system temp directory and do not dirty the c
 
 Each `prefetch` writes one `recall_event` row into `ledger_obs.db`: the cleaned query actually searched, the
 four-tier funnel, injected items, missing terms and corpus-missing terms, `deadline_hit` / `warm_ready` / `build_ms`
-/ `phase_json`, and more. The whole observation path is fail-open: failures only bump `suppressed_writes` and never
+/ `phase_json`, and more. Delivery is kept in three states over `delivered_at` / `injected` (`undelivered` /
+`injected_missing` / `recorded`; a NULL detail count is never read as 0), `health` reports `p50_exact` / `p95_exact`
+with the linear `k=q*(n-1)` formula only when the window has no rolled day (excludes cold starts and template
+short-circuits; histogram fields stay `_est` bucket estimates), and `join-claims` matches each event's expected injected ids against the claim ledger on `delivered_at`
+(±120 s) by default. The whole observation path is fail-open: failures only bump `suppressed_writes` and never
 touch recall.
 
 ```bash
@@ -298,6 +302,7 @@ Four time budgets each govern a different segment; the tightest one wins: **2 s 
 | `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` tool soft deadline (ms) |
 | `LEDGER_EN_STOPWORDS` | `1` | English query function-word filtering |
 | `LEDGER_ZH_STOPWORDS` | `1` | Chinese closed-class function-word filtering (query side only; invalid value falls back and records `config_warning`) |
+| `LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES` | empty | extra byte-exact head prefixes that short-circuit prefetch (separator `;` or newline, 4–64 chars, max 16; five built-in families already active — `[discussion:`, `[internal notification`, `[important: background process `, `[async delegation batch complete`, `@url:`; invalid entries are skipped and recorded in `config_warning`) |
 | `HERMES_MEMORY_OBS` | `1` | observation master switch (`0` = no sidecar, no config reading) |
 | `HERMES_MEMORY_OBS_DB` | `ledger_obs.db` beside the main db | sidecar path |
 | `HERMES_MEMORY_OBS_CAP_BYTES` | `20MB` | sidecar hard size cap |

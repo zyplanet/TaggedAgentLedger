@@ -54,6 +54,10 @@ class Evidence:
     # search() leaves it "". The tier fact belongs to the merge layer in core,
     # adapters must not recompute it (D7).
     tier: str = ""
+    # Provenance of the row, copied from ``memories.source``: one of
+    # "turn" / "archive" / "tool" / "memory_mirror" (same whitelist as the
+    # CHECK constraint); "" for Evidence literals constructed without a row.
+    source: str = ""
 
 
 @dataclass(slots=True)

@@ -29,6 +29,35 @@ def _frac(num: float, den: float) -> float:
     return round(float(num) / float(den), 6) if den else 0.0
 
 
+DELIVERY_KEYS = ("delivered", "undelivered", "recorded", "missing", "injected_sum", "zero_n")
+
+
+def delivery_buckets(events: Sequence[model.RecallEvent]) -> dict[str, int]:
+    """Three-state delivery counts for one day (issue #2, keys frozen).
+
+    ``delivered + undelivered == events`` and ``recorded + missing == delivered``.
+    ``injected_sum`` sums ``injected`` only over ``recorded`` rows (NULL is never
+    read as 0); ``zero_n`` counts recorded rows with ``injected == 0`` (delivered
+    with zero injected memories — a fact, not a missing value).
+    """
+    out = {k: 0 for k in DELIVERY_KEYS}
+    for e in events:
+        state = model.delivery_state(e)
+        if state == "recorded":
+            out["delivered"] += 1
+            out["recorded"] += 1
+            val = int(e.injected)
+            out["injected_sum"] += val
+            if val == 0:
+                out["zero_n"] += 1
+        elif state == "injected_missing":
+            out["delivered"] += 1
+            out["missing"] += 1
+        else:
+            out["undelivered"] += 1
+    return out
+
+
 class RollupDay:
     """Pure daily aggregator (E13: filters to live rows itself)."""
 
@@ -49,15 +78,30 @@ class RollupDay:
         ok_n = sum(1 for e in evs if e.outcome == "ok")
         empty_n = sum(1 for e in evs if e.outcome == "empty")
         error_n = sum(1 for e in evs if e.outcome == "error")
+        delivery = delivery_buckets(evs)
+        # issue #1 §3.5: template short-circuit rows count in events / literal
+        # outcome / delivery buckets and their own two counters, and NEVER in
+        # any search-quality or latency statistic below.
+        shortcircuit_n = sum(1 for e in evs if e.matched_prefix)
+        sc_counter: Counter[str] = Counter(
+            e.matched_prefix for e in evs if e.matched_prefix
+        )
+        top_sc = dict(sorted(sc_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:16])
+        sc_other = sum(v for k, v in sc_counter.items() if k not in top_sc)
+        if sc_other:
+            top_sc["_other"] = sc_other
+        qevs = [e for e in evs if not e.matched_prefix]
         # E6 + E2: a zero hit is a completed search with nothing to inject; an
         # errored call never ran the pipeline and is counted in error_n only.
         zero_hit_n = sum(
-            1 for e in evs if e.outcome != "error" and e.count == 0 and e.candidates == 0
+            1 for e in qevs if e.outcome != "error" and e.count == 0 and e.candidates == 0
         )
         dedup_empty_n = sum(
-            1 for e in evs if e.outcome != "error" and e.count == 0 and e.candidates > 0
+            1 for e in qevs if e.outcome != "error" and e.count == 0 and e.candidates > 0
         )
-        hit_n = sum(1 for e in evs if e.count > 0)
+        hit_n = sum(1 for e in qevs if e.count > 0)
+        # "检索侧注入条目数" (selected items, = sum of items_json rows); NOT the
+        # delivery column injected (recall_event.injected). Frozen semantics.
         injected_n = sum(int(e.count) for e in evs)
 
         count_hist = model.empty_hist("count")
@@ -82,7 +126,7 @@ class RollupDay:
         missing_occ_n = 0
         template_missing_n = 0
 
-        for e in evs:
+        for e in qevs:
             if e.search_source == "cache":
                 cache_n += 1
             else:
@@ -210,6 +254,9 @@ class RollupDay:
             "corpus_missing_terms": dict(top_corpus_missing),
             "cold_n": cold_n,
             "cold_max_ms": round(cold_max_ms, 3),
+            "delivery_json": delivery,
+            "shortcircuit_n": shortcircuit_n,
+            "shortcircuit_prefix": top_sc,
             "rollup_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "memory_day": memory_day,
         }
