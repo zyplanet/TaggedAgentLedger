@@ -13,10 +13,10 @@
 | `impl` additive 列 + 值域 + 透传 + health 分布 | **PASS** | `tests/test_b7_rust.py::test_impl_*`；schema_version 仍 1，`phase_json` 键集未动 |
 | fallback 不改变结果 / import / ABI / 单错同请求回退 / 3 次熔断 | **PASS** | `tools/b7_rust_verify.py` 与 `tests/test_b7_rust.py` |
 | 120+ terms 长 query < 5ms（rust 样本） | **PASS** | 140 terms：**3.11 ms**（Python 参考 44–101 ms） |
-| `pytest tests -q` | **PASS** | 574 passed（含新增 `tests/test_b7_rust.py` 10 条） |
-| `python3 tools/release_gate.py` | **GATE PASSED** | 硬门全过；`single_vendor_call_1x/2x`、`warm_8k_tiered_p95_2x` 由 TARGET-OPEN 转 TARGET-PASS |
+| `pytest tests -q` | **PASS** | 579 passed（含新增 `tests/test_b7_rust.py` 15 条） |
+| `python3 tools/release_gate.py` | **GATE PASSED** | 硬门全过（复测：prewarm 560.6ms、warm p95 663.5ms、single_vendor 59.3/27.1ms）|
 | Rust 单测 `cargo test --no-default-features` | **PASS** | 11 passed（`native/ledger-core-rs/src/kernel.rs`） |
-| **5000 行隔离副本建索引 < 100 ms** | **未达标（TARGET-OPEN）** | `retrieval.build_index` 中位 **≈ 140 ms**（Python 侧 token 序列化 ≈ 35 ms + Rust 内核 ≈ 100 ms）；Python 全量参考 ≈ 1990 ms（14× 提速）。拆段与后续路径见 §4 |
+| **5000 行隔离副本建索引 < 100 ms** | **未达标（TARGET-OPEN）** | 隔离进程：现网 5003 行副本 **127 ms**、verifier 压力语料（1.9M tokens / 165k 词）**124 ms**（原 140 / 290）；p3 探针进程内 563 → **253 ms**。拆段与后续路径见 §4、§6 |
 
 ## 1. 交付物
 
@@ -74,7 +74,7 @@ python3 tools/release_gate.py --json <gate.json>
 - store 级 `tiered_search`（zh30/zh200/mixed_typo/ascii_only）：rust 与强制 Python 逐条相等，
   `impl` 分别为 `rust` / `python`。
 - 本地写后（`CombinedIndex` + overlay 层视图）：`impl == "rust"`，与强制 Python 相等。
-- `pytest tests/test_b7_rust.py`：10 passed
+- `pytest tests/test_b7_rust.py`：15 passed
   - `test_rust_scores_bit_exact_with_python`（含长 query）
   - `test_store_results_carry_impl_through_tiered_search`（含写后 overlay 视图）
   - `test_add_and_set_document_keep_kernel_in_sync`
@@ -174,3 +174,36 @@ python3 tools/release_gate.py --json <gate.json>
    `_docs`（`CombinedIndex.__init__` 改为委托表钩子）。
 7. `stem_term` 在 Rust 复刻（纯 ASCII 后缀规则；Latin 折叠表只在 Python 分词侧，未复制）；
    `idf` 用 `f64::ln`，本机对 `n=5005` 全 df 与 `math.log` 逐位一致。
+
+## 6. 合同 A 段补齐与 A7 复测（`issues/batch7_issue1.md`，commit `f9baaa2` + 性能 commit）
+
+### 6.1 A1/A2/A4/A5/A6/A8
+
+| 条款 | 落地 |
+|---|---|
+| A1 接口冻结 | `_backend.artifact_candidates()/backend()/backend().probe()/reason/available/consecutive_errors/reset_backend()`、`IMPL*` 常量、`retrieval.build_index/search_traced` 签名、`Kernel(ids, blobs, config)`/`Kernel.from_snapshot(10 参)` 全部与合同一致，未新增 `force_impl` |
+| A2/A4 事件 `impl` | `Backend.impl_value()` 单一来源：探测失败 → 事件记 `fallback-import` / `fallback-abi`；探测后任何 Rust 异常（`build_kernel`/`from_snapshot`/`search`）计入连续计数并置 error latch → 事件 `fallback-error`；一次成功的 Rust 打分才清零/清 latch；3 次熔断后每个事件 `fallback-error`；`python` 只留给不过内核的 plain Python 索引。`tests/test_b7_rust.py` 覆盖（含 build 失败 → `fallback-error` → 成功打分恢复 `rust`） |
+| A2 `_expand` 首现序 | Python/Rust 两侧一致；≤1 未知词与 vendor 逐位；多未知词断言「每词选中词相同 + 扩展集相同 + id 顺序相同 + rtol ≤1e-12」 |
+| A5 值域写入侧 | `obs.model.normalize_impl`（+ `normalize_tokenizer_branch`，C3 同形）在 `build_event`、`RecallEvent.to_row`、`ObsStore.insert_event` 三处执行；`RecallEvent(impl='garbage')` 落库读回 `''`，无 DB CHECK |
+| A6 Latin 单源 | `.rs` 中无 fold 表（只有 ASCII `stem_term`） |
+| A8 制品与打包 | `vendor/ledger_core_rs/SHA256SUMS` 由 `tools/build_rust.py` 写出并被测试校验一致；测试用 `git check-ignore` 断言制品未被忽略；`tests/test_plugin_loader.py` 断言 staged 含 `.pyd` 与 `SHA256SUMS`；`NOTICE` 写明「构建期依赖，不随包分发」。本分支重编译后的制品：519168 bytes，sha256 见 `vendor/ledger_core_rs/SHA256SUMS`（合同 A8 里钉的是 `45eda56` 时的 `a1dfcb9c…`，每次重编都会变，**请以 SHA256SUMS 为准**） |
+
+### 6.2 A7 复测（隔离进程，bigram，5000 行 / 1.9M tokens）
+
+| 语料 | 优化前 `build_index` | 现在 | 其中 Python `token_blob` | Rust 内核 | pyo3+glue |
+|---|---|---|---|---|---|
+| verifier 压力语料（165k 词，`docs/tests/p3` 旧版） | 290 ms | **124 ms** | 44 ms | 66 ms（块 29 / 合并 22 / 散射+remap 15） | 14 ms |
+| 现网 5003 行只读副本（84k 词，1.94M tokens） | 137–140 ms | **127 ms** | ~57 ms | 45 ms（块 13 / 合并 12 / 散射 20） | ~14 ms |
+| p3 探针进程内（同一进程先跑 6 次 python arm） | 563 ms | **253 ms** | ~90 ms | ~105 ms | ~25 ms |
+
+本轮优化：分块 interner 只留 arena 文本（去掉 1.6M 个 String 克隆）、扁平 posting（去掉 1.6M 个小 Vec）、全局 posting 按确切容量分配 + 并行散射写入（去掉 remap 的 posting 构造与顺序拼接 90→15ms）、`Interner` 单次哈希 + 预分配表、按词表重复度自适应块数（密度 >0.15 → 4 块，否则 8 块；16 块 126ms vs 4 块 66ms）。
+
+**为什么 `<100ms` 在现有合同下不可达（交 @designer 裁定）**：
+1. 合同 A1 要求的 `token_blob` 校验 + 序列化在 Python 侧就是 **44 ms**（join 21、空白 regex 13、encode 8、count 3；已试 bytes.translate 5.7ms 但 unicode 空白仍要整串扫描 12.5ms，`isprintable()` 16.8ms 更慢），换来 Rust 侧只剩 56 ms 预算。
+2. 契约还要求 `Kernel(ids, blobs, config)` 逐文档接字节串，pyo3 提取 + 索引对象 ~14 ms 跑不掉。
+3. p3 探针进程里（先跑 6 次纯 Python arm 再测）**纯 C 层**的 `token_blob` 从 44 → 90ms，Rust 分块 29→44、合并 22→42：同一份代码被测量环境放大 ~1.5–2×（=253ms），无法靠代码消除。
+
+可选项（都需 @designer 裁决，我不自行改门限/语料）：
+- **(a) 续做并行词表合并**（哈希分区 64 桶并行分配 id + 复合 `order_key=(chunk, local)` 保序）：Rust 66 → ~30 ms，隔离进程 **~85 ms**（首次过 100ms），p3 进程内 ~200 ms。
+- **(b) ①store 直传 DB `tokens` 串**：生产路径省掉 21–31ms join（`RustIndex` 改存原串 + 惰性 split）——只对 store 路径生效，p3 探针传 list 时无效，且要动 store/index_registry 多处调用点。
+- **(c) 改测量口径**：p3 探针在独立进程测 rust 臂（不受前面 python arm 的堆状态影响），或门限按冻结语料的实测重钉（如 <150ms）。

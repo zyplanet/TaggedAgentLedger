@@ -130,13 +130,30 @@ pub struct Interner {
 
 impl Interner {
     fn new() -> Self {
+        Self::with_capacity(512)
+    }
+
+    /// Interner with a slot table sized for `terms` entries (load <= 0.7), so
+    /// a bulk merge can skip the incremental grow/rehash chain.
+    fn with_capacity(terms: usize) -> Self {
+        let mut slots = 1024usize;
+        while slots * 7 / 10 < terms {
+            slots *= 2;
+        }
         Interner {
-            slots: vec![0u64; 1024],
-            mask: 1023,
+            slots: vec![0u64; slots],
+            mask: slots - 1,
             arena: Vec::new(),
             spans: Vec::new(),
             hashes: Vec::new(),
         }
+    }
+
+    /// Term text for `id` (UTF-8 by construction).
+    #[inline]
+    fn str_of(&self, id: u32) -> &str {
+        let (offset, len) = self.spans[id as usize];
+        std::str::from_utf8(&self.arena[offset as usize..(offset + len) as usize]).unwrap_or("")
     }
 
     #[inline]
@@ -147,8 +164,13 @@ impl Interner {
 
     #[inline]
     fn get(&self, token: &str) -> Option<u32> {
+        self.get_hash(token, fx_hash(token.as_bytes()))
+    }
+
+    /// Lookup with the token's hash already computed by the caller.
+    #[inline]
+    fn get_hash(&self, token: &str, hash: u32) -> Option<u32> {
         let bytes = token.as_bytes();
-        let hash = fx_hash(bytes);
         let mut idx = (hash as usize) & self.mask;
         loop {
             let slot = self.slots[idx];
@@ -167,8 +189,14 @@ impl Interner {
 
     #[inline]
     fn insert(&mut self, token: &str) -> u32 {
+        let hash = fx_hash(token.as_bytes());
+        self.insert_hash(token, hash)
+    }
+
+    /// Insert with the token's hash already computed by the caller.
+    #[inline]
+    fn insert_hash(&mut self, token: &str, hash: u32) -> u32 {
         let bytes = token.as_bytes();
-        let hash = fx_hash(bytes);
         if (self.spans.len() + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
         }
@@ -416,7 +444,6 @@ impl Default for KernelConfig {
 
 #[derive(Clone)]
 struct TermInfo {
-    text: String,
     df: u32,
     /// `_df` insertion counter: bumped when df moves 0 -> 1, so sorting by it
     /// reproduces the reference Counter's key order after deletions.
@@ -483,11 +510,55 @@ impl FuzzyIndex {
     }
 }
 
+/// Pick the number of doc ranges for the parallel build.
+///
+/// The vocabulary merge is the one sequential phase, and its cost is the sum
+/// of the per-chunk vocabularies (`chunks x distinct terms per chunk`). On a
+/// corpus with little term overlap (few repeated terms per document) that sum
+/// grows fast with the chunk count, so such a corpus is indexed with fewer,
+/// bigger chunks: the parallel phase is memory-bound anyway (measured on a
+/// 165k-term / 1.9M-token corpus: 16 chunks 126 ms, 4 chunks 66 ms; on the
+/// 84k-term production shape 8 chunks is the sweet spot). The density probe
+/// stems a small prefix (~60k tokens, ~2 ms).
+fn choose_chunks(docs: &[(String, Vec<u8>)], threads: usize) -> usize {
+    let max_chunks = threads.min(8).min(docs.len().max(1)).max(1);
+    if threads <= 2 || docs.len() < 512 {
+        return threads.min(docs.len().max(1)).max(1);
+    }
+    let mut seen: FastSet<u32> = FastSet::default();
+    let mut tokens = 0usize;
+    for (_, blob) in docs.iter() {
+        if tokens >= 60_000 {
+            break;
+        }
+        if let Ok(text) = std::str::from_utf8(blob) {
+            for raw in text.split('\n') {
+                let norm = stem_term(raw);
+                seen.insert(fx_hash(norm.as_ref().as_bytes()));
+                tokens += 1;
+            }
+        }
+    }
+    if tokens == 0 {
+        return max_chunks;
+    }
+    let density = seen.len() as f64 / tokens as f64;
+    if density > 0.15 {
+        threads.min(4).min(docs.len().max(1)).max(1)
+    } else {
+        max_chunks
+    }
+}
+
 /// One worker's partial index over a contiguous range of documents.
 struct ChunkOut {
     n_docs: usize,
-    terms: Vec<(String, bool)>,
-    postings: Vec<Vec<(u32, u32)>>,
+    /// Local term dictionary (text lives in the interner arena, not in a
+    /// String per term: a 16-chunk build interns ~1.6M term slots).
+    interner: Interner,
+    phrasable: Vec<bool>,
+    /// Flat postings in doc order: (local term id, local doc, tf).
+    postings: Vec<(u32, u32, u32)>,
     df: Vec<u32>,
     seqs: Vec<Vec<u32>>,
     /// (local pair key, local doc position), doc order, one per doc per pair.
@@ -498,8 +569,8 @@ struct ChunkOut {
 /// first-appearance order across the range).
 fn build_chunk(docs: &[(String, Vec<u8>)], phrase_bonus: f64) -> ChunkOut {
     let mut interner = Interner::new();
-    let mut terms: Vec<(String, bool)> = Vec::new();
-    let mut postings: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut phr_flags: Vec<bool> = Vec::new();
+    let mut postings: Vec<(u32, u32, u32)> = Vec::new();
     let mut df: Vec<u32> = Vec::new();
     let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(docs.len());
     let mut seen_pos: Vec<u32> = Vec::new();
@@ -520,12 +591,7 @@ fn build_chunk(docs: &[(String, Vec<u8>)], phrase_bonus: f64) -> ChunkOut {
                         None => {
                             let phr = phrasable(norm.as_ref());
                             let id = interner.insert(norm.as_ref());
-                            let owned = match norm {
-                                Cow::Borrowed(t) => t.to_string(),
-                                Cow::Owned(t) => t,
-                            };
-                            terms.push((owned, phr));
-                            postings.push(Vec::new());
+                            phr_flags.push(phr);
                             df.push(0);
                             seen_pos.push(0);
                             id
@@ -547,13 +613,13 @@ fn build_chunk(docs: &[(String, Vec<u8>)], phrase_bonus: f64) -> ChunkOut {
         }
         for &(id, tf) in counts.iter() {
             df[id as usize] += 1;
-            postings[id as usize].push((local_doc as u32, tf));
+            postings.push((id, local_doc as u32, tf));
         }
         if phrase_bonus > 0.0 && seq.len() >= 2 {
             pair_seen.clear();
             for w in seq.windows(2) {
                 let (a, b) = (w[0], w[1]);
-                if terms[a as usize].1 && terms[b as usize].1 {
+                if phr_flags[a as usize] && phr_flags[b as usize] {
                     let key = pair_key(a, b);
                     if pair_seen.insert(key) {
                         pairs.push((key, local_doc as u32));
@@ -565,13 +631,21 @@ fn build_chunk(docs: &[(String, Vec<u8>)], phrase_bonus: f64) -> ChunkOut {
     }
     ChunkOut {
         n_docs: docs.len(),
-        terms,
+        interner,
+        phrasable: phr_flags,
         postings,
         df,
         seqs,
         pairs,
     }
 }
+
+/// Posting buffers for the parallel scatter: each entry is the raw start of a
+/// `Vec<(u32, u32)>` with capacity == df; worker threads write disjoint ranges
+/// and the lengths are set once every thread has joined.
+struct SendPtrs(Vec<*mut (u32, u32)>);
+unsafe impl Send for SendPtrs {}
+unsafe impl Sync for SendPtrs {}
 
 pub struct Kernel {
     cfg: KernelConfig,
@@ -651,35 +725,36 @@ impl Kernel {
     }
 
     /// Parallel build: contiguous doc ranges are indexed by independent
-    /// workers (own interner, postings and sequences), then merged in chunk
-    /// order. The merge reproduces the sequential build exactly: term ids and
-    /// `_df` order follow first appearance across the doc stream, posting
-    /// lists stay in ascending doc order, pair postings are rebuilt from the
-    /// merged sequences.
+    /// workers (own interner, flat postings and sequences), then merged in
+    /// chunk order. The merge reproduces the sequential build exactly: term
+    /// ids and `_df` order follow first appearance across the doc stream,
+    /// posting lists are written straight into per-term buffers in chunk/doc
+    /// order, and pair postings are rebuilt from the merged sequences.
     fn from_docs_parallel(cfg: KernelConfig, docs: Vec<(String, Vec<u8>)>, threads: usize) -> Self {
         let n_docs = docs.len();
         let total_bytes: usize = docs.iter().map(|(_, blob)| blob.len()).sum();
-        let target = total_bytes / threads + 1;
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(threads);
+        let chunk_count = choose_chunks(&docs, threads);
+        let target = total_bytes / chunk_count + 1;
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(chunk_count);
         let mut start = 0usize;
         let mut acc = 0usize;
         for i in 0..n_docs {
             acc += docs[i].1.len();
-            if acc >= target && ranges.len() + 1 < threads {
+            if acc >= target && ranges.len() + 1 < chunk_count {
                 ranges.push((start, i + 1));
                 start = i + 1;
                 acc = 0;
             }
         }
         ranges.push((start, n_docs));
-        // Phase 1 (parallel): index each doc range with its own interner.
+        // Phase 1 (parallel): each doc range is tokenised with its own local
+        // dictionary; postings are a flat (term, doc, tf) list in doc order.
         let outs: Vec<ChunkOut> = std::thread::scope(|scope| {
             let handles: Vec<_> = ranges
                 .iter()
                 .map(|&(a, b)| {
                     let slice = &docs[a..b];
-                    let phrase_bonus = cfg.phrase_bonus;
-                    scope.spawn(move || build_chunk(slice, phrase_bonus))
+                    scope.spawn(move || build_chunk(slice, cfg.phrase_bonus))
                 })
                 .collect();
             handles
@@ -690,70 +765,86 @@ impl Kernel {
         // Phase 2 (sequential): merge vocabularies in chunk order. Global ids
         // and `_df` order follow first appearance across the doc stream, which
         // is exactly what the sequential build produces.
+        let chunk_terms_total: usize = outs.iter().map(|o| o.interner.len()).sum();
         let mut k = Kernel::new(cfg);
+        k.interner = Interner::with_capacity(chunk_terms_total / 2 + 16);
         let mut maps: Vec<Vec<u32>> = Vec::with_capacity(outs.len());
+        let mut starts: Vec<Vec<u32>> = Vec::with_capacity(outs.len());
         let mut offsets: Vec<u32> = Vec::with_capacity(outs.len());
         let mut offset = 0u32;
+        let mut fill: Vec<u32> = Vec::new();
         for out in outs.iter() {
             offsets.push(offset);
             offset += out.n_docs as u32;
-            let mut map: Vec<u32> = Vec::with_capacity(out.terms.len());
-            for (local, (text, phr)) in out.terms.iter().enumerate() {
-                let gid = match k.interner.get(text) {
+            let n_local = out.interner.len();
+            let mut map: Vec<u32> = Vec::with_capacity(n_local);
+            let mut st: Vec<u32> = Vec::with_capacity(n_local);
+            for local in 0..n_local {
+                let text = out.interner.str_of(local as u32);
+                let hash = fx_hash(text.as_bytes());
+                let gid = match k.interner.get_hash(text, hash) {
                     Some(id) => id,
                     None => {
-                        let id = k.interner.insert(text);
+                        let id = k.interner.insert_hash(text, hash);
                         k.terms.push(TermInfo {
-                            text: text.clone(),
                             df: 0,
                             order_key: id,
-                            phrasable: *phr,
+                            phrasable: out.phrasable[local],
                         });
-                        k.postings.push(Vec::new());
                         k.seen_pos.push(0);
+                        fill.push(0);
                         id
                     }
                 };
-                k.terms[gid as usize].df += out.df[local];
+                let df_c = out.df[local];
+                k.terms[gid as usize].df += df_c;
+                st.push(fill[gid as usize]);
+                fill[gid as usize] += df_c;
                 map.push(gid);
             }
             maps.push(map);
+            starts.push(st);
         }
-        // Phase 3 (parallel): remap sequences and postings to global ids.
+        // Phase 3 (parallel): allocate each term's posting buffer with exact
+        // capacity, remap sequences and pairs, and scatter the flat postings
+        // straight into their disjoint slots.
+        let mut postings: Vec<Vec<(u32, u32)>> = Vec::with_capacity(k.terms.len());
+        let mut ptrs: Vec<*mut (u32, u32)> = Vec::with_capacity(k.terms.len());
+        for t in k.terms.iter() {
+            let mut v: Vec<(u32, u32)> = Vec::with_capacity(t.df as usize);
+            ptrs.push(v.as_mut_ptr());
+            postings.push(v);
+        }
         struct RemapOut {
             seqs: Vec<Vec<u32>>,
-            postings: Vec<(u32, Vec<(u32, u32)>)>,
             pairs: Vec<(u64, u32)>,
         }
+        let ptrs = SendPtrs(ptrs);
         let remapped: Vec<RemapOut> = std::thread::scope(|scope| {
             let handles: Vec<_> = outs
                 .iter()
+                .enumerate()
                 .zip(maps.iter())
+                .zip(starts.iter())
                 .zip(offsets.iter())
-                .map(|((out, map), &off)| {
+                .map(|((((ci, out), map), st), &off)| {
+                    let ptrs = &ptrs;
                     scope.spawn(move || {
+                        let _ = ci;
+                        let mut cursor: Vec<u32> = st.clone();
+                        for &(local, ldoc, tf) in out.postings.iter() {
+                            let li = local as usize;
+                            let gid = map[li] as usize;
+                            let pos = cursor[li] as usize;
+                            cursor[li] += 1;
+                            unsafe {
+                                *ptrs.0[gid].add(pos) = (ldoc + off, tf);
+                            }
+                        }
                         let seqs: Vec<Vec<u32>> = out
                             .seqs
                             .iter()
-                            .map(|seq| {
-                                let mut mapped = Vec::with_capacity(seq.len());
-                                for li in seq.iter() {
-                                    mapped.push(map[*li as usize]);
-                                }
-                                mapped
-                            })
-                            .collect();
-                        let postings: Vec<(u32, Vec<(u32, u32)>)> = out
-                            .postings
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, plist)| !plist.is_empty())
-                            .map(|(local, plist)| {
-                                (
-                                    map[local],
-                                    plist.iter().map(|&(ld, tf)| (ld + off, tf)).collect(),
-                                )
-                            })
+                            .map(|seq| seq.iter().map(|&li| map[li as usize]).collect())
                             .collect();
                         let pairs: Vec<(u64, u32)> = out
                             .pairs
@@ -764,7 +855,7 @@ impl Kernel {
                                 (pair_key(a, b), ldoc + off)
                             })
                             .collect();
-                        RemapOut { seqs, postings, pairs }
+                        RemapOut { seqs, pairs }
                     })
                 })
                 .collect();
@@ -773,17 +864,19 @@ impl Kernel {
                 .map(|h| h.join().expect("ledger-core-rs remap panicked"))
                 .collect()
         });
-        // Phase 4 (sequential): concatenate in chunk order (doc order, so
-        // posting lists stay ascending and sequences land in doc order).
+        // Every slot below df was written above; publish the lengths.
+        for (v, t) in postings.iter_mut().zip(k.terms.iter()) {
+            unsafe {
+                v.set_len(t.df as usize);
+            }
+        }
+        k.postings = postings;
+        k.seqs = Vec::with_capacity(n_docs);
+        k.lens = Vec::with_capacity(n_docs);
         for ro in remapped.into_iter() {
             for seq in ro.seqs.into_iter() {
                 k.lens.push(seq.len() as u32);
                 k.seqs.push(seq);
-            }
-            for (gid, plist) in ro.postings.into_iter() {
-                let dst = &mut k.postings[gid as usize];
-                dst.reserve(plist.len());
-                dst.extend(plist);
             }
             for (key, doc) in ro.pairs.into_iter() {
                 k.pair_postings.entry(key).or_default().push(doc);
@@ -842,7 +935,6 @@ impl Kernel {
             let phr = phrasable(&text);
             let id = k.interner.insert(&text);
             k.terms.push(TermInfo {
-                text,
                 df,
                 order_key: 0,
                 phrasable: phr,
@@ -868,7 +960,6 @@ impl Kernel {
                         let id = k.interner.insert(&tok);
                         let phr = phrasable(&tok);
                         k.terms.push(TermInfo {
-                            text: tok,
                             df: 0,
                             order_key: 0,
                             phrasable: phr,
@@ -941,12 +1032,7 @@ impl Kernel {
                 None => {
                     let phr = phrasable(norm.as_ref());
                     let id = self.interner.insert(norm.as_ref());
-                    let text = match norm {
-                        Cow::Borrowed(t) => t.to_string(),
-                        Cow::Owned(t) => t,
-                    };
                     self.terms.push(TermInfo {
-                        text,
                         df: 0,
                         order_key: 0,
                         phrasable: phr,
@@ -1137,8 +1223,14 @@ impl Kernel {
             let mut active: Vec<(u32, &str, u32)> = self
                 .terms
                 .iter()
-                .filter(|t| t.df > 0 && t.text.len() >= 5 && t.text.is_ascii() && is_ascii_alpha(&t.text))
-                .map(|t| (t.order_key, t.text.as_str(), t.df))
+                .enumerate()
+                .filter(|(i, t)| {
+                    t.df > 0 && {
+                        let s = self.interner.str_of(*i as u32);
+                        s.len() >= 5 && s.is_ascii() && is_ascii_alpha(s)
+                    }
+                })
+                .map(|(i, t)| (t.order_key, self.interner.str_of(i as u32), t.df))
                 .collect();
             active.sort_unstable_by_key(|w| w.0);
             words.reserve(active.len());
@@ -1213,8 +1305,9 @@ impl Kernel {
         let mut v: Vec<(u32, String, u32)> = self
             .terms
             .iter()
-            .filter(|t| t.df > 0)
-            .map(|t| (t.order_key, t.text.clone(), t.df))
+            .enumerate()
+            .filter(|(_, t)| t.df > 0)
+            .map(|(i, t)| (t.order_key, self.interner.str_of(i as u32).to_string(), t.df))
             .collect();
         v.sort_unstable_by_key(|x| x.0);
         v.into_iter().map(|(_, t, d)| (t, d)).collect()
@@ -1236,7 +1329,7 @@ impl Kernel {
         Some(
             counts
                 .into_iter()
-                .map(|(id, tf)| (self.terms[id as usize].text.clone(), tf))
+                .map(|(id, tf)| (self.interner.str_of(id).to_string(), tf))
                 .collect(),
         )
     }
@@ -1566,8 +1659,9 @@ mod tests {
             let mut v: Vec<(u32, String, u32)> = k
                 .terms
                 .iter()
-                .filter(|t| t.df > 0)
-                .map(|t| (t.order_key, t.text.clone(), t.df))
+                .enumerate()
+                .filter(|(_, t)| t.df > 0)
+                .map(|(i, t)| (t.order_key, k.interner.str_of(i as u32).to_string(), t.df))
                 .collect();
             v.sort_by_key(|x| x.0);
             v.into_iter().map(|(_, t, d)| (t, d)).collect()
