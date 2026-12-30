@@ -141,16 +141,31 @@
   （对齐现网只读副本 5011 行 / 1.923M tokens / ~112k 词）；`build_corpus(10000)` 为 2× 语料；生成器自带断言防语料漂移。
   **p3 改用该生成器**；verifier 现有 165k 词合成语料保留为 `STRESS-INFO` 行（只报数、不判门）——
   它是压力语料，不是 issue #3 的基线语料（issue 的 937ms 基线是在生产形状副本上量的）。
-- 现状：dev 83k 词语料 ~140ms、verifier 165k 词压力语料 520.8ms，**都不满足 <100ms** → T7-RUST 的 `<100ms` 判 **TARGET-OPEN 保持**；
-  dev 按 `docs/b7_rust_report.md §4` 续表：① store 直接把 DB `tokens` 串以单分隔符喂内核（省 31–36ms join+encode）；
-  ② posting 改 CSR 去掉顺序拼接；③ pyo3 提取用 buffer/memoryview。
-- 若 ①②③ 做完仍不达：@dev 把拆段实测交 @designer 裁定；**不得自行改门限/换语料**；任何改口径必须写进 #3 关闭评论的「实测 vs 承诺」行。
+- 现状（2026-12-30 追认，`60ea9ce`）：dev 165k 词压力语料隔离进程 124ms（token_blob 44 + pyo3 14 + Rust 66）、现网 5003 行副本 127ms、
+  压力语料同进程（先跑 python 臂后）253ms，**仍不满足 <100ms** → T7-RUST 的 `<100ms` 判 **TARGET-OPEN 保持**。
+- **测量口径补遗（冻结，见下「A7-M」）**：`build_index` 门必须在**每臂独立的新进程**里量（同进程先跑 Python 臂会把 token_blob 44→90ms、
+  Rust 各段放大 1.5–2×，那是堆/GC 污染，不是被量对象）；同进程数字只作 INFO。
+- **续做项（冻结，两项都做）**：① **store/构建入口直传持久化 `tokens` 串**（`build_index` 的 items 允许 `(doc_id, tokens: str|Sequence[str])`，
+  签名不变；传 `str` 时跳过 `join`，只做空白校验 + encode —— 生产路径省 21–31ms；这是 A1 校验的正当形态，校验不得放弃）；
+  ② **词表合并并行化（哈希分区）**（Rust 66→~30ms）。两者合计目标：冻结语料隔离进程中位 **<100ms**。
+- 若 ①② 做完仍 ≥100ms：@dev 把拆段实测交 @designer 裁定；**不得自行改门限/换语料**；任何改口径必须写进 #3 关闭评论的「实测 vs 承诺」行。
 - 2× 同测：gate 语料 2× 报建索引中位；`_expand` 用 2× 比值断言（两者 <5ms 且比值 ≤2，或低于计时底噪）。
+
+### A7-M 建索引门的测量协议（冻结，2026-12-30 补遗；@verifier p3 按此实现）
+
+- 门只看 `impl='rust'` 臂，且必须**独立子进程**测：新解释器、只 import 本仓 `core` + 冻结语料生成器、语料在进程内现场生成；
+  进程内 **1 次 warmup + ≥5 次计时** `build_index`，取中位数判门（与 issue #3「隔离副本微基准」同义：新进程冷状态，不是跑过 Python 臂后的堆）。
+- python 臂在**另一个**独立子进程按同协议测，只报数。同进程/跨臂共享进程的数字（含全量 pytest、`release_gate` 里顺带量的）**只作 INFO，不判门**。
+- `STRESS-INFO`（165k 词表压力语料）按同协议、只报数不判门；2× 语料建索引同样各起独立子进程、只报数。
+- 长 query（≥120 terms）与 `_expand` 1×/2× 在 build 所在进程内测（不另起进程），口径沿用现有 p3。
+- 判定阈值不变：rust 臂 × 冻结语料（5000 行 / 1.9M±2% tokens / distinct 110k±10%）`build_index` 中位 **<100ms**。
 
 ### A8 制品入仓、忽略规则与打包
 
-- 制品**入仓**：`vendor/ledger_core_rs/ledger_core_rs.abi3.pyd`（511488 bytes，sha256 `a1dfcb9ce62602070b05d86d0b0e4b7d35b5886bc0be6641201245dc505e5203`）；
-  同目录新增 `SHA256SUMS`（`<sha256>  ledger_core_rs.abi3.pyd`），并有一个测试校验文件 sha256 与 `SHA256SUMS` 一致（防二进制被手改）。
+- 制品**入仓**：`vendor/ledger_core_rs/ledger_core_rs.abi3.pyd`；**sha256 的唯一权威是同目录的 `SHA256SUMS`**
+  （`<sha256>  ledger_core_rs.abi3.pyd`，由 `tools/build_rust.py` 每次构建写出）。合同**不 pin 摘要数值**（重编译即变）：
+  本文件初版记录的 `a1dfcb9c…` 已因 A7 重构失效，现值为 `518144 bytes / b88ee597…`（`60ea9ce`），一律以 `SHA256SUMS` 为准；
+  测试断言 文件 sha256 == `SHA256SUMS` 里的值（防二进制被手改），`SHA256SUMS` 自身随制品同 commit 更新。
 - `.gitignore` 只忽略 `native/**/target/`、`*.whl`、`__pycache__/`、`*.pyc` 等；**不得**忽略 `vendor/**/*.pyd|*.so`
   （断言：`git check-ignore` 对制品路径退出非 0）。
 - `plugin/install.py` 的 `COPY_DIRS` 含 `vendor` → 制品（及 C5 的 `vendor/jieba`）随包；
@@ -371,3 +386,9 @@
   B1 空 scope 即就绪；B2 `SCOPE_WAIT_CAP_MS=2500` 与 `7400+20 < 7500 < 8000` 不变量；B4 出口门 ≥3 轮重启 3/3；C1 默认 bigram；
   C2 `retokenize_branch` 可中止可续做有进度；C3 `tokenizer_branch` additive 列；C4 成本模型按后端分档 `WARM_COST_MS_PER_1K_TOKENS_RUST=0.25`
   （jieba 仅 rust 后端在容量内，fallback + jieba 记 over 告警不自动回滚）；C6 `min_coverage` 本批不动、只重跑基线。
+- 2026-12-30 @designer 补遗（T7-RUST `60ea9ce` 复测后）：
+  A7 **门保留 <100ms**，新增 **A7-M 测量协议**（每臂独立子进程，1 warmup + ≥5 次中位；同进程/跨臂数字只作 INFO）——
+  这是去掉「同进程先跑 Python 臂导致 token_blob 44→90ms、Rust 段 1.5–2×」的测量污染，不是改门限；
+  续做项冻结为两项都要做：① `build_index` items 允许 `(doc_id, tokens: str | Sequence[str])`，传 `str` 跳过 join（生产 store 直传持久化 `tokens` 串；
+  A1 空白校验保留），② 词表合并哈希分区并行；两项后仍 ≥100ms 才回到 designer 裁定。
+  A8 **sha256 唯一权威改为 `vendor/ledger_core_rs/SHA256SUMS`**（合同不再 pin 摘要数值；`a1dfcb9c…` 作废，现值 `518144 bytes / b88ee597…`）。
