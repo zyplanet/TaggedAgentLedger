@@ -4,8 +4,8 @@
 
 ## 0. 结论（最新）
 
-- **Python 基线（本分支 HEAD，无 Rust 后端）**：`tests/golden` **24 passed + 5 RED**（`test_b7_cross_impl.py` 的跨实现用例按设计显式失败：缺 `core/_backend.py`/制品，不 skip；新增多未知词用例同样 RED）；全量 `pytest tests` = 588 passed / 5 failed（5 条全是本分支跨实现 RED，既有用例零回归）；`tests/acceptance/b7_impl/run_all.py` 三探针各 1 条 RED（前置未交付，exit 0）。
-- **Preview（非验收；`feat/b7-rust-kernel@60ea9ce` 快照）**：`pytest tests/golden` = **29/29 全绿**（双分支金标 + 七条语义 + tie 层 + 跨实现逐位一致 + store/tiered `impl=rust` + 多未知词首现序）。探针：**p1 22 PASS / 0 FAIL**、**p2 27 PASS / 0 FAIL**（含 A4 事件 `impl` 取值链、A5 值域写入侧、A1 空白 token 拒绝）、**p3 7 PASS / 1 FAIL**。
+- **Python 基线（本分支 HEAD，无 Rust 后端）**：`tests/golden` **24 passed + 7 RED**（`test_b7_cross_impl.py` 的跨实现用例按设计显式失败：缺 `core/_backend.py`/制品，不 skip；多未知词 + str 入口等价性用例同样 RED）；全量 `pytest tests` = 588 passed / 7 failed（7 条全是本分支跨实现 RED，既有用例零回归）；`tests/acceptance/b7_impl/run_all.py` 三探针各 1 条 RED（前置未交付，exit 0）。
+- **Preview（非验收；`feat/b7-rust-kernel@60ea9ce` 快照）**：`pytest tests/golden` = **29 passed + 2 RED**（双分支金标 + 七条语义 + tie 层 + 跨实现逐位一致 + store/tiered `impl=rust` + 多未知词首现序全绿；2 条 RED = 合同 A7 补遗的 `str` token 入口等价性，`60ea9ce` 尚未实现——`build_index` 把 `str` 按字符 `list()` 成单字符 token，df 实测 `{'e':18} != {'e':1}`）。探针：**p1 22 PASS / 0 FAIL**、**p2 27 PASS / 0 FAIL**（含 A4 事件 `impl` 取值链、A5 值域写入侧、A1 空白 token 拒绝）、**p3 7 PASS / 1 FAIL**。
 - **唯一未达项 = A7 性能门**：冻结语料（5000 行 / 1.9M tokens / 110,000 distinct）rust 臂独立子进程中位 **112.8ms**（复跑 114.1ms；样本 `[113.1, 110.5, 122.0, 112.7, 112.8]`）**≥100ms 门 → T7-RUST 判 TARGET-OPEN**（dev 自报隔离进程 124–127ms，同向）。长 query 120 terms 中位 1.09ms PASS、`_expand` 0.001ms PASS（对比 vendor 旧全表扫描 27–46ms）。
 - 合同 A2/A4/A5/A6/A7-M 的接口口径已按 `issues/batch7_issue1.md` 落地到本套测试/探针（§7 逐条对照）。
 
@@ -77,7 +77,7 @@ python3 tools/b7_golden_gate.py
 
 | 项 | 结果 |
 |---|---|
-| `pytest tests/golden -q` | **29 passed** |
+| `pytest tests/golden -q` | **29 passed + 2 RED**（str 入口等价性待 A7 续做 ①） |
 | p1 | **22 PASS / 0 FAIL / 1 INFO**（`SCHEMA-4d` 已按 A5 改断言并绿；`normalize_impl` 存在） |
 | p2 | **27 PASS / 0 FAIL**（`FB-OBS-1a..1d` 事件链四态全绿；`FB-BUILD-1..3` 绿；health 分布/触发率绿） |
 | p3 冻结语料 5000 行 | **FAIL**：rust 独立子进程中位 **112.76 ms**（样本 `[113.07, 110.49, 121.95, 112.67, 112.76]`）；复跑 **114.07 ms**（`[111.29, 111.75, 128.49, 114.07, 114.60]`）。语料：5000 行 / 1,900,000 tokens / 110,000 distinct |
@@ -98,6 +98,7 @@ python3 tools/b7_golden_gate.py
 
 ## 7. 当前遗留（待 @dev / @designer）
 
-1. **A7 `<100ms` 未达（唯一 FAIL）**：冻结语料 rust 隔离进程中位 112.8–114.1 ms。合同 A7 续做两项（① `build_index` 接受 `str` token 串跳过 join；② 词表合并哈希分区并行）尚未在 `60ea9ce` 落地；`60ea9ce` 落在 110k 词冻结语料上比 dev 自测（165k 压力语料 124ms）快 10ms 左右，但距 100ms 仍差 ~13ms。
+1. **A7 `<100ms` 未达（唯一性能 FAIL）**：冻结语料 rust 隔离进程中位 112.8–114.1 ms。合同 A7 续做两项（① `build_index` 接受 `str` token 串跳过 join；② 词表合并哈希分区并行）尚未在 `60ea9ce` 落地；`60ea9ce` 落在 110k 词冻结语料上比 dev 自测（165k 压力语料 124ms）快 10ms 左右，但距 100ms 仍差 ~13ms。
+1b. **A7 补遗 `str` 入口等价性 RED（2 条）**：`test_b7_cross_impl.py::test_list_and_str_token_entries_are_equivalent[bigram|jieba]` 在 `60ea9ce` 上显式失败（`str` 被 `list()` 成单字符 token），待 ① 落地后转绿；测试同时断言 list 入口的空白 token 仍被 A1 拒绝。
 2. **A7-M 测法注意**：我的 p3 每个子进程独立生成语料（~0.4s，不计时）+ 1 warmup + 5 计时，中位稳定（两次 112.8 / 114.1 ms，波动 ±1%）；正式验收将用 @dev 合入 `test/b7-golden` 后的最终 sha 重跑同一协议。
 3. 正式验收流程：@dev 合入 `test/b7-golden` 后给最终 sha → 我在独立 worktree（detach 到该 sha + merge `test/b7-golden`）跑 `python3 -m pytest tests -q`、`python3 tools/b7_golden_gate.py`、`python3 tests/acceptance/b7_impl/run_all.py` 与 `tools/release_gate.py`，逐条 verdict。

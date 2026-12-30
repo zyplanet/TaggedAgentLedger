@@ -273,6 +273,63 @@ def test_multi_unknown_expand_first_appearance_order_and_parity():
             )
 
 
+@pytest.mark.parametrize("branch", ["bigram", "jieba"])
+def test_list_and_str_token_entries_are_equivalent(branch):
+    """Contract §A7 addendum: build_index accepts (doc_id, tokens: str|Sequence).
+
+    ``str`` = the persisted ``memories.tokens`` string (split on ASCII
+    whitespace); ``list`` = already-split tokens (with A1 whitespace rejection).
+    Both entries must build the same df and the same ranking on both backends.
+    """
+    bm = _require_backend()
+    _require_rust_artifact()
+    _require_branch(branch)
+    from core import retrieval
+
+    items_list = S.corpus_items(branch)
+    items_str = [(doc_id, " ".join(toks)) for doc_id, toks in items_list]
+
+    with S.pinned_env():
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(bm, "artifact_candidates", lambda: [])
+            _reset_backend(bm)
+            py_list = retrieval.build_index(items_list, force_branch=branch)
+            py_str = retrieval.build_index(items_str, force_branch=branch)
+            assert _probe_impl(py_list) != "rust"
+            df_py_list = dict(py_list._df)
+            df_py_str = dict(py_str._df)
+            assert df_py_str == df_py_list, (
+                "python arm: str entry built a different df than list entry "
+                f"({len(df_py_str)} vs {len(df_py_list)} terms)"
+            )
+            for name, query in C.QUERIES.items():
+                a = py_list.search(query, top_k=max(1, len(py_list)))
+                b = py_str.search(query, top_k=max(1, len(py_str)))
+                ok, why = _pairwise_equal(a, b)
+                assert ok, f"python arm str vs list mismatch on {name}: {why}"
+
+        _reset_backend(bm)
+        rs_list = retrieval.build_index(items_list, force_branch=branch)
+        rs_str = retrieval.build_index(items_str, force_branch=branch)
+        assert _probe_impl(rs_list) == "rust" and _probe_impl(rs_str) == "rust"
+        assert dict(rs_str._df) == dict(rs_list._df), (
+            "rust arm: str entry df differs from list entry "
+            f"({len(dict(rs_str._df))} vs {len(dict(rs_list._df))} terms)"
+        )
+        for name, query in C.QUERIES.items():
+            a = rs_list.search(query, top_k=max(1, len(rs_list)))
+            b = rs_str.search(query, top_k=max(1, len(rs_str)))
+            ok, why = _pairwise_equal(a, b)
+            assert ok, f"rust arm str vs list mismatch on {name}: {why}"
+        # list entry still rejects a whitespace token (A1)
+        try:
+            retrieval.build_index([("bad", ["a b"])], force_branch=branch)
+            raised = False
+        except ValueError:
+            raised = True
+        assert raised, "list entry with a whitespace token must raise (A1)"
+
+
 @pytest.fixture(scope="module")
 def golden() -> dict:
     return json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
