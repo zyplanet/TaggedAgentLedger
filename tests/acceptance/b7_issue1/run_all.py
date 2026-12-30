@@ -24,6 +24,7 @@ PROBES = (
     ("p5_cost_model.py", []),
     ("p6_jieba_vendor.py", []),
     ("p7_b4_post_restart_check.py", ["--self-test"]),
+    ("p8_issue1_extras.py", []),
 )
 SUMMARY_RE = re.compile(r"^SUMMARY (\S+): pass=(\d+) fail=(\d+) red=(\d+) info=(\d+) total=(\d+)$")
 

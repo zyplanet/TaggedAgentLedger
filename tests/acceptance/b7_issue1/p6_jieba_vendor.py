@@ -97,66 +97,65 @@ def main(argv=None) -> int:
 
     vendor = ROOT / "vendor"
     jieba_dir = vendor / "jieba"
-    if not (jieba_dir / "__init__.py").exists():
-        rec.red("C5-0", f"{jieba_dir} missing (jieba vendor not delivered)")
-        _finish(rec, json_out)
-        return 0
-
-    # ---- C5-1 files / license / NOTICE --------------------------------------
-    license_txt = (jieba_dir / "LICENSE")
-    notice_txt = (ROOT / "NOTICE")
-    lic = license_txt.read_text(encoding="utf-8", errors="ignore") if license_txt.exists() else ""
-    notice = notice_txt.read_text(encoding="utf-8", errors="ignore") if notice_txt.exists() else ""
-    rec.check("C5-1a", license_txt.exists() and "MIT License" in lic,
-              f"vendor/jieba/LICENSE exists={license_txt.exists()} contains 'MIT License'={'MIT License' in lic}")
-    rec.check("C5-1b", "jieba" in notice and "0.42.1" in notice,
-              "NOTICE mentions jieba 0.42.1")
-
-    # ---- C5-2 dict checksum -------------------------------------------------
-    dict_path = jieba_dir / "dict.txt"
-    if not dict_path.exists():
-        rec.fail("C5-2a", "vendor/jieba/dict.txt missing")
-    else:
-        sha = hashlib.sha256(dict_path.read_bytes()).hexdigest()
-        rec.check(
-            "C5-2a",
-            sha == UPSTREAM_DICT_SHA256,
-            f"dict.txt sha256={sha} (upstream jieba 0.42.1 = {UPSTREAM_DICT_SHA256}, size={dict_path.stat().st_size})",
-        )
-        notes = (ROOT / "NOTES.md").read_text(encoding="utf-8", errors="ignore")
-        rec.check("C5-2b", sha in notes, f"NOTES.md records dict.txt sha256={sha in notes}")
-
-    # ---- C5-3 vendor import in a fresh interpreter --------------------------
-    imp_ms, lcut_ms, info = _fresh_import_time(vendor)
-    ok_import = str(jieba_dir).replace("\\", "/") in info.replace("\\", "/")
-    rec.check("C5-3a", ok_import and "ERROR" not in info,
-              f"fresh subprocess import jieba from vendor: {info[:160]}")
-    rec.info("C5-3b", f"fresh import jieba={imp_ms:.1f}ms, first lcut={lcut_ms:.1f}ms (offline env, no proxy)")
-
-    # ---- C5-4 install staging carries vendor/jieba --------------------------
     tmp = Path(tempfile.mkdtemp(prefix="b7i1_p6_"))
-    staging = tmp / "staging_home"
-    proc = subprocess.run(
-        [sys.executable, str(ROOT / "plugin" / "install.py"), str(staging)],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=180,
-    )
-    staged_plugin = staging / "plugins" / "ledger"
-    staged_jieba = staged_plugin / "vendor" / "jieba"
-    needed = ["__init__.py", "dict.txt", "LICENSE"]
-    missing = [n for n in needed if not (staged_jieba / n).exists()]
-    rec.check(
-        "C5-4a",
-        proc.returncode == 0 and not missing,
-        f"install.py staging rc={proc.returncode}; staged vendor/jieba missing={missing}; "
-        f"tail={(proc.stdout or proc.stderr).strip().splitlines()[-1:]}",
-    )
-    if staged_plugin.exists():
-        rec.info(
-            "C5-4b",
-            f"staged plugin size={_dir_size(staged_plugin)/1e6:.1f}MB, "
-            f"vendor size={_dir_size(staged_plugin/'vendor')/1e6:.1f}MB, "
-            f"vendor/jieba size={_dir_size(staged_jieba)/1e6 if staged_jieba.exists() else 0:.1f}MB",
+    has_vendor = (jieba_dir / "__init__.py").exists()
+    if not has_vendor:
+        rec.red("C5-0", f"{jieba_dir} missing (jieba vendor not delivered)")
+    else:
+        # ---- C5-1 files / license / NOTICE --------------------------------------
+        license_txt = (jieba_dir / "LICENSE")
+        notice_txt = (ROOT / "NOTICE")
+        lic = license_txt.read_text(encoding="utf-8", errors="ignore") if license_txt.exists() else ""
+        notice = notice_txt.read_text(encoding="utf-8", errors="ignore") if notice_txt.exists() else ""
+        rec.check("C5-1a", license_txt.exists() and "MIT License" in lic,
+                  f"vendor/jieba/LICENSE exists={license_txt.exists()} contains 'MIT License'={'MIT License' in lic}")
+        rec.check("C5-1b", "jieba" in notice and "0.42.1" in notice,
+                  "NOTICE mentions jieba 0.42.1")
+
+        # ---- C5-2 dict checksum -------------------------------------------------
+        dict_path = jieba_dir / "dict.txt"
+        if not dict_path.exists():
+            rec.fail("C5-2a", "vendor/jieba/dict.txt missing")
+        else:
+            sha = hashlib.sha256(dict_path.read_bytes()).hexdigest()
+            rec.check(
+                "C5-2a",
+                sha == UPSTREAM_DICT_SHA256,
+                f"dict.txt sha256={sha} (upstream jieba 0.42.1 = {UPSTREAM_DICT_SHA256}, size={dict_path.stat().st_size})",
+            )
+            notes = (ROOT / "NOTES.md").read_text(encoding="utf-8", errors="ignore")
+            rec.check("C5-2b", sha in notes, f"NOTES.md records dict.txt sha256={sha in notes}")
+
+        # ---- C5-3 vendor import in a fresh interpreter --------------------------
+        imp_ms, lcut_ms, info = _fresh_import_time(vendor)
+        ok_import = str(jieba_dir).replace("\\", "/") in info.replace("\\", "/")
+        rec.check("C5-3a", ok_import and "ERROR" not in info,
+                  f"fresh subprocess import jieba from vendor: {info[:160]}")
+        rec.info("C5-3b", f"fresh import jieba={imp_ms:.1f}ms, first lcut={lcut_ms:.1f}ms (offline env, no proxy)")
+
+        # ---- C5-4 install staging carries vendor/jieba --------------------------
+        staging = tmp / "staging_home"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "plugin" / "install.py"), str(staging)],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=180,
         )
+        staged_plugin = staging / "plugins" / "ledger"
+        staged_jieba = staged_plugin / "vendor" / "jieba"
+        needed = ["__init__.py", "dict.txt", "LICENSE"]
+        missing = [n for n in needed if not (staged_jieba / n).exists()]
+        rec.check(
+            "C5-4a",
+            proc.returncode == 0 and not missing,
+            f"install.py staging rc={proc.returncode}; staged vendor/jieba missing={missing}; "
+            f"tail={(proc.stdout or proc.stderr).strip().splitlines()[-1:]}",
+        )
+        if staged_plugin.exists():
+            rec.info(
+                "C5-4b",
+                f"staged plugin size={_dir_size(staged_plugin)/1e6:.1f}MB, "
+                f"vendor size={_dir_size(staged_plugin/'vendor')/1e6:.1f}MB, "
+                f"vendor/jieba size={_dir_size(staged_jieba)/1e6 if staged_jieba.exists() else 0:.1f}MB",
+            )
 
     # ---- C6-1 min_coverage untouched ----------------------------------------
     try:
