@@ -68,7 +68,8 @@ DDL = (
       phase_json       TEXT    NOT NULL DEFAULT '',
       injected         INTEGER,  -- delivery segment: count of injected memories (NULL = not recorded/legacy, never 0)
       injected_ids     TEXT,     -- delivery segment: JSON array of injected memory ids
-      matched_prefix   TEXT    NOT NULL DEFAULT ''  -- template short-circuit literal ('' = normal search / old row)
+      matched_prefix   TEXT    NOT NULL DEFAULT '', -- template short-circuit literal ('' = normal search / old row)
+      impl             TEXT    NOT NULL DEFAULT ''  -- scoring impl (issue #3): ''|python|rust|fallback-import|fallback-abi|fallback-error
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rq_day  ON recall_event(day)",
@@ -158,7 +159,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
         "cold_start", "origin", "delivered_at", "channel",
         "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
         "build_ms", "warm_ready", "phase_json", "injected", "injected_ids",
-        "matched_prefix",
+        "matched_prefix", "impl",
     ),
     "observe_ref": (
         "id", "ts", "day", "session_id", "memory_id", "event_id", "signal", "overlap_n",
@@ -198,6 +199,8 @@ ADDITIVE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("injected_ids", "injected_ids TEXT"),
         # issue #1: template short-circuit literal; old rows read ''
         ("matched_prefix", "matched_prefix TEXT NOT NULL DEFAULT ''"),
+        # issue #3: scoring implementation path; old rows read ''
+        ("impl", "impl TEXT NOT NULL DEFAULT ''"),
     ),
     "obs_daily": (
         ("cold_n", "cold_n INTEGER NOT NULL DEFAULT 0"),

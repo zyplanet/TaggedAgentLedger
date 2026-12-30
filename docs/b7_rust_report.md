@@ -1,0 +1,176 @@
+# batch7 / T7-RUST 自测报告（issue #3，契约 batch6 §7）
+
+分支 `feat/b7-rust-kernel`（worktree `D:\hermes-workspace\wt-b7-rust`，基线 `dev@5dfa01e`）。
+本文件是 @dev 的自测报告；独立验收（金标准 / 逐位 tie / 独立探针）由 @verifier 的
+`test/b7-golden` 给出。
+
+## 0. 结论速览
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| Python 互操作与位级一致（索引级 / store tiered / overlay 视图） | **PASS** | `tools/b7_rust_verify.py`：index parity failures = 0；tiered/store 各查询 `equal=true`（ids 与 `repr(score)` 逐位，含 tie 序） |
+| `_expand` 去 O(vocab) | **PASS** | 候选索引（删除签名）替代全词表扫描；Python `_expand` 0.00ms（5 次均摊），Rust `expand_terms` 0.01ms；语义与 vendor 一致（含同 df 先者胜、六字母门槛、`_within_one_edit`） |
+| `impl` additive 列 + 值域 + 透传 + health 分布 | **PASS** | `tests/test_b7_rust.py::test_impl_*`；schema_version 仍 1，`phase_json` 键集未动 |
+| fallback 不改变结果 / import / ABI / 单错同请求回退 / 3 次熔断 | **PASS** | `tools/b7_rust_verify.py` 与 `tests/test_b7_rust.py` |
+| 120+ terms 长 query < 5ms（rust 样本） | **PASS** | 140 terms：**3.11 ms**（Python 参考 44–101 ms） |
+| `pytest tests -q` | **PASS** | 574 passed（含新增 `tests/test_b7_rust.py` 10 条） |
+| `python3 tools/release_gate.py` | **GATE PASSED** | 硬门全过；`single_vendor_call_1x/2x`、`warm_8k_tiered_p95_2x` 由 TARGET-OPEN 转 TARGET-PASS |
+| Rust 单测 `cargo test --no-default-features` | **PASS** | 11 passed（`native/ledger-core-rs/src/kernel.rs`） |
+| **5000 行隔离副本建索引 < 100 ms** | **未达标（TARGET-OPEN）** | `retrieval.build_index` 中位 **≈ 140 ms**（Python 侧 token 序列化 ≈ 35 ms + Rust 内核 ≈ 100 ms）；Python 全量参考 ≈ 1990 ms（14× 提速）。拆段与后续路径见 §4 |
+
+## 1. 交付物
+
+| 路径 | 说明 |
+|---|---|
+| `native/ledger-core-rs/` | crate 源码：`Cargo.toml`、`Cargo.lock`、`src/kernel.rs`（纯内核，无 pyo3）、`src/pyglue.rs`（abi3-py311 绑定）、`src/lib.rs`、`tests/build_bench.rs`（自包含基准，ignored）、`README.md` |
+| `tools/build_rust.py` | maturin 构建脚本（`--maturin PATH`），从 wheel 取模块写到 `vendor/ledger_core_rs/`，打印 sha256 |
+| `vendor/ledger_core_rs/ledger_core_rs.abi3.pyd` | 制品入仓：511488 bytes，sha256 `a1dfcb9ce62602070b05d86d0b0e4b7d35b5886bc0be6641201245dc505e5203`；`plugin/install.py` 的 `vendor/**` 自动分发；`.gitignore` 排除 `native/**/target/`、`*.whl` |
+| `core/_backend.py` | 探测（import + ABI tag + 空语料 round-trip，一次/进程）、`build_kernel`、快照视图内核（`from_snapshot` + 失效签名）、单边界异常回退、3 次熔断、`merge_impls` |
+| `core/retrieval.py` | `_LedgerBM25`（`_expand` 候选索引，Python 路径）、`RustIndex`（vendor 表面 + 惰性 Python 表）、`build_index` 双后端分发（签名不变）、`search_traced`、`coverage_fields` 走表钩子 |
+| `core/index_registry.py` | `OverlayLayer.fresh/shadow` 走表钩子；`CombinedIndex` 不再物化 5000 行 `_docs`、`search_traced` 聚合 `impl`；`_scored_view` 清缓存 + 置 `_rs_view` 并交表层 |
+| `core/models.py` | `SearchResult.impl`、`TieredResult.impl`（默认 `''`） |
+| `core/store.py` | `search` 走 `search_traced` 并写 `SearchResult.impl`；`_tiered_search_run` 聚合 `TieredResult.impl` |
+| `core/obs/model.py` | `IMPLS`/`IMPL_*` 常量、`RecallEvent.impl`、`ROW_COLUMNS` 末尾 `impl`、`to_row`/`row_to_event`、`build_event(..., impl="")`（短路分支恒 `''`） |
+| `core/obs/store.py` | DDL `impl TEXT NOT NULL DEFAULT ''`、`REQUIRED_COLUMNS`、`ADDITIVE_COLUMNS`（幂等补列，schema_version 仍 1） |
+| `core/obs/report.py` | `agg["impl"]` 分布 → `health()["impl"]`（rust/python/fallback-import/fallback-abi/fallback-error/unset）+ `render_health` 一行 |
+| `tests/test_b7_rust.py` | 10 条新增 UT（见 §3） |
+| `tools/b7_rust_verify.py` | 可复跑验收探针（只读副本；parity / fallback / 成本） |
+| `NOTICE`、`NOTES.md`（§7.1、§3）、`README.md`、`.gitignore` | 许可（pyo3 等 crate，仅构建期）、设计取舍与边界、依赖说明 |
+
+未改：`vendor/brain4agent/*`（一字节未动）、`phase_json` 键集、`outcome` CHECK、`schema_version`。
+
+## 2. 复跑命令
+
+```sh
+# 1) Rust 单测（不链 libpython）与自包含基准
+cd native/ledger-core-rs
+cargo test --no-default-features
+cargo test --release --no-default-features --test build_bench -- --ignored --nocapture
+
+# 2) 重新构建制品（需要 maturin + Rust 工具链）
+cd ../.. && python3 tools/build_rust.py --maturin <path-to-maturin>
+
+# 3) 全量 pytest
+python3 -m pytest tests -q
+
+# 4) 只读副本验收探针（parity / fallback / 成本）
+python3 tools/b7_rust_verify.py --json <out.json>
+
+# 5) 发布门
+python3 tools/release_gate.py --json <gate.json>
+```
+
+原始日志（本机）：
+`C:\Users\diphda\AppData\Local\hermes\profiles\dev\cache\scratch\b7_verify.log`、
+`...\b7_verify_result.json`、`...\b7_release_gate.log`、`...\b7_release_gate.json`、
+`...\b7_release_gate_baseline.log`（基线 5dfa01e，无 Rust）、`...\b7_pytest.log`。
+
+## 3. 结果
+
+### 3.1 位级一致（`tools/b7_rust_verify.py`，5004 行只读副本，bigram，1.94M tokens）
+
+- 索引级：9 条查询 + 140-term 长 query，`impl == "rust"`，`index_parity_failures = 0`
+  （`(memory_id, repr(score))` 全等）。
+- store 级 `tiered_search`（zh30/zh200/mixed_typo/ascii_only）：rust 与强制 Python 逐条相等，
+  `impl` 分别为 `rust` / `python`。
+- 本地写后（`CombinedIndex` + overlay 层视图）：`impl == "rust"`，与强制 Python 相等。
+- `pytest tests/test_b7_rust.py`：10 passed
+  - `test_rust_scores_bit_exact_with_python`（含长 query）
+  - `test_store_results_carry_impl_through_tiered_search`（含写后 overlay 视图）
+  - `test_add_and_set_document_keep_kernel_in_sync`
+  - `test_expand_selection_matches_vendored_scan`（同 df 先者胜、词序反转翻转胜者、六字母门槛、非 ASCII、重复词）
+  - `test_expand_does_not_scan_the_vocabulary`（禁掉 `_fuzzy_candidates` 仍正确）
+  - `test_fallback_import_and_abi_reasons`
+  - `test_rust_error_falls_back_same_request_and_breaker_trips`
+  - `test_success_resets_consecutive_errors`
+  - `test_impl_column_is_additive_with_frozen_domain`
+  - `test_impl_roundtrips_through_obs_store_and_health`
+
+### 3.2 fallback / 熔断（探针输出）
+
+```json
+"fallback_import": {"reason": "fallback-import", "index_type": "_LedgerBM25", "impl": "python", "matches_rust": true}
+"fallback_abi": {"reason": "fallback-abi", "probe_ok": false}
+"fallback_error": {"impls": ["fallback-error","fallback-error","fallback-error","python"],
+                   "all_three_equal_python": true, "breaker_latched": true, "reason": "breaker"}
+"after_reset_impl": "rust"
+```
+
+### 3.3 成本（同副本；先测后建 Python 参考，避免内存叠加失真）
+
+| 指标 | Rust | Python 参考 | 门槛 |
+|---|---|---|---|
+| `retrieval.build_index`（5004 行 / 1.94M tokens） | 中位 **135.7–140 ms**（多次运行 134–146） | 1990 ms | **< 100 ms（未达）** |
+| 140-term 长 query（top_k=10） | **3.11 ms** | 44–101 ms | < 5 ms（达） |
+| zh800 | 0.98 ms | 50–110 ms | — |
+| `mixed_typo`（`_expand` 路径） | 2.35 ms | 48–69 ms | — |
+| `_expand`（mixed_typo 去重后 40 terms，5 次均摊） | 0.01 ms（Rust） | 0.00 ms（Python 候选索引） | 原 vendor 全表扫描 2× 投影 ~90 ms |
+
+### 3.4 发布门前后对比（`tools/release_gate.py`，同一台机、同一 live 库副本）
+
+| 门/基准 | 基线 `5dfa01e`（纯 Python） | 本分支（Rust） |
+|---|---|---|
+| GATE | PASSED | **PASSED** |
+| prewarm_1x_completes（硬） | 1991.0 ms | **543.2 ms** |
+| warm_8k_tiered_p95_1x（硬 ≤3000） | 1865.4 ms | **731.1 ms** |
+| concurrent_add_max_1x（硬 ≤500） | 310.74 ms | **201.5 ms** |
+| heartbeat_max_gap_1x（硬 ≤1000） | 113.0 ms | **48.5 ms** |
+| lock_wait_p95_1x（硬 ≤150） | 16.57 ms | **8.91 ms** |
+| prewarm_2x_global_within_est（硬） | 5059.2 ms | **1596.1 ms** |
+| bench:single_vendor_call_1x（target ≤30 / V5 >300） | 999.7 ms TARGET-OPEN | **50.8 ms TARGET-PASS** |
+| bench:warm_8k_tiered_p95_2x（target <1500） | 4009.4 ms TARGET-OPEN | **1238.7 ms TARGET-PASS** |
+| bench:single_vendor_call_2x（target ≤30） | 2041.0 ms TARGET-OPEN | **30.0 ms TARGET-PASS** |
+| bench:concurrent_add_median_1x（bench） | 4.59 ms | 5.93 ms TARGET-OPEN（2× 中位 180.6 → 65.37） |
+| bench:concurrent_add_2x | median 180.6 / p95 290.7 / max 297.3 | median 65.37 / p95 174.8 / max 191.6（bench 目标仍 TARGET-OPEN） |
+
+2× 全项不退化（预热、warm p95、单次打分、并发 add 中位/p95/max 均降）。
+
+## 4. 未达标项：#5000 行建索引 < 100 ms（TARGET-OPEN）
+
+实测 `retrieval.build_index(items)`（5004 行、1.94M tokens、bigram）中位 **≈ 140 ms**，拆段（同机）：
+
+| 段 | 耗时 |
+|---|---|
+| Python 侧 `"\n".join(tokens).encode()`（5004 篇） | ≈ 31–36 ms |
+| pyo3 提取（5004 个 bytes + ids + config） | ≈ 20 ms |
+| Rust 分块并行建索引（16 chunks，含分词归一/词频/内部词表/posting/pair） | ≈ 15–20 ms |
+| 词表合并（83k 词，顺序） | ≈ 18 ms |
+| seq/posting 重映射（并行）+ 拼接（顺序，1.07M posting + 2.6M seq/349k pair） | ≈ 40 ms |
+
+已经做过的优化：分词留在 Python；token 以 `"\n"` blob 传输（比 1.94M 个 PyString
+提取快 6 倍）；自研开放寻址词表（arena + 紧凑槽）替换 `HashMap<String,_>`；posting/dense
+数组按 term id 直索引；`seen_pos` 稀疏清除；线程池并行分块 + 并行 remap；避免
+`list(tokens)` 拷贝（原 35 ms）。
+
+后续路径（未做，按收益排序）：
+1. **store 直接把 DB `tokens` 列字符串喂给内核**（`_fetch_tokens` 已有 空格分隔原文），
+   省掉 Python 侧 31–36 ms 的 join+encode（单一空间分隔符替代 `\n`）；
+2. **posting 改 CSR（offset + 平铺数组）**，用计数排序前缀和在并行阶段直接写入，去掉
+   顺序拼接 ≈ 15–20 ms（会动 `set_document` 的 posting 维护）；
+3. **pyo3 提取改 `PyBuffer`/`memoryview`**，把 20 ms 降到 ≈ 5 ms；
+4. 词表合并按 chunk 并行 hash 预计算。
+
+在现有结构下（保留 Python `_LedgerBM25` 表 / overlay 视图需要 `_df`、`_seqs` 表）
+1.94M tokens 的传输 + 索引至少 ~70 ms 内核工作量，100 ms 门槛需要上面 1+2 两项一起做。
+
+## 5. 语义注意点（需 @designer / @verifier 知晓）
+
+1. **`_expand` 未知词访问顺序**：vendor 迭代 `set(terms)`（随 `PYTHONHASHSEED` 变化，本身不可复现）。
+   Python 快路径与 Rust 统一为**首次出现顺序**：单未知词与 vendor 逐位一致；多未知词时选中的词
+   一致，只是多个扩展词追加进 `q_terms` 的相对顺序规范化，浮点分数和可能有 1 ulp 级差异
+   （已在 NOTES §7.1 记录）。
+2. **`_scored_view` 的清缓存**：视图仍覆盖 `_n/_df/_avgdl/_seqs`，同时把 `_ledger_fuzzy` 与
+   `_rs_kernel` 清掉并置 `_rs_view=True`；Rust 视图内核由 `Kernel.from_snapshot` 从视图自己的
+   统计构造，`(n, avgdl, len(_seqs), id(_df))` 签名作失效守卫（改 `_seqs` 模拟 proximity 关闭
+   会重建快照，行为同 vendor）。
+3. **`RustIndex._python_search`** 惰性构建 vendor Python 索引：仅当内核不可用/抛错时使用
+   （fallback 结果与纯 Python 完全一致，已断言）。
+4. **`impl` 聚合**：多层打分全部一致取该值；混合且含 `fallback-error` 记 `fallback-error`，
+   否则记 `python`（`rust` 只在每个被打分层都走 Rust 时出现）。
+5. **`impl` 只进 `recall_event`**（不新增 `obs_daily` 列）：`health()["impl"]` 只统计 raw 事件，
+   窗口含 rolled 天时为部分样本（`render_health` 行已注明 raw events）。
+6. **`RustIndex` 的 Python 表惰性物化**：`_docs/_seqs/_postings/_pair_postings/_df` 首次访问才建
+   （缓存于对象上）；`_scored_view` 时把层索引的三张表交给视图，overlay 发布不再复制 5000 行
+   `_docs`（`CombinedIndex.__init__` 改为委托表钩子）。
+7. `stem_term` 在 Rust 复刻（纯 ASCII 后缀规则；Latin 折叠表只在 Python 分词侧，未复制）；
+   `idf` 用 `f64::ln`，本机对 `n=5005` 全 df 与 `math.log` 逐位一致。

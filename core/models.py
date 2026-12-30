@@ -79,6 +79,10 @@ class SearchResult:
     # because the deadline tripped.
     candidate_cap: int = 0
     deadline_cut: int = 0
+    # Additive (issue #3): scoring implementation that produced these scores
+    # (frozen IMPLS value: ''|python|rust|fallback-import|fallback-abi|
+    # fallback-error). '' when no scoring ran (deadline exit before score).
+    impl: str = ""
 
 
 @dataclass(slots=True)
@@ -139,3 +143,7 @@ class TieredResult:
     # / tiers_ms / other_ms / sync (clean|incremental|full) / dirty
     # (none|local|external|both).
     phase: dict = field(default_factory=dict)
+    # Additive (issue #3): scoring implementation for this tiered search —
+    # one frozen IMPLS value, never 'rust' unless every scored tier used it.
+    # '' when nothing was scored (degraded/deadline exit without scoring).
+    impl: str = ""

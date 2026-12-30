@@ -1,0 +1,27 @@
+[package]
+name = "ledger-core-rs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "BM25 scoring kernel for TaggedAgentLedger (tokenisation stays in Python)"
+publish = false
+
+[lib]
+name = "ledger_core_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["extension-module", "abi3-py311"], optional = true }
+
+[features]
+# `python` (default) builds the pyo3 extension shipped as
+# vendor/ledger_core_rs/ledger_core_rs.abi3.{pyd,so}.
+# `cargo test --no-default-features` builds the pure kernel only, so the Rust
+# unit tests run without linking libpython.
+default = ["python"]
+python = ["dep:pyo3"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

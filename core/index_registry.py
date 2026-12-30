@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core import _backend
+
 
 @dataclass(frozen=True)
 class OverlayLayer:
@@ -59,7 +61,7 @@ class OverlayLayer:
     def fresh(cls, ids, index, epoch: int) -> "OverlayLayer":
         """New layer over a freshly built index: active set == index docs."""
         return cls(ids=frozenset(ids), index=index, epoch=epoch, shadowed=frozenset(),
-                   total_len=int(sum(index._lens)), df=index._df.copy())
+                   total_len=int(index.total_len()), df=index.df_counter())
 
     def shadow(self, hit) -> "OverlayLayer | None":
         """Return a layer with ``hit`` removed from the active set (None when empty).
@@ -78,13 +80,12 @@ class OverlayLayer:
             return None
         df = self.df.copy()
         total_len = self.total_len
-        order = self.index._order
-        docs = self.index._docs
-        lens = self.index._lens
+        # Per-doc facts through the index's table hooks: the same numbers as
+        # `_order` / `_docs` / `_lens`, also for the Rust index adapter.
         for doc_id in hit:
-            pos = order[doc_id]
-            total_len -= lens[pos]
-            for term in docs[pos]:  # keys only: one doc counts once per term
+            total_len -= int(self.index.doc_len(doc_id) or 0)
+            counts = self.index.doc_term_counts(doc_id) or {}
+            for term in counts:  # keys only: one doc counts once per term
                 left = df.get(term, 0) - 1
                 if left > 0:
                     df[term] = left
@@ -157,6 +158,22 @@ def _scored_view(index, *, n: int, df: Counter, avgdl: float):
     view._stats_stale = False
     if len(index._seqs) == index._n:
         view._seqs = list(index._seqs) + [()] * max(0, n - len(index._seqs))
+    # A view overrides corpus statistics, so every cache derived from them must
+    # not be inherited from the source index: the fuzzy candidate index (built
+    # from `_df`) and the Rust scoring kernel (built from the source stats).
+    # `_rs_view` tells core/_backend.py to build a kernel from this view's own
+    # statistics on first use.
+    if hasattr(index, "_materialize"):
+        # Rust index adapter: materialize the layer's Python tables once on the
+        # source (cached there) and hand them to the view, so the view never
+        # needs the source kernel after `_rs_kernel` is cleared.
+        view._ids = index._ids
+        view._lens = index._lens
+        view._postings = index._postings
+        view._pair_postings = index._pair_postings
+    view._ledger_fuzzy = None
+    view._rs_kernel = None
+    view._rs_view = True
     return view
 
 
@@ -192,28 +209,30 @@ class CombinedIndex:
                 _scored_view(layer.index, n=n, df=df, avgdl=avgdl) for layer in self._layers
             ]
         # merge id -> doc position so coverage_fields / expanded_query_terms
-        # work on both base and overlay docs
+        # work on both base and overlay docs. Per-document term counts are not
+        # materialized here (a 5000-row base would copy 1.2M counter entries per
+        # publish): `doc_term_counts` delegates to the owning index on demand.
         order: dict[str, int] = {}
-        docs: list = []
+        owners: list = []
         if base is not None:
-            for doc_id, pos in base._order.items():
+            for doc_id in base.doc_ids():
                 if doc_id in self._removed_ids or doc_id in self._overlay_ids:
                     continue
-                order[doc_id] = len(docs)
-                docs.append(base._docs[pos])
+                order[doc_id] = len(owners)
+                owners.append(base)
         for layer in self._layers:
             ids = layer.ids  # active set only: shadowed garbage stays invisible
-            for doc_id, pos in layer.index._order.items():
+            for doc_id in layer.index.doc_ids():
                 if doc_id not in ids or doc_id in self._removed_ids or doc_id in order:
                     continue
-                order[doc_id] = len(docs)
-                docs.append(layer.index._docs[pos])
+                order[doc_id] = len(owners)
+                owners.append(layer.index)
         self._order = order
-        self._docs = docs
-        self._n = len(docs)
+        self._owners = owners
+        self._n = len(order)
         self._avgdl = getattr(proto, "_avgdl", 1.0) or 1.0
         self._ids = list(order.keys())
-        self._postings = getattr(proto, "_postings", {})
+        self._postings = {}
         self._lens = []
         self._vocab = getattr(proto, "_idf", {}) if hasattr(proto, "_idf") else {}
         # expose vendor tunables through the prototype
@@ -223,6 +242,22 @@ class CombinedIndex:
 
     def _src(self):
         return self._base if self._base is not None else self._layer_views[0]
+
+    def doc_term_counts(self, doc_id: str):
+        """Owner-delegated per-document term counts (table hook)."""
+        pos = self._order.get(doc_id)
+        if pos is None:
+            return None
+        return self._owners[pos].doc_term_counts(doc_id)
+
+    def doc_len(self, doc_id: str):
+        pos = self._order.get(doc_id)
+        if pos is None:
+            return None
+        return self._owners[pos].doc_len(doc_id)
+
+    def doc_ids(self) -> list[str]:
+        return list(self._ids)
 
     def __len__(self) -> int:
         return len(self._order)
@@ -253,23 +288,38 @@ class CombinedIndex:
         return self._src()._idf_of(term)
 
     def search(self, query: str, top_k: int = 10):
+        return self.search_traced(query, top_k)[0]
+
+    def search_traced(self, query: str, top_k: int = 10):
+        """Score base + overlay layers; returns ``(ranked, impl)`` (issue #3).
+
+        Each part goes through ``core/_backend.py`` and reports which
+        implementation scored it; the combined value is the common one when
+        every part agrees, and never ``rust`` when a part did not run in Rust
+        (see ``_backend.merge_impls``).
+        """
         if not self._order:
-            return []
+            return [], ""
         results: dict[str, float] = {}
+        impls: list[str] = []
         if self._base is not None:
-            for doc_id, score in self._base.search(query, top_k=top_k):
+            hits, impl = _backend.backend().search(self._base, query, top_k)
+            impls.append(impl)
+            for doc_id, score in hits:
                 if doc_id not in self._removed_ids and doc_id not in self._overlay_ids:
                     results[doc_id] = score
         for layer, view in zip(self._layers, self._layer_views):
             # a layer with garbage must be searched full-width: the vendor
             # truncates to top_k BEFORE we can filter out its shadowed docs
-            k = len(layer.index._order) if layer.shadowed else top_k
-            for doc_id, score in view.search(query, top_k=k):
+            k = len(layer.index) if layer.shadowed else top_k
+            hits, impl = _backend.backend().search(view, query, k)
+            impls.append(impl)
+            for doc_id, score in hits:
                 if doc_id not in layer.ids or doc_id in self._removed_ids:
                     continue
                 results[doc_id] = max(score, results.get(doc_id, 0.0))
         ranked = sorted(results.items(), key=lambda kv: (-kv[1], self._order.get(kv[0], 0)))
-        return ranked[:top_k]
+        return ranked[:top_k], _backend.merge_impls(impls)
 
 
 class Entry:

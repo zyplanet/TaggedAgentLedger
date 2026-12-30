@@ -105,7 +105,7 @@ flowchart LR
 
 - `core/` is a plain library: it imports no Hermes code, opens no network, calls no model, and is testable on its own.
 - `adapter/` is host glue: `provider.py` implements Hermes' `MemoryProvider`, `archiver.py` imports history, `service_provider.py` is the service-mode client.
-- `plugin/` holds the install entry and the cron task body; `vendor/brain4agent/` is a byte-identical third-party copy (tokenizer / simhash).
+- `plugin/` holds the install entry and the cron task body; `vendor/brain4agent/` is a byte-identical third-party copy (tokenizer / simhash). The scoring kernel also ships as a prebuilt abi3 extension in `vendor/ledger_core_rs/` (source in `native/ledger-core-rs/`, built by `tools/build_rust.py`); without it the vendored Python BM25 scores and every recall event records `impl='python'`/`fallback-*` instead of `'rust'`.
 - `core/index_registry.py` keeps one immutable `IndexState` per `(db path, tokenizer branch)` in the process, with single-flight warm-up; readers never take a lock.
 
 ## Quickstart

@@ -1,0 +1,343 @@
+"""Scoring backend: the Rust kernel when available, vendored Python BM25 otherwise.
+
+Contract (batch6 §7.2-§7.4):
+
+* tokenisation stays in Python: this module only moves *tokens* into the kernel
+  at build time and *normalised query terms* at search time;
+* ``core/retrieval.py::build_index`` and ``store.search`` keep their signatures —
+  the backend is attached to the index object built by ``build_index`` and
+  consulted at the single scoring boundary (``search``);
+* one probe per process at attach time (import + ABI check). A failed probe
+  locks the whole process to Python for its lifetime — it is never retried per
+  call, and the reason (``fallback-import`` / ``fallback-abi``) is carried by
+  every event through ``impl``;
+* a single Rust call that raises is caught here, the same request is scored
+  immediately in Python and the event records ``impl='fallback-error'``;
+  three consecutive errors trip a circuit breaker that locks Python (one
+  WARNING) and stops trying;
+* fallback never changes a result: both paths implement the same reference
+  semantics (see ``native/ledger-core-rs/src/kernel.rs``).
+
+The injected implementation value is always one of ``IMPLS`` (defined in
+``core/obs/model.py``); ``''`` means no scoring ran (short-circuited event or
+old row).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import logging
+import threading
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+from core.obs.model import (
+    IMPL_FALLBACK_ABI,
+    IMPL_FALLBACK_ERROR,
+    IMPL_FALLBACK_IMPORT,
+    IMPL_PYTHON,
+    IMPL_RUST,
+    IMPLS,
+)
+
+logger = logging.getLogger(__name__)
+
+MODULE_NAME = "ledger_core_rs"
+#: ABI tag compiled into the extension (``abi_probe()``); the probe asserts it.
+ABI_TAG = "ledger_core_rs/abi3-py311/1"
+#: Consecutive Rust-call errors that trip the circuit breaker for the process.
+BREAKER_THRESHOLD = 3
+
+_VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor" / "ledger_core_rs"
+
+
+def artifact_candidates() -> list[Path]:
+    """Built extension modules under ``vendor/ledger_core_rs/`` (.pyd/.so)."""
+    if not _VENDOR_DIR.is_dir():
+        return []
+    found: list[Path] = []
+    for suffix in (".pyd", ".so"):
+        found.extend(sorted(_VENDOR_DIR.glob(f"{MODULE_NAME}*{suffix}")))
+    return found
+
+
+def config_of(index: Any) -> dict[str, Any]:
+    """Scoring configuration read off a vendor BM25 index."""
+    keys = (
+        "k1",
+        "b",
+        "fuzzy",
+        "phrase_bonus",
+        "proximity_bonus",
+        "proximity_window",
+        "proximity_min_terms",
+        "proximity_min_doc_tokens",
+    )
+    return {k: getattr(index, k) for k in keys if hasattr(index, k)}
+
+
+def merge_impls(impls: Iterable[str]) -> str:
+    """One ``impl`` value for a search that scored several sub-indexes.
+
+    All parts agreeing -> that value. Otherwise the event is *not* reported as
+    ``rust`` (acceptance slices on ``impl='rust'`` must mean every scored part
+    ran in Rust): a mixed run records ``fallback-error`` when one part hit the
+    error path, otherwise ``python``.
+    """
+    values = [str(v) for v in impls if v]
+    if not values:
+        return ""
+    first = values[0]
+    if all(v == first for v in values):
+        return first
+    if IMPL_FALLBACK_ERROR in values:
+        return IMPL_FALLBACK_ERROR
+    return IMPL_PYTHON
+
+
+def _python_search(index: Any, query: str, top_k: int) -> list:
+    """Vendor Python scoring for ``index`` (never recurses into the backend)."""
+    fn = getattr(index, "_python_search", None)
+    if fn is not None:
+        return fn(query, top_k)
+    from core.retrieval import b4a_tok  # local import: retrieval imports us
+
+    return b4a_tok.BM25.search(index, query, top_k)
+
+
+def token_blob(tokens: Sequence[str]) -> bytes:
+    """``\\n``-joined UTF-8 token blob for the Rust kernel.
+
+    Tokens are whitespace-free by construction (the tokenizers split on
+    whitespace). Bytes, not str: pyo3 copies a PyBytes payload straight into
+    Rust, while a non-ASCII Python str costs a per-document transcode there.
+    """
+    return "\n".join(tokens).encode("utf-8")
+
+
+class Backend:
+    """Probe + kernel attach + per-call dispatch + circuit breaker."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._probed = False
+        self._module: Any = None
+        self._reason = ""  # "" while available / not yet probed
+        self._consecutive_errors = 0
+        self._tripped = False
+        self.last_error = ""
+        self.last_probe_path = ""
+
+    # -- state -------------------------------------------------------------
+    @property
+    def available(self) -> bool:
+        """True when the process is scoring in Rust right now."""
+        return self._module is not None and not self._tripped
+
+    @property
+    def reason(self) -> str:
+        """Why the backend is not in Rust: '' (available), fallback-import,
+        fallback-abi, or 'breaker' after three consecutive call errors."""
+        if self._tripped:
+            return "breaker"
+        if self._module is not None:
+            return ""
+        return self._reason
+
+    @property
+    def consecutive_errors(self) -> int:
+        return self._consecutive_errors
+
+    # -- probe -------------------------------------------------------------
+    def probe(self) -> bool:
+        """One assembly probe per process: import + ABI check."""
+        with self._lock:
+            if self._probed:
+                return self._module is not None
+            self._probed = True
+            self._module = None
+            self._reason = IMPL_FALLBACK_IMPORT
+            paths = artifact_candidates()
+            if not paths:
+                self.last_error = f"no {MODULE_NAME} artifact under {_VENDOR_DIR}"
+                return False
+            path = paths[0]
+            self.last_probe_path = str(path)
+            try:
+                spec = importlib.util.spec_from_file_location(MODULE_NAME, path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"cannot load {path.name}")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            except Exception as exc:  # noqa: BLE001 - any load failure is a fallback
+                self.last_error = f"import {path.name}: {type(exc).__name__}: {exc}"
+                return False
+            self._reason = IMPL_FALLBACK_ABI
+            try:
+                tag = str(module.abi_probe())
+                if tag != ABI_TAG:
+                    raise RuntimeError(f"abi tag {tag!r} != {ABI_TAG!r}")
+                cfg = {
+                    "k1": 1.5, "b": 0.75, "fuzzy": True, "phrase_bonus": 0.3,
+                    "proximity_bonus": 1.5, "proximity_window": 40,
+                    "proximity_min_terms": 5, "proximity_min_doc_tokens": 0,
+                }
+                probe_kernel = module.Kernel(["probe"], [b"alpha"], cfg)
+                probe_kernel.search(["alpha"], 1)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"abi {path.name}: {type(exc).__name__}: {exc}"
+                module = None
+                return False
+            self._module = module
+            self._reason = ""
+            return True
+
+    # -- build kernel (attach) ---------------------------------------------
+    def build_kernel(self, prepared: Sequence[tuple[str, Sequence[str]]], config: dict) -> Any:
+        """Build a Rust kernel from ``(doc_id, raw index tokens)`` pairs.
+
+        Returns None (Python index path) when the probe failed or the kernel
+        refuses the data; the probe state is never disturbed by a build error.
+        """
+        if not self.probe():
+            return None
+        try:
+            ids = [doc_id for doc_id, _tokens in prepared]
+            blobs = [token_blob(tokens) for _doc, tokens in prepared]
+            return self._module.Kernel(ids, blobs, config)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"build: {type(exc).__name__}: {exc}"
+            logger.warning("ledger scoring: rust kernel build failed, python used: %s", exc)
+            return None
+
+    # -- snapshot (scored views) -------------------------------------------
+    def _snapshot_args(self, view: Any) -> tuple:
+        ids = [str(x) for x in view._ids]
+        lens = [int(x) for x in view._lens]
+        df_order = [(str(term), int(df)) for term, df in view._df.items()]
+        postings = {
+            str(term): [[int(i), int(tf)] for i, tf in plist]
+            for term, plist in view._postings.items()
+        }
+        pair_postings = {
+            str(key): [int(i) for i in docs] for key, docs in view._pair_postings.items()
+        }
+        seqs = [list(seq) for seq in view._seqs[: len(ids)]]
+        seqs_ok = len(view._seqs) == int(view._n)
+        return (
+            ids,
+            lens,
+            df_order,
+            postings,
+            pair_postings,
+            seqs,
+            seqs_ok,
+            int(view._n),
+            float(view._avgdl),
+            config_of(view),
+        )
+
+    @staticmethod
+    def _view_signature(view: Any) -> tuple:
+        """Statistics the view kernel was built from (cheap staleness guard).
+
+        A scored view is a plain copy; tests and callers may still swap a
+        table on it (``plain._seqs = []`` to model proximity off). Comparing
+        these four values catches that without re-transferring any table.
+        """
+        return (int(view._n), float(view._avgdl), len(view._seqs), id(view._df))
+
+    def _kernel_for(self, index: Any) -> Any:
+        is_view = bool(getattr(index, "_rs_view", False))
+        kernel = getattr(index, "_rs_kernel", None)
+        if kernel is not None:
+            if not is_view:
+                return kernel
+            if getattr(index, "_rs_kernel_sig", None) == self._view_signature(index):
+                return kernel
+        if not is_view or not self.available:
+            return None
+        with self._lock:
+            kernel = getattr(index, "_rs_kernel", None)
+            sig = self._view_signature(index)
+            if kernel is not None and getattr(index, "_rs_kernel_sig", None) == sig:
+                return kernel
+            try:
+                args = self._snapshot_args(index)
+                kernel = self._module.Kernel.from_snapshot(*args)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"snapshot: {type(exc).__name__}: {exc}"
+                logger.warning("ledger scoring: rust view build failed, python used: %s", exc)
+                return None
+            index._rs_kernel = kernel
+            index._rs_kernel_sig = sig
+            return kernel
+
+    # -- dispatch ----------------------------------------------------------
+    def _trip(self) -> None:
+        if not self._tripped:
+            self._tripped = True
+            logger.warning(
+                "ledger scoring: rust backend circuit breaker tripped after %d "
+                "consecutive errors; locked to python for this process (%s)",
+                self._consecutive_errors,
+                self.last_error,
+            )
+
+    def search(self, index: Any, query: str, top_k: int) -> tuple[list, str]:
+        """Score ``query`` and return ``(hits, impl)``; never raises for Rust."""
+        if self.available:
+            kernel = self._kernel_for(index)
+            if kernel is not None:
+                try:
+                    q_terms = [index.normalize(t) for t in index.query_fn(query)]
+                    raw = kernel.search(q_terms, int(top_k))
+                    hits = [(str(mid), float(score)) for mid, score in raw]
+                    self._consecutive_errors = 0
+                    return hits, IMPL_RUST
+                except Exception as exc:  # noqa: BLE001 - the single boundary
+                    self._consecutive_errors += 1
+                    self.last_error = f"search: {type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "ledger scoring: rust search failed (%d/%d), python fallback: %s",
+                        self._consecutive_errors,
+                        BREAKER_THRESHOLD,
+                        exc,
+                    )
+                    if self._consecutive_errors >= BREAKER_THRESHOLD:
+                        self._trip()
+                    return _python_search(index, query, top_k), IMPL_FALLBACK_ERROR
+        return _python_search(index, query, top_k), IMPL_PYTHON
+
+_BACKEND = Backend()
+
+
+def backend() -> Backend:
+    """Process-wide backend (probe state and breaker live here)."""
+    return _BACKEND
+
+
+def reset_backend() -> Backend:
+    """Test hook: drop probe/breaker state so the next attach probes again."""
+    global _BACKEND
+    _BACKEND = Backend()
+    return _BACKEND
+
+
+__all__ = [
+    "ABI_TAG",
+    "BREAKER_THRESHOLD",
+    "Backend",
+    "IMPLS",
+    "IMPL_FALLBACK_ABI",
+    "IMPL_FALLBACK_ERROR",
+    "IMPL_FALLBACK_IMPORT",
+    "IMPL_PYTHON",
+    "IMPL_RUST",
+    "artifact_candidates",
+    "backend",
+    "config_of",
+    "merge_impls",
+    "reset_backend",
+    "token_blob",
+]
