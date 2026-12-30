@@ -173,51 +173,114 @@ _bigram_query_zh = _zh_wrap(_bigram_query)
 _jieba_query_zh = _zh_wrap(b4a_tok.query_tokens)
 
 
+def load_jieba():
+    """Import jieba, preferring the vendored 0.42.1 copy (vendor/ is sys.path[0]).
+
+    A ``jieba`` module already loaded from somewhere else (site-packages) is
+    never used silently — the two copies would tokenize differently. Returns
+    ``None`` when jieba is not importable at all (the caller falls back to
+    bigram with a fixed warning).
+    """
+    import logging
+
+    def _quiet(mod):
+        try:
+            mod.setLogLevel(logging.ERROR)
+        except Exception:  # noqa: BLE001 - setLogLevel is optional for callers
+            pass
+        return mod
+
+    mod = b4a_tok.load_jieba()
+    if mod is None:
+        return None
+    origin = str(getattr(mod, "__file__", "") or "")
+    expected = (_VENDOR / "jieba").resolve()
+    inside = False
+    if origin:
+        try:
+            inside = Path(origin).resolve().is_relative_to(expected)
+        except Exception:  # noqa: BLE001 - exotic origin: treat as foreign
+            inside = False
+    if not inside:
+        raise ImportError(
+            f"foreign 'jieba' module already loaded from {origin!r}; "
+            f"expected the vendored 0.42.1 copy under {expected}"
+        )
+    return _quiet(mod)
+
+
 def tokenizer_available() -> bool:
     return b4a_tok.load_jieba() is not None
 
 
 TOKENIZER_BRANCH_ENV = "LEDGER_TOKENIZER_BRANCH"
 
+#: Fixed warning when LEDGER_TOKENIZER_BRANCH asks for jieba but the vendored
+#: (or site-packages) jieba cannot be imported.
+JIEBA_UNAVAILABLE_WARNING = (
+    f"{TOKENIZER_BRANCH_ENV}=jieba requested but jieba is not importable; using bigram"
+)
 
-def env_tokenizer_branch() -> str | None:
-    """Explicit branch from ``LEDGER_TOKENIZER_BRANCH`` (bigram|jieba) or None."""
+
+def parse_tokenizer_branch(raw: str | None) -> tuple[str, str | None]:
+    """Pure: ``LEDGER_TOKENIZER_BRANCH`` text -> ``(branch, warning | None)``.
+
+    Contract C1: unset/empty -> ``bigram``; ``bigram``/``jieba``
+    (strip + lower, case-insensitive) -> that branch; anything else ->
+    ``bigram`` + a fixed warning. Does NOT read the environment (same shape as
+    ``parse_zh_stopwords``), so every caller shares one source of truth.
+    """
+    text = ("" if raw is None else str(raw)).strip().lower()
+    if not text or text == "bigram":
+        return "bigram", None
+    if text == "jieba":
+        return "jieba", None
+    return "bigram", f"invalid {TOKENIZER_BRANCH_ENV} {raw!r}; using bigram"
+
+
+def resolve_tokenizer_branch(raw: str | None) -> tuple[str, str | None]:
+    """``parse_tokenizer_branch`` + availability: jieba must be importable.
+
+    ``jieba`` requested but ``load_jieba() is None`` -> ``bigram`` + the fixed
+    unavailability warning. Never auto-selects jieba: the default branch is
+    bigram even on an interpreter that has jieba installed (contract C1).
+    """
+    branch, warning = parse_tokenizer_branch(raw)
+    if branch == "jieba" and b4a_tok.load_jieba() is None:
+        return "bigram", JIEBA_UNAVAILABLE_WARNING
+    return branch, warning
+
+
+def env_tokenizer_branch() -> str:
+    """Effective branch from the environment (default ``bigram``)."""
     import os
 
-    raw = (os.environ.get(TOKENIZER_BRANCH_ENV) or "").strip().lower()
-    return raw if raw in ("jieba", "bigram") else None
+    branch, _warning = resolve_tokenizer_branch(os.environ.get(TOKENIZER_BRANCH_ENV, ""))
+    return branch
 
 
 def tokenizers(force: str | None = None) -> TokenizerPair:
-    """Return (index_fn, query_fn).
+    """Return ``(index_fn, query_fn)`` for the active tokenizer branch.
 
-    ``force`` is a test hook: ``"jieba"`` or ``"bigram"``. Without it an
-    explicit ``LEDGER_TOKENIZER_BRANCH`` env value wins (service processes pin
-    the branch instead of inheriting whatever the interpreter can import);
-    otherwise the choice is what the interpreter can import, cached for the
-    process.
+    ``force`` is a test hook (``"jieba"`` | ``"bigram"``): it bypasses the env
+    and the availability check (vendor behaviour: force jieba without jieba
+    silently degrades to bigram). Without it the branch is
+    ``resolve_tokenizer_branch(LEDGER_TOKENIZER_BRANCH)`` -- default ``bigram``,
+    never auto-detected from what the interpreter can import.
     """
-    global _CACHED_PAIR
-    force = force or env_tokenizer_branch()
-    if force == "bigram":
-        return b4a_tok.tokenize, _bigram_query_zh
-    if force == "jieba":
+    branch = force if force in ("jieba", "bigram") else env_tokenizer_branch()
+    if branch == "jieba":
         return b4a_tok.both_tokens, _jieba_query_zh
-    if _CACHED_PAIR is None:
-        if b4a_tok.load_jieba() is None:
-            _CACHED_PAIR = (b4a_tok.tokenize, _bigram_query_zh)
-        else:
-            _CACHED_PAIR = (b4a_tok.both_tokens, _jieba_query_zh)
-    return _CACHED_PAIR
+    return b4a_tok.tokenize, _bigram_query_zh
 
 
 def tokenizer_branch(force: str | None = None) -> str:
     """``"jieba"`` or ``"bigram"`` — recorded in stats so a benchmark run says
-    which tokeniser produced its numbers. Explicit force / env wins."""
-    force = force or env_tokenizer_branch()
+    which tokeniser produced its numbers. Explicit force wins; otherwise the
+    env-resolved branch (default bigram)."""
     if force in ("jieba", "bigram"):
         return force
-    return "jieba" if tokenizer_available() else "bigram"
+    return env_tokenizer_branch()
 
 
 def _deletion_signatures(term: str) -> tuple[str, ...]:
@@ -797,6 +860,10 @@ __all__ = [
     "expanded_query_terms",
     "filter_zh_stopwords",
     "parse_zh_stopwords",
+    "parse_tokenizer_branch",
+    "resolve_tokenizer_branch",
+    "JIEBA_UNAVAILABLE_WARNING",
+    "load_jieba",
     "tokenizer_available",
     "tokenizer_branch",
     "tokenizers",

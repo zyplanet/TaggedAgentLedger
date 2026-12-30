@@ -75,7 +75,7 @@ python3 tests/acceptance/readme_demo/readme_demo2.py   # provider 级：prefetch
 - **生命周期完整**：`supersede`（版本递增、旧 id 重定向）/ `delete`（进墓地，留墓碑）/ `restore` / `decay` / `prune` / `duplicates`（simhash + 内容哈希的重复候选组）。
 - **注入账本**：记住某个会话已经收到过哪条记忆的哪个版本，同一条不会重复注入；历史压缩折叠后按载体行（carrier line）重新对账。
 - **带层的增量索引**：写入只追加一个不可变 overlay **层**并发布新快照，查询从不持锁；后台维护按二进制计数器方式归并大小相近的层，只有被覆盖副本超过其他层活跃文档数时才重建该层。层链打分与“整份重建 overlay”逐位相等。
-- **有界的预热**：首查最多等 7 s（`LEDGER_WARM_WAIT_MS`，被 7 s 入口预算封顶）；全球索引先装，作用域索引在同一预算内尽力而为。预热成本按 **token** 计价（`est_build_ms = ceil(tokens/1000) × 1.2 ms`）；超出预算的语料会被标记（`warm_over_budget`），在预算内降级而不是挂住。
+- **有界的预热**：首查最多等 7 s（`LEDGER_WARM_WAIT_MS`，被 7 s 入口预算封顶）；全球索引先装，作用域索引在同一预算内尽力而为（global 就绪后，等剩余 scope 索引的追加等待上限为 2.5 s，`SCOPE_WAIT_CAP_MS`；请求的 scope 若快照成员为 0 则立即就绪、不建 0 行索引）。预热成本按 **token** 计价且**按后端分档**（Python 后端 `est_build_ms = ceil(tokens/1000) × 1.2 ms`，Rust 内核探测成功时 `× 0.25 ms`；`stats()["warm_cost_backend"]`）；超出预算的语料会被标记（`warm_over_budget`），在预算内降级而不是挂住。`jieba` 在 Python 后端配 5.6 M token 库会超容量（6769 ms > 6600）：打一条 WARNING 并**继续跑请求的分支，不自动回滚**；处理方式 = 修好 Rust 制品，或手动设 `LEDGER_TOKENIZER_BRANCH=bigram`。
 - **可观测 sidecar + CLI**：`recall_event` 保留 14 天，日汇总 180 天，文件上限 20 MB；`health / advice / bad-queries / why-memory / why-query / trace` 直接给结论。
 - **归档器**：把 Hermes `state.db` 的历史消息确定性归档成记忆（滚动 72 小时窗口或固定某天），幂等水位线，逐会话对账；超长消息按头部截断并打标记。
 - **`raw_turn` 自动保留**：单条写入截断到 8,000 字；先归档再按 7 天 / 每会话 200 条 / 每会话 2 MB / 全局 5,000 条裁剪，墓碑保证下次归档不重插。
@@ -205,7 +205,8 @@ memory:
 ## 复现
 
 ```bash
-python3 tools/release_gate.py                                    # A/B 表 + 信息项；自建数据集
+python3 tools/release_gate.py                                    # A/B 表 + 信息项；自建数据集（内嵌 b7_golden_gate.py --skip-probes 硬门）
+python3 tools/b7_golden_gate.py                                  # 发布前必跑：完整位精确金标门（含性能探针）
 python3 tools/release_gate.py --transport service --json g.json  # 追加 D 表（起一个本机服务）
 python3 tests/acceptance/readme_demo/readme_demo2.py             # 上面的干净库 demo
 python3 -m pytest tests -q                                       # 全量测试
@@ -275,6 +276,7 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 | `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` 工具的宽松截止（ms） |
 | `LEDGER_EN_STOPWORDS` | `1` | 英文 query 虚词过滤开关 |
 | `LEDGER_ZH_STOPWORDS` | `1` | 中文 query 闭类虚词过滤开关（只动查询侧，非法值回退默认并写 `config_warning`） |
+| `LEDGER_TOKENIZER_BRANCH` | `bigram` | 分词分支：`bigram`（默认）或 `jieba`（vendored 0.42.1，显式开启；即使解释器能 import jieba 也不自动切）。非法值或 jieba 不可 import 时回退 `bigram` 并写 `config_warning`。切换分支用可中止的后台任务全量重分词（`retokenize_branch` / `stats()["retokenize"]`） |
 | `LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES` | 空 | 额外模板头部前缀白名单（`;` 或换行分隔、4–64 字符、最多 16 条；内置五族已默认生效：`[discussion:`、`[internal notification`、`[important: background process `、`[async delegation batch complete`、`@url:`；非法条目跳过并写入 `config_warning`） |
 | `HERMES_MEMORY_OBS` | `1` | 观测总开关（`0` = 不建库、不读配置外文件） |
 | `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | 观测 sidecar 路径 |

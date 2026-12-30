@@ -496,6 +496,25 @@ def main():
         print("release_gate: source db not found:", a.db)
         return 2
     res = run(a.db, strict_2x=a.strict_2x, transport=a.transport)
+    # Issue #4 / #裁决: the bit-exact golden gate is a permanent HARD gate of
+    # the release gate, run as a subprocess with --skip-probes (the full run
+    # with performance probes stays the standalone `python3
+    # tools/b7_golden_gate.py` documented in README; the gate does NOT call
+    # release_gate back, so there is no recursion).
+    try:
+        gproc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "b7_golden_gate.py"), "--skip-probes"],
+            capture_output=True, text=True, timeout=600, cwd=str(ROOT),
+        )
+        tail = (gproc.stdout or gproc.stderr or "").strip().splitlines()[-1:] or ["no output"]
+        g_ok = gproc.returncode == 0
+        g_detail = f"rc={gproc.returncode} {tail[0]}"
+    except Exception as exc:  # noqa: BLE001 - a crashing gate is a FAIL
+        g_ok = False
+        g_detail = f"{type(exc).__name__}: {exc}"
+    res["hard"].append({"name": "golden_gate(--skip-probes)", "ok": g_ok, "detail": g_detail})
+    if not g_ok:
+        res["hard_fail"].append("golden_gate")
     for h in res["hard"]:
         print(("PASS " if h["ok"] else "FAIL ") + h["name"] + "  " + h["detail"])
     for t in res["targets"]:

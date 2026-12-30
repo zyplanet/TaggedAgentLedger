@@ -129,6 +129,11 @@ def test_loader_discovers_and_runs_provider_in_isolated_home(tmp_path):
     # with vendor/** into the staged plugin
     assert (target / "vendor" / "ledger_core_rs" / "ledger_core_rs.abi3.pyd").is_file()
     assert (target / "vendor" / "ledger_core_rs" / "SHA256SUMS").is_file()
+    # contract C5.4: the vendored jieba (0.42.1) travels with vendor/** too
+    assert (target / "vendor" / "jieba" / "__init__.py").is_file()
+    assert (target / "vendor" / "jieba" / "dict.txt").is_file()
+    assert (target / "vendor" / "jieba" / "LICENSE").is_file()
+    assert (target / "vendor" / "jieba" / "finalseg" / "__init__.py").is_file()
 
     db = tmp_path / "ledger.db"
     env = {

@@ -182,6 +182,9 @@ def _new_agg() -> dict[str, Any]:
         # issue #3: scoring implementation distribution (raw event value ->
         # count; '' = short-circuit / unset).
         "impl": Counter(),
+        # issue #1 claim 2 (contract C3): tokenizer branch distribution (raw
+        # event value -> count; '' = short-circuit / unset).
+        "tokenizer_branch": Counter(),
     }
 
 
@@ -271,6 +274,7 @@ def _add_daily(agg: dict[str, Any], row: dict[str, Any]) -> None:
 def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, str]]) -> None:
     agg["events"] += 1
     agg["impl"][str(getattr(e, "impl", "") or "")] += 1
+    agg["tokenizer_branch"][str(getattr(e, "tokenizer_branch", "") or "")] += 1
     if e.outcome == "ok":
         agg["ok_n"] += 1
     elif e.outcome == "empty":
@@ -1064,6 +1068,15 @@ def health(
     for k, v in impl_counter.items():
         if k not in model.IMPLS:
             impl_block[str(k) or "unset"] = int(v)
+    # -- issue #1 (contract C3): tokenizer branch distribution (raw events) ----
+    tb_counter = data["agg"]["tokenizer_branch"]
+    tb_block: dict[str, int] = {
+        ("unset" if v == "" else v): int(tb_counter.get(v, 0))
+        for v in model.TOKENIZER_BRANCHES
+    }
+    for k, v in tb_counter.items():
+        if k not in model.TOKENIZER_BRANCHES:
+            tb_block[str(k) or "unset"] = int(v)
     # -- issue #2: delivery block (three states, never NULL-as-0) ------------
     dl = data["agg"]["delivery"]
     recorded_n = int(dl["recorded"])
@@ -1129,6 +1142,7 @@ def health(
         "empty_n_effective": empty_n_effective,
         "shortcircuit": shortcircuit,
         "impl": impl_block,
+        "tokenizer_branch": tb_block,
         "error_n": m["error_n"],
         "error_rate": m["error_rate"],
         "hit_rate": m["hit_rate"],
@@ -1665,6 +1679,9 @@ def render_health(d: dict[str, Any]) -> str:
         "impl            : "
         + " ".join(f"{k}={v}" for k, v in (d.get("impl") or {}).items())
         + "  (raw events; rust = every scored part ran in Rust; fallback-* excluded from rust targets)",
+        "tokenizer_branch: "
+        + " ".join(f"{k}={v}" for k, v in (d.get("tokenizer_branch") or {}).items())
+        + "  (raw events; bigram = default branch; unset = short-circuit / old rows)",
         f"coverage        : p50_est={_fmt(d['coverage']['p50_est'])}  low(<0.4)={d['coverage']['low_rate']:.2f}",
         f"injected        : {d['injected']['rows']} rows / {d['injected']['events']} events (avg {d['injected']['avg']:.1f})",
         f"delivery        : delivered={d['delivery']['delivered_n']} recorded={d['delivery']['recorded_n']} "
