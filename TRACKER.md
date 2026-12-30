@@ -28,8 +28,9 @@
 | id | owner | reviewer | 依赖 | inScope | outOfScope | 交付物与 acceptance | verify | 状态 |
 |---|---|---|---|---|---|---|---|---|
 | T7-CONTRACT | @designer | @orchestrator | 无 | batch7 合同 `issues/batch7_issue1.md`（A1–A8 接口补遗、B1–B4 M1b、C1–C6 jieba） | — | `334b5be` 已核单文件 | 已落库 | ✅ |
-| T7-RUST | @dev | @verifier | 合同 `334b5be`；测试合并 `test/b7-golden` 最新 commit | worktree `wt-b7-rust`（`feat/b7-rust-kernel`）：补 A1/A4/A5/A8（含 `SHA256SUMS`、`.gitignore` 制品断言、`token_blob` 空白拒绝、`normalize_impl` 三处执行、探测失败事件记 `fallback-import/abi`）；按 A7 冻结 `tests/acceptance/b7_impl/perf_corpus.py` 口径把建索引压到 `<100ms`（rust 样本），长 query `<5ms` 保持 | **不改** `tests/golden/`、`tests/acceptance/b7_impl/`（归 verifier）、**不改 TRACKER.md** | WIP `45eda56` preview 金标 28/28、`_expand` 已达标；缺口：A2/A4/A8 细节 + A7 `<100ms`（自测 ~140ms） | `pytest tests -q`；`python3 tools/b7_golden_gate.py`；`python3 tests/acceptance/b7_impl/run_all.py`；`tools/release_gate.py` | 🟨 续做 |
-| T7-GOLD | @verifier | @orchestrator | 合同 `334b5be` | worktree `wt-b7-golden`（`test/b7-golden`）：按 A2（p2 FB-OBS-1 探测失败入事件）、A3/A4（多未知词首现序+容差用例）、A5、A7（提交 `perf_corpus.py` 5000 行/1.9M±2% tokens/110k±10% distinct；165k 词表降 `STRESS-INFO`）、p1 `SCHEMA-4d`（越界值落库读回 `''`）更新探针与金标测试；dev 交新 sha 后在独立 verify worktree 做正式验收 | 不改产品实现代码；**不改 TRACKER.md** | `6f91833` 已交首版；本轮交更新 commit + 复跑结果 | `python3 tests/golden/gen_golden.py --check`；`pytest tests/golden -q`；`python3 tests/acceptance/b7_impl/run_all.py` | 🟨 更新探针 |
+| T7-RUST | @dev | @verifier | `test/b7-golden@7727b21`、合同 `dev@4fe11e1` | worktree `wt-b7-rust`（`feat/b7-rust-kernel`）：merge `dev` + `origin/test/b7-golden`；落地 A7 续做① `build_index` 接受 `str` 原串（`str.split()` / ASCII 空白切分，Python 只 encode 不 join，list 入口仍拒空白 token）与②词表合并哈希分区并行；重编译后同 commit 更新制品 + `SHA256SUMS` | **不改** `tests/golden/`、`tests/acceptance/b7_impl/`（归 verifier）、**不改 TRACKER.md** | `60ea9ce`：p1 22P/0F、p2 27P/0F；长 query 1.09ms PASS、`_expand` PASS；缺口：str 入口 RED（2 条）+ A7 隔离子进程中位 112.8–114.1ms（目标 <100ms，样本 `[113.07,110.49,121.95,112.67,112.76]`） | `python3 tools/b7_golden_gate.py`；`python3 tests/acceptance/b7_impl/run_all.py`（A7-M 每臂独立子进程 1 warmup+5 计时取中位）；`pytest tests -q`；`tools/release_gate.py` | 🟨 续做①② |
+| T7-GOLD | @verifier | @orchestrator | — | `test/b7-golden@7727b21` 已完成本轮探针对齐；待 @dev 交最终 sha 后在独立 verify worktree（detach + merge `test/b7-golden`）出正式 verdict + 报告 | 不改产品实现；不在 `wt-b7-rust` 内跑验收；**不改 TRACKER.md** | `7727b21` 探针与冻结 `perf_corpus.py`（5000 行/1,900,000 tokens/110,000 distinct）就绪 | 同左 | 🟨 待 dev 最终 sha |
+| T7-ISSUE1-PREP | @verifier | @orchestrator | 合同 `issues/batch7_issue1.md` B1–B4/C1–C6 | 新 worktree `D:/hermes-workspace/wt-b7-golden-i1`（分支 `test/b7-issue1`，从 `dev` 切）：为 T7-ISSUE1（M1b + jieba）写独立验收探针/RED 测试，目录限定 `tests/acceptance/b7_issue1/` + 报告 `docs/b7_issue1_acceptance.md`；与 Rust 并行的 B 段用隔离脚本/DB 副本测，不依赖 gateway 重启的部分先可跑 | 不改 `tests/golden/`、`tests/acceptance/b7_impl/`、产品代码、TRACKER.md | 探针 commit + 当前 Python 基线 RED/绿清单 + 复跑命令 | 独立探针脚本 | 🟨 并行预备 |
 
 ## 3. 阻塞与待用户确认项
 
@@ -38,10 +39,9 @@
 
 ## 4. 下一步
 
-1. @verifier：在 `test/b7-golden` 完成 T7-GOLD 探针更新并交 commit（owner 文件：`tests/golden/`、`tests/acceptance/b7_impl/`、`tools/b7_golden_gate.py`、`docs/b7_golden_acceptance.md`）。
-2. @dev：在 `wt-b7-rust` 继续 T7-RUST（A2/A4/A8 补齐 + A7 `<100ms`）；干净边界处 `git merge test/b7-golden` 合入最新测试（禁止直接改测试目录文件以避免冲突）。完成自测后交 commit sha 触发正式验收。
-3. @verifier：收到 dev 最终 sha 后，在**独立 verify worktree**（不在 `wt-b7-rust` 内跑，避免 dev 继续改动干扰）merge/cherry-pick 测试并出正式 verdict + 独立验收报告。
-4. B7-M1 验收通过合入 `dev` 后，@dev 从最新 `dev` 切 `feat/b7-issue1`（可提前建 worktree `wt-b7-issue1`）做 T7-ISSUE1（合同 B 段 M1b 一个 commit + C 段 jieba 一个 commit），@verifier 同步准备 B/C 独立验收探针。
+1. @dev：在 `wt-b7-rust` 干净边界执行 `git fetch origin && git merge origin/dev && git merge origin/test/b7-golden`（注意检查 merge 不夹带非本任务改动）；实现 A7 续做① str 入口 + ② 词表合并哈希分区并行，同 commit 更新制品与 `SHA256SUMS`；交付冻结语料 5+1 原始样本并 @verifier 给最终 sha。
+2. @verifier：并行在 `wt-b7-golden-i1`（`test/b7-issue1`）完成 T7-ISSUE1-PREP 探针；收到 @dev 的 T7-RUST 最终 sha 后，优先在独立 worktree 对 T7-RUST 做正式验收。
+3. B7-M1 验收通过合入 `dev` 后，@dev 从最新 `dev` 切 `feat/b7-issue1`（worktree `wt-b7-issue1`）做 T7-ISSUE1（B 段 M1b 一个 commit + C 段 jieba 一个 commit），@verifier 用 `test/b7-issue1` 探针做独立验收。
 
 ## 5. 已裁决事项
 
@@ -49,8 +49,10 @@
 - #裁决-2（沿用 batch6 §7）：#3/#4 合并交付；crate `native/ledger-core-rs`，制品 `vendor/ledger_core_rs/`（abi3-py311），分词留 Python，`impl` 走 `recall_event` additive 列（值域 `''|python|rust|fallback-import|fallback-abi|fallback-error`），不用 `phase_json`；fallback 连续 3 次异常熔断且不得改变结果。
 - #裁决-3（追认 designer `334b5be` A1–A8 裁定，与旧记录冲突处以合同 A 段为准）：① 探测失败原因写事件 `impl`（`fallback-import`/`fallback-abi`），熔断后事件记 `fallback-error`，`python` 仅留纯 Python 路径；② `normalize_impl` 在 `build_event`/`to_row`/`insert_event` 同校验，越界落 `''`（不加 DB CHECK）；③ 多未知词 `_expand` 两实现统一首现序，仅 ≤1 未知词保 bit-exact，多未知词断言每词选中词/扩展集/id 序相同 + `rtol≤1e-12`；④ vendor 顺序钉死为 `q_pairs` → `q_distinct` → `_expand`（`tokenize.py:1082-1105`，扩展词不进 pairs/distinct），纠正 issue 字面歧义；⑤ A7 `<100ms` 门限不降，语料冻结为 `perf_corpus.py`（5000 行 / 1.9M±2% tokens / distinct 110k±10%），165k 词表只作 `STRESS-INFO`；⑥ A8 制品入仓 + `SHA256SUMS` + `.gitignore` 不忽略 `vendor/**/*.pyd|*.so`。
 - #裁决-4（TRACKER 单写者）：`TRACKER.md` 由 @orchestrator 独占维护；dev/verifier/designer 均不提交对 `TRACKER.md` 的修改，避免跨分支合并冲突。
+- #裁决-5（追认 designer `d4def82`/`4fe11e1` A7-M/A7 续做/A8 补遗）：① A7 `<100ms` 门不变，采用 **A7-M 测量协议**——只看 `impl='rust'` 臂，每臂独立子进程、现场生成冻结语料、1 次 warmup + ≥5 次计时取中位（同进程先跑 python 臂造成的 253ms 属 heap/GC 污染只作 INFO）；② A7 续做两项都做：store 直传 `memories.tokens` 原串（`str` 入口 `str.split()`/ASCII 空白切分、Python 只 encode 不 join、list 入口仍拒空白 token + 两入口 df/docs/排名逐位等价断言）+ 词表合并哈希分区并行，做完仍 ≥100ms 才带拆段数回 designer 裁定，禁止自行改门限/语料；③ A8 sha256 唯一权威改为随制品同 commit 更新的 `vendor/ledger_core_rs/SHA256SUMS`（旧 pin 值作废）。
 
 ## 6. 变更记录（append-only）
 
 - 2026-12-30 @orchestrator：接手 TAL 清 issue 目标（open = #1/#3/#4；#2/#5 已在 `main@fa290c9` 关闭）。确认 main=origin/main=`fa290c9`、dev=origin/dev=`766b620`（main 仅多 merge commit）。建 TRACKER、原始 issue 快照与 worktree，派出 T7-CONTRACT / T7-RUST / T7-GOLD。
 - 2026-12-30 @orchestrator：T7-CONTRACT 完成（`dev@334b5be`，核 `issues/batch7_issue1.md` 单文件）；T7-GOLD 首版交付（`test/b7-golden@6f91833`，14 文件仅测试/夹具/探针/报告），preview 在 dev WIP `45eda56` 上金标 28/28 绿，但 A7 `<100ms` 未达（自测 ~140ms / 165k 词表 520.8ms），B7-M1 保持 🟨；派出 T7-RUST 续做与 T7-GOLD 探针更新，新增 #裁决-3/#裁决-4。
+- 2026-12-30 @orchestrator：核对 `dev@4fe11e1`（A7-M/A8 补遗仅合同文件）、`test/b7-golden@7727b21`（探针/冻结语料更新）、`feat/b7-rust-kernel@60ea9ce`；A7 隔离子进程中位实测 112.8–114.1ms 未达 `<100ms`，且 str 入口 2 条 RED。派 @dev 合测试后落地 A7 续做①②；派 @verifier 并行在 `test/b7-issue1`（worktree `wt-b7-golden-i1`）预备 #1 剩余项验收探针；新增 #裁决-5。
