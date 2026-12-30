@@ -221,26 +221,39 @@ def main(argv=None) -> int:
                 f"build_event(result.impl='garbage').impl={getattr(ev_bad, 'impl', '?')!r} (coerced to '')",
             )
 
-    # hardening: direct RecallEvent + insert_event is also a write path; an
-    # out-of-domain value must not land in the sidecar verbatim.
+    # A5: the value-domain normalisation runs at every write point (build_event,
+    # RecallEvent.to_row, ObsStore.insert_event).  A directly constructed
+    # RecallEvent(impl='garbage') must land as '' (no DB CHECK involved), while
+    # a valid value written the same way survives.
     if hasattr(_event(), "impl"):
         hard = tmp / "hardening_obs.db"
         sh = ObsStore(hard)
         assert sh.check() == ""
-        ev_h = _event()
-        ev_h.impl = "garbage"
-        sh.insert_event(ev_h)
+        impl_idx = list(om.ROW_COLUMNS).index("impl")
+        ev_bad = _event()
+        ev_bad.impl = "garbage"
+        row_bad = str(ev_bad.to_row()[impl_idx])
+        sh.insert_event(ev_bad)
+        ev_ok = _event()
+        ev_ok.impl = "rust"
+        row_ok = str(ev_ok.to_row()[impl_idx])
+        sh.insert_event(ev_ok)
         conn = sqlite3.connect(str(hard))
-        raw = conn.execute("SELECT impl FROM recall_event").fetchone()[0]
+        rows_raw = [r[0] for r in conn.execute("SELECT impl FROM recall_event ORDER BY id")]
         conn.close()
-        if raw in om.IMPLS:
-            rec.ok("SCHEMA-4d", f"direct insert_event coerced impl -> {raw!r}")
-        else:
-            rec.fail(
-                "SCHEMA-4d",
-                f"direct insert_event persisted out-of-domain impl={raw!r}; the value-domain "
-                "guard lives only in build_event (to_row/insert_event accept any string up to 18 chars)",
-            )
+        read_back = [e.impl for e in sh.all_events()]
+        rec.check(
+            "SCHEMA-4d",
+            row_bad == "" and row_ok == "rust" and rows_raw == ["", "rust"]
+            and sorted(read_back) == ["", "rust"],
+            f"RecallEvent(impl='garbage') -> to_row={row_bad!r} db={rows_raw!r} read_back={read_back!r}; "
+            f"valid 'rust' preserved (row={row_ok!r})",
+        )
+        rec.info(
+            "SCHEMA-4e",
+            f"normalize_impl present={hasattr(om, 'normalize_impl')} "
+            f"(A5 write-side normalisation; no DB CHECK)",
+        )
         sh.close()
 
     # ---- SCHEMA-6: phase_json frozen key set -------------------------------

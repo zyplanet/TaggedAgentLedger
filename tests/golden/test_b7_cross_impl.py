@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -200,6 +201,76 @@ def test_store_search_and_tiered_impl_reports_rust(tmp_path):
         assert tiered.impl == "rust", f"TieredResult.impl={tiered.impl!r}, expected 'rust'"
     finally:
         store.close()
+
+
+MULTI_DOCS = [
+    ("m1", ["gateway", "timeout", "alpha"]),
+    ("m2", ["gateway", "beta"]),
+    ("m3", ["gatewar", "gamma"]),
+    ("m4", ["router", "alpha"]),
+    ("m5", ["router", "delta"]),
+    ("m6", ["routem", "epsilon"]),
+]
+
+
+def test_multi_unknown_expand_first_appearance_order_and_parity():
+    """Contract §A2: two implementations both expand in first-appearance order.
+
+    The golden corpus keeps <=1 unknown word per query (bit-exact); this is the
+    separate multi-unknown case: per-unknown winner identical, expansion set
+    identical, ranking id order identical, scores equal within rtol 1e-12
+    (never bit-exact: the appended order / summation order is a float detail).
+    """
+    bm = _require_backend()
+    _require_rust_artifact()
+    from core import retrieval
+
+    with S.pinned_env():
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(bm, "artifact_candidates", lambda: [])
+            _reset_backend(bm)
+            idx_py = retrieval.build_index(MULTI_DOCS, force_branch="bigram")
+            assert _probe_impl(idx_py) != "rust"
+        _reset_backend(bm)
+        idx_rs = retrieval.build_index(MULTI_DOCS, force_branch="bigram")
+        assert _probe_impl(idx_rs) == "rust"
+
+        # two unknown 6+ letter ASCII words: gatewaz -> gateway (df 2 > gatewar 1),
+        # routex -> router (df 2 > routem 1)
+        terms = ["alpha", "gatewaz", "routex"]
+        expected = ["alpha", "gatewaz", "routex", "gateway", "router"]
+        py_exp = idx_py._expand(list(terms))
+        rs_exp = idx_rs._expand(list(terms))
+        assert py_exp == expected, f"python arm expansion not first-appearance order: {py_exp}"
+        assert rs_exp == expected, f"rust arm expansion not first-appearance order: {rs_exp}"
+
+        # per-unknown selected word identical on both arms and equal to the
+        # single-unknown expansion (reference = _LedgerBM25._expand)
+        for unknown, winner in (("gatewaz", "gateway"), ("routex", "router")):
+            py_one = idx_py._expand([unknown])
+            rs_one = idx_rs._expand([unknown])
+            assert py_one == rs_one == [unknown, winner], (unknown, py_one, rs_one)
+
+        # reversed query order -> reversed expansion append order (both arms)
+        rev = ["routex", "gatewaz"]
+        assert idx_py._expand(list(rev)) == ["routex", "gatewaz", "router", "gateway"]
+        assert idx_rs._expand(list(rev)) == ["routex", "gatewaz", "router", "gateway"]
+
+        # expansion set identical
+        assert set(py_exp) == set(rs_exp)
+
+        # ranking parity: id order identical, scores within rtol 1e-12 (not bit-exact)
+        query = "alpha gatewaz routex"
+        py_hits = idx_py.search(query, top_k=len(MULTI_DOCS))
+        rs_hits = idx_rs.search(query, top_k=len(MULTI_DOCS))
+        assert [d for d, _ in py_hits] == [d for d, _ in rs_hits], (
+            f"multi-unknown ranking id order differs: py={py_hits} rs={rs_hits}"
+        )
+        assert py_hits, "multi-unknown query returned nothing"
+        for (d_py, s_py), (d_rs, s_rs) in zip(py_hits, rs_hits, strict=True):
+            assert math.isclose(s_py, s_rs, rel_tol=1e-12, abs_tol=1e-15), (
+                f"{d_py}: scores differ beyond rtol 1e-12: py={s_py!r} rs={s_rs!r}"
+            )
 
 
 @pytest.fixture(scope="module")

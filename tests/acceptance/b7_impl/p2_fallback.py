@@ -1,34 +1,46 @@
-"""Probe P2 — scoring backend fallback + circuit breaker (issue #3 §7.4).
+"""Probe P2 — scoring backend fallback, impl in events, circuit breaker (contract §A2/A4/A5).
 
 Independent acceptance probe (does not reuse dev's tests/test_b7_rust.py).
 
 Checks:
-  FB-IMPORT-1..4   missing artifact: probe fails once per process, reason
-                   fallback-import, index built on Python, hits identical to
-                   the vendored reference, probe not retried per call
+  FB-IMPORT-1..4   no artifact: probe fails once per process, reason
+                   fallback-import, Python path, hits identical to the vendored
+                   reference, probe not retried per call
   FB-ABI-1..3      artifact present but ABI tag wrong: reason fallback-abi,
                    Python path, hits identical
-  FB-ERR-1..6      one Rust exception: same request recomputed in Python,
-                   hits identical, impl=fallback-error; 3 consecutive errors
-                   trip the breaker (one WARNING), 4th call is plain python;
-                   a success in between resets the consecutive counter
-  FB-OBS-1         fallback-import/abi reason visibility (INFO/finding)
+  FB-ERR-1..6      one Rust exception: same request recomputed in Python, hits
+                   identical, impl=fallback-error; 3 consecutive errors trip
+                   the breaker (one WARNING); after the breaker every event is
+                   fallback-error; a success in between resets the counter
+  FB-BUILD-1..3    A1/A4: a token containing whitespace makes token_blob raise;
+                   build_kernel counts it as a Rust error, returns the Python
+                   index and latches impl=fallback-error
+  FB-OBS-1a..1d    the *event* impl (store.tiered_search -> TieredResult.impl ->
+                   build_event -> recall_event.impl in the sidecar) for
+                   fallback-import / fallback-abi / rust / breaker
+  FB-OBS-2         report.health()["impl"] distribution + fallback rate formula
+                   + render_health line
 
-Prerequisites: core/_backend.py (else RED). FB-ERR needs the Rust artifact.
+Prerequisites: core/_backend.py + impl plumbing (else RED). FB-ERR/FB-BUILD need
+the Rust artifact.
 Run:  python3 tests/acceptance/b7_impl/p2_fallback.py [--json OUT]
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from common import (  # noqa: E402
+    ALLOWED_IMPLS,
     ROOT,
     Recorder,
     backend_module,
@@ -51,7 +63,6 @@ QUERY_2 = "router config"
 
 
 def _reference_hits(items, query, top_k=10):
-    """Vendored B4A BM25 reference (no backend involved)."""
     from core import retrieval
 
     from brain4agent import tokenize as b4a_tok
@@ -99,6 +110,40 @@ class _Capture(logging.Handler):
         self.records.append(record)
 
 
+def _store_event_impl(tmp: Path, tag: str) -> dict:
+    """End-to-end: store.tiered_search -> TieredResult.impl -> build_event -> obs row."""
+    from core.obs import model as om
+    from core.obs.store import ObsStore
+    from core.store import LedgerStore
+
+    db = tmp / f"ledger_{tag}.db"
+    obs_path = tmp / f"obs_{tag}.db"
+    s = LedgerStore(db, force_branch="bigram")
+    try:
+        s.add(kind="fact", tags=["project:b7x"], text="gateway timeout ledger probe")
+        res = s.tiered_search(
+            "gateway timeout", session_id="b7s", project="b7x", profile="b7x", warm_wait_ms=4000
+        )
+    finally:
+        s.close()
+    now = datetime.now(timezone.utc)
+    ev = om.build_event(
+        now, "b7s", "gateway timeout", res.evidence, res,
+        {"duration_ms": 1.0, "search_ms": res.duration_ms, "source": "search"}, "",
+    )
+    obstore = ObsStore(obs_path)
+    assert obstore.check() == ""
+    obstore.insert_event(ev)
+    rows = obstore.all_events()
+    obstore.close()
+    return {
+        "result_impl": str(getattr(res, "impl", "")),
+        "event_impl": str(getattr(ev, "impl", "")),
+        "db_impl": str(rows[0].impl) if rows else "",
+        "evidence_n": len(res.evidence),
+    }
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     json_out = argv[argv.index("--json") + 1] if "--json" in argv else None
@@ -120,6 +165,7 @@ def main(argv=None) -> int:
         _finish(rec, json_out)
         return 0
 
+    tmp = Path(tempfile.mkdtemp(prefix="b7_p2_"))
     ref_hits = _reference_hits(DOCS, QUERY)
     ref_hits2 = _reference_hits(DOCS, QUERY_2)
     assert ref_hits and ref_hits2, "reference query produced no hits"
@@ -145,15 +191,10 @@ def main(argv=None) -> int:
         )
         idx = retrieval.build_index(DOCS, force_branch="bigram")
         hits, impl = _search_traced(idx, QUERY)
-        rec.check(
-            "FB-IMPORT-3a",
-            impl in ("python", "fallback-import"),
-            f"impl={impl!r} (allowed python|fallback-import)",
-        )
-        rec.info("FB-IMPORT-3b", f"observed impl on the python fallback path = {impl!r}")
+        rec.check("FB-IMPORT-3a", impl == "fallback-import",
+                  f"impl={impl!r} (A4: probe failed on loading artifact -> fallback-import)")
         eq, why = hits_equal(hits, ref_hits)
-        rec.check("FB-IMPORT-3c", eq, f"hits equal vendored reference: {why or 'bit-exact'}")
-        # probe runs once per process, never per call
+        rec.check("FB-IMPORT-3b", eq, f"hits equal vendored reference: {why or 'bit-exact'}")
         for _ in range(3):
             _search_traced(idx, QUERY_2)
             retrieval.build_index(DOCS[:2], force_branch="bigram")
@@ -161,6 +202,12 @@ def main(argv=None) -> int:
             "FB-IMPORT-4",
             calls["n"] <= 2,
             f"artifact probe attempts={calls['n']} across repeated build/search (must not be per call)",
+        )
+        ev = _store_event_impl(tmp, "import")
+        rec.check(
+            "FB-OBS-1a",
+            ev["result_impl"] == ev["event_impl"] == ev["db_impl"] == "fallback-import",
+            f"no-artifact event chain: {ev}",
         )
     finally:
         bm.artifact_candidates = orig_candidates
@@ -183,15 +230,21 @@ def main(argv=None) -> int:
             eq, why = hits_equal(hits_abi, ref_hits)
             rec.check(
                 "FB-ABI-3",
-                impl_abi != "rust" and eq,
-                f"impl={impl_abi!r}, hits equal reference: {why or 'bit-exact'}",
+                impl_abi == "fallback-abi" and eq,
+                f"impl={impl_abi!r} hits equal reference: {why or 'bit-exact'}",
+            )
+            ev_abi = _store_event_impl(tmp, "abi")
+            rec.check(
+                "FB-OBS-1b",
+                ev_abi["result_impl"] == ev_abi["event_impl"] == ev_abi["db_impl"] == "fallback-abi",
+                f"abi-failure event chain: {ev_abi}",
             )
         finally:
             bm.ABI_TAG = orig_tag
     else:
         rec.red("FB-ABI-1", "core._backend has no ABI_TAG seam (cannot simulate an ABI mismatch)")
 
-    # ---- FB-ERR: Rust exception -> same-request Python + breaker ----------
+    # ---- healthy rust event chain ----------------------------------------
     if not rust_artifact_present():
         rec.red("FB-ERR-1", "vendor/ledger_core_rs artifact missing: error-path/breaker checks pending")
     else:
@@ -207,6 +260,12 @@ def main(argv=None) -> int:
                     f"last_error={getattr(backend, 'last_error', '?')!r}",
                 )
             else:
+                ev_rust = _store_event_impl(tmp, "rust")
+                rec.check(
+                    "FB-OBS-1c",
+                    ev_rust["result_impl"] == ev_rust["event_impl"] == ev_rust["db_impl"] == "rust",
+                    f"healthy rust event chain: {ev_rust}",
+                )
                 idx = retrieval.build_index(DOCS, force_branch="bigram")
                 _h, impl0 = _search_traced(idx, QUERY)
                 rec.check("FB-ERR-0b", impl0 == "rust", f"healthy rust search impl={impl0!r}")
@@ -239,17 +298,25 @@ def main(argv=None) -> int:
                     eq4, why4 = hits_equal(hits4, ref_hits)
                     rec.check(
                         "FB-ERR-4",
-                        impl4 == "python" and eq4,
-                        f"after breaker: impl={impl4!r} hits_equal={eq4} ({why4 or 'bit-exact'})",
+                        impl4 == "fallback-error" and eq4,
+                        f"after breaker: impl={impl4!r} hits_equal={eq4} ({why4 or 'bit-exact'}) "
+                        f"(A4: breaker-latched events record fallback-error)",
                     )
                     warns = [r for r in handler.records if r.levelno == logging.WARNING]
                     rec.check(
                         "FB-ERR-5",
-                        any("circuit breaker" in r.getMessage().lower() or "breaker" in r.getMessage().lower() for r in warns),
+                        any("breaker" in r.getMessage().lower() for r in warns),
                         f"WARNING records={len(warns)}; breaker warning present",
                     )
+                    ev_breaker = _store_event_impl(tmp, "breaker")
+                    rec.check(
+                        "FB-OBS-1d",
+                        ev_breaker["result_impl"] == ev_breaker["event_impl"]
+                        == ev_breaker["db_impl"] == "fallback-error",
+                        f"breaker-latched event chain: {ev_breaker}",
+                    )
 
-            # consecutive counter resets on a success
+            # consecutive counter resets on a success (fresh backend)
             backend2 = _reset(bm)
             if backend2.probe():
                 idx2 = retrieval.build_index(DOCS, force_branch="bigram")
@@ -277,17 +344,84 @@ def main(argv=None) -> int:
                         f"2 errs -> ok({ok_after_two}); success {i3!r}; 2 more errs -> "
                         f"still available({still_avail}) = consecutive counter reset on success",
                     )
+
+            # ---- FB-BUILD: A1 whitespace token rejection -> build fallback ---
+            backend3 = _reset(bm)
+            if backend3.probe():
+                bad_items = [(d, list(t)) for d, t in DOCS] + [("bad", ["bad token"])]
+                idx_bad = retrieval.build_index(bad_items, force_branch="bigram")
+                hits_bad, impl_bad = _search_traced(idx_bad, QUERY)
+                ref_bad = _reference_hits(bad_items, QUERY)
+                eq_b, why_b = hits_equal(hits_bad, ref_bad)
+                ce = int(getattr(backend3, "consecutive_errors", -1))
+                rec.check(
+                    "FB-BUILD-1",
+                    impl_bad == "fallback-error" and eq_b,
+                    f"whitespace token build: impl={impl_bad!r} hits_equal={eq_b} ({why_b or 'bit-exact'})",
+                )
+                rec.check(
+                    "FB-BUILD-2",
+                    ce == 1 and getattr(backend3, "_error_latch", True) is True,
+                    f"build failure counted: consecutive_errors={ce} error_latch=True",
+                )
+                # a whitespace newline / tab must be rejected too
+                for bad_tok in ("a\nb", "a\tb", "a b"):
+                    try:
+                        bm.token_blob(["ok", bad_tok])
+                        rejected = False
+                    except ValueError:
+                        rejected = True
+                    except Exception:
+                        rejected = False
+                    if not rejected:
+                        rec.fail("FB-BUILD-3", f"token_blob accepted whitespace token {bad_tok!r}")
+                        break
+                else:
+                    rec.ok("FB-BUILD-3", "token_blob rejects newline/tab/space tokens with ValueError")
+            else:
+                rec.fail("FB-BUILD-1", f"probe failed before build-failure check: {backend3.reason!r}")
         finally:
             root_logger.removeHandler(handler)
 
-    # ---- FB-OBS: is the probe-failure reason visible outside the process? --
-    rec.info(
-        "FB-OBS-1",
-        "probe-failure reason is exposed on backend.reason (fallback-import/fallback-abi); "
-        "events on the python fallback path report impl='python' (see FB-IMPORT-3b) — "
-        "contract question for @designer: should recall_event.impl record the probe failure "
-        "reason instead, or is the reason log/health-only",
-    )
+    # ---- FB-OBS-2: health() impl distribution + fallback rate formula -----
+    from core.obs import model as om
+    from core.obs import report as obs_report
+    from core.obs.store import ObsStore
+
+    if hasattr(om, "IMPLS"):
+        obs2 = ObsStore(tmp / "health_obs.db")
+        assert obs2.check() == ""
+        now = datetime.now(timezone.utc)
+        for value in ("rust", "fallback-import", "fallback-abi", "fallback-error", "python"):
+            ev = om.build_event(
+                now, "b7s", "q", [], None,
+                {"duration_ms": 1.0, "search_ms": 1.0, "source": "search"}, "", impl=value,
+            )
+            obs2.insert_event(ev)
+        h = obs_report.health(obs2, "24h", now=now)
+        impl_block = h.get("impl")
+        rec.check(
+            "FB-OBS-2a",
+            isinstance(impl_block, dict)
+            and all(impl_block.get(v, 0) >= 1 for v in
+                    ("rust", "fallback-import", "fallback-abi", "fallback-error", "python")),
+            f"health()['impl']={impl_block}",
+        )
+        scoped = {k: int(impl_block.get(k, 0)) for k in om.IMPLS if k}
+        with_impl = sum(scoped.values())
+        fb = scoped.get("fallback-import", 0) + scoped.get("fallback-abi", 0) + scoped.get("fallback-error", 0)
+        expected_rate = (fb / with_impl) if with_impl else 0.0
+        rec.check(
+            "FB-OBS-2b",
+            with_impl == 5 and fb == 3 and abs(expected_rate - 0.6) < 1e-9,
+            f"fallback trigger rate formula = {fb}/{with_impl} = {expected_rate:.3f} (expected 3/5)",
+        )
+        rendered = obs_report.render_health(h)
+        rec.check("FB-OBS-2c", "impl" in rendered and "fallback-error" in rendered,
+                  "render_health has an impl distribution line")
+        obs2.close()
+    else:
+        rec.red("FB-OBS-2", "obs model has no IMPLS value domain yet")
 
     _finish(rec, json_out)
     return 0
