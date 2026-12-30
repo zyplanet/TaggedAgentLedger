@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -105,14 +106,31 @@ def _python_search(index: Any, query: str, top_k: int) -> list:
     return b4a_tok.BM25.search(index, query, top_k)
 
 
-def token_blob(tokens: Sequence[str]) -> bytes:
-    """``\\n``-joined UTF-8 token blob for the Rust kernel.
+#: Every character Python treats as whitespace except the ``\n`` separator
+#: (built from ``str.isspace`` so the set cannot drift from the language).
+_WS_OTHER = re.compile(
+    "[" + "".join(re.escape(chr(cp)) for cp in range(0x3100) if chr(cp).isspace() and cp != 0x0A) + "]"
+)
 
-    Tokens are whitespace-free by construction (the tokenizers split on
-    whitespace). Bytes, not str: pyo3 copies a PyBytes payload straight into
-    Rust, while a non-ASCII Python str costs a per-document transcode there.
+
+def token_blob(tokens: Sequence[str]) -> bytes:
+    """``\\n``-joined UTF-8 token blob for the Rust kernel (contract A1).
+
+    The kernel frames documents by splitting on ``\\n`` and treats every other
+    character as part of the token, so a token containing whitespace would
+    make the two implementations diverge silently. Any whitespace in a token
+    (``\\n``, space, tab, any ``str.isspace`` character) raises ``ValueError``
+    — a build failure that the backend counts as ``fallback-error`` (A4).
+
+    Bytes, not str: pyo3 copies a PyBytes payload straight into Rust, while a
+    non-ASCII Python str costs a per-document transcode there.
     """
-    return "\n".join(tokens).encode("utf-8")
+    text = "\n".join(tokens)
+    if text.count("\n") != max(0, len(tokens) - 1):
+        raise ValueError("token contains a newline")
+    if _WS_OTHER.search(text):
+        raise ValueError("token contains whitespace")
+    return text.encode("utf-8")
 
 
 class Backend:
@@ -125,6 +143,11 @@ class Backend:
         self._reason = ""  # "" while available / not yet probed
         self._consecutive_errors = 0
         self._tripped = False
+        # Set by any Rust failure after a successful probe (build_kernel,
+        # from_snapshot, search); cleared only by a successful Rust scoring
+        # (contract A4). While set, Python-scored events record
+        # impl='fallback-error'.
+        self._error_latch = False
         self.last_error = ""
         self.last_probe_path = ""
 
@@ -147,6 +170,21 @@ class Backend:
     @property
     def consecutive_errors(self) -> int:
         return self._consecutive_errors
+
+    def impl_value(self) -> str:
+        """The ``impl`` value an event scored right now would carry (A4).
+
+        ``fallback-error`` while the breaker is latched or a Rust error is
+        pending; ``fallback-import`` / ``fallback-abi`` when the probe failed;
+        ``rust`` when the kernel is healthy; ``''`` before any probe.
+        """
+        if self._tripped:
+            return IMPL_FALLBACK_ERROR
+        if self._module is None:
+            return self._reason or ""
+        if self._error_latch:
+            return IMPL_FALLBACK_ERROR
+        return IMPL_RUST
 
     # -- probe -------------------------------------------------------------
     def probe(self) -> bool:
@@ -192,12 +230,35 @@ class Backend:
             self._reason = ""
             return True
 
+    # -- rust error accounting (A4) -----------------------------------------
+    def _note_rust_error(self, where: str, exc: Exception) -> None:
+        """Count one Rust failure after a successful probe (A4).
+
+        Covers `build_kernel`, `from_snapshot` and `search`. Increments the
+        consecutive counter, latches `fallback-error` for Python-scored events
+        until a Rust scoring succeeds, and trips the breaker at three.
+        """
+        self._consecutive_errors += 1
+        self._error_latch = True
+        self.last_error = f"{where}: {type(exc).__name__}: {exc}"
+        logger.warning(
+            "ledger scoring: rust %s failed (%d/%d), python fallback: %s",
+            where,
+            self._consecutive_errors,
+            BREAKER_THRESHOLD,
+            exc,
+        )
+        if self._consecutive_errors >= BREAKER_THRESHOLD:
+            self._trip()
+
     # -- build kernel (attach) ---------------------------------------------
     def build_kernel(self, prepared: Sequence[tuple[str, Sequence[str]]], config: dict) -> Any:
         """Build a Rust kernel from ``(doc_id, raw index tokens)`` pairs.
 
-        Returns None (Python index path) when the probe failed or the kernel
-        refuses the data; the probe state is never disturbed by a build error.
+        Returns None (Python index path) when the probe failed, or when the
+        kernel refuses the data / ``token_blob`` rejects a token; a failure
+        after a successful probe counts as a Rust error (A4: impl becomes
+        ``fallback-error`` and the consecutive counter moves).
         """
         if not self.probe():
             return None
@@ -206,8 +267,7 @@ class Backend:
             blobs = [token_blob(tokens) for _doc, tokens in prepared]
             return self._module.Kernel(ids, blobs, config)
         except Exception as exc:  # noqa: BLE001
-            self.last_error = f"build: {type(exc).__name__}: {exc}"
-            logger.warning("ledger scoring: rust kernel build failed, python used: %s", exc)
+            self._note_rust_error("build", exc)
             return None
 
     # -- snapshot (scored views) -------------------------------------------
@@ -266,8 +326,7 @@ class Backend:
                 args = self._snapshot_args(index)
                 kernel = self._module.Kernel.from_snapshot(*args)
             except Exception as exc:  # noqa: BLE001
-                self.last_error = f"snapshot: {type(exc).__name__}: {exc}"
-                logger.warning("ledger scoring: rust view build failed, python used: %s", exc)
+                self._note_rust_error("snapshot", exc)
                 return None
             index._rs_kernel = kernel
             index._rs_kernel_sig = sig
@@ -293,21 +352,22 @@ class Backend:
                     q_terms = [index.normalize(t) for t in index.query_fn(query)]
                     raw = kernel.search(q_terms, int(top_k))
                     hits = [(str(mid), float(score)) for mid, score in raw]
+                    # One successful Rust scoring clears the counter and latch.
                     self._consecutive_errors = 0
+                    self._error_latch = False
                     return hits, IMPL_RUST
                 except Exception as exc:  # noqa: BLE001 - the single boundary
-                    self._consecutive_errors += 1
-                    self.last_error = f"search: {type(exc).__name__}: {exc}"
-                    logger.warning(
-                        "ledger scoring: rust search failed (%d/%d), python fallback: %s",
-                        self._consecutive_errors,
-                        BREAKER_THRESHOLD,
-                        exc,
-                    )
-                    if self._consecutive_errors >= BREAKER_THRESHOLD:
-                        self._trip()
+                    self._note_rust_error("search", exc)
                     return _python_search(index, query, top_k), IMPL_FALLBACK_ERROR
-        return _python_search(index, query, top_k), IMPL_PYTHON
+            # Rust is up but this index has no kernel: a plain Python index
+            # scores in Python (impl 'python'), unless a Rust error already
+            # put the process in the fallback-error state (A4: an index whose
+            # kernel build failed scores as fallback-error).
+            impl = IMPL_FALLBACK_ERROR if self._error_latch else IMPL_PYTHON
+            return _python_search(index, query, top_k), impl
+        # Probe failed (fallback-import / fallback-abi) or the breaker is
+        # latched (fallback-error): the reason travels with every event.
+        return _python_search(index, query, top_k), self.impl_value() or IMPL_PYTHON
 
 _BACKEND = Backend()
 

@@ -112,8 +112,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args.keep_wheel:
         shutil.rmtree(wheels, ignore_errors=True)
     size = target.stat().st_size
+    digest = sha256_file(target)
+    # Contract A8: the artifact hash is pinned next to it and travels with
+    # vendor/** (tests verify the file against this line).
+    sums = OUT_DIR / "SHA256SUMS"
+    sums.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
     print(f"build_rust: wrote {target.relative_to(ROOT)} ({size} bytes)")
-    print(f"build_rust: sha256 {sha256_file(target)}")
+    print(f"build_rust: wrote {sums.relative_to(ROOT)}")
+    print(f"build_rust: sha256 {digest}")
     return 0
 
 

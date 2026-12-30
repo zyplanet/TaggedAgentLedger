@@ -57,6 +57,28 @@ IMPL_FALLBACK_ERROR = "fallback-error"
 IMPLS = ("", IMPL_PYTHON, IMPL_RUST, IMPL_FALLBACK_IMPORT, IMPL_FALLBACK_ABI, IMPL_FALLBACK_ERROR)
 IMPL_MAX_CHARS = 18  # 'fallback-import' / 'fallback-error' = 15, 'fallback-abi' = 12
 
+# -- tokenizer branch (issue #1 claim 2 / contract C3, frozen value domain) --
+TOKENIZER_BRANCHES = ("", "bigram", "jieba")
+TOKENIZER_BRANCH_MAX_CHARS = 16
+
+
+def normalize_impl(value, *, default: str = "") -> str:
+    """Single gate for ``recall_event.impl`` (contract A5).
+
+    Bounded to ``IMPL_MAX_CHARS`` and restricted to ``IMPLS``; anything else
+    becomes ``default``. Applied at every write point (``build_event``,
+    ``RecallEvent.to_row``, ``ObsStore.insert_event``) so a hand-built event
+    with a garbage value still lands in the column as ``''``.
+    """
+    text = str(value or "")[:IMPL_MAX_CHARS]
+    return text if text in IMPLS else default
+
+
+def normalize_tokenizer_branch(value, *, default: str = "") -> str:
+    """Single gate for ``recall_event.tokenizer_branch`` (contract C3, same shape)."""
+    text = str(value or "")[:TOKENIZER_BRANCH_MAX_CHARS]
+    return text if text in TOKENIZER_BRANCHES else default
+
 # -- retention / capacity (design §3.5) -------------------------------------
 RETENTION_DAYS = 14
 CAP_BYTES = 20 * 1024 * 1024
@@ -248,7 +270,7 @@ class RecallEvent:
                 else ""
             ),
             str(self.matched_prefix or "")[:64],
-            str(self.impl or "")[:IMPL_MAX_CHARS],
+            normalize_impl(self.impl),
         )
 
 
@@ -337,7 +359,7 @@ def row_to_event(row: Any) -> RecallEvent:
             else None
         ),
         matched_prefix=str(_safe_get(get, "matched_prefix", "") or "")[:64],
-        impl=str(_safe_get(get, "impl", "") or "")[:IMPL_MAX_CHARS],
+        impl=normalize_impl(_safe_get(get, "impl", "")),
     )
 
 
@@ -586,10 +608,8 @@ def build_event(
     sc_prefix = str(matched_prefix or "")[:64]
     # issue #3: `impl` comes off the search result (SearchResult / TieredResult
     # carry it) unless the caller passes it explicitly; the value domain is
-    # frozen, anything else is recorded as '' (no scoring path).
-    impl_value = str(impl or getattr(result, "impl", "") or "")[:IMPL_MAX_CHARS]
-    if impl_value not in IMPLS:
-        impl_value = ""
+    # frozen (contract A5: normalize_impl), anything else is recorded as ''.
+    impl_value = normalize_impl(impl or getattr(result, "impl", "") or "")
     if sc_prefix:
         # Template short-circuit event (issue #1 §3.4, frozen shape): no search
         # ran. Identity is ``matched_prefix != ""``; ``outcome`` stays the

@@ -18,7 +18,9 @@ testable in-process:
 
 from __future__ import annotations
 
+import shutil
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -112,7 +114,8 @@ def test_store_results_carry_impl_through_tiered_search(tmp_path):
             forced = store.tiered_search("部署 日志 超时", project="p", profile="default")
         finally:
             backend._tripped = False
-        assert forced.impl == "python"
+        # the breaker is a fallback state: the event carries fallback-error (A4)
+        assert forced.impl == "fallback-error"
         assert [(e.memory_id, repr(e.score)) for e in warm.evidence] == [
             (e.memory_id, repr(e.score)) for e in forced.evidence
         ]
@@ -151,9 +154,11 @@ def test_expand_selection_matches_vendored_scan():
     index = retrieval.build_index(docs, force_branch="bigram")
     ref = _python_reference(docs)
     vendored = retrieval.b4a_tok.BM25._expand
+    # Contract A2: queries with at most one unknown word are bit-exact against
+    # the vendored implementation (its `set(terms)` visit order cannot be
+    # observed with a single unknown).
     for terms in (
         ["timeouy"],
-        ["timeouy", "gatway"],
         ["timeout"],  # known word: never expanded
         ["timeou"],  # six letters, one edit from `timeout`: expands
         ["gatwa"],  # five letters: under the six-letter threshold
@@ -171,6 +176,37 @@ def test_expand_selection_matches_vendored_scan():
     assert index2._expand(["timeouy"]) == vendored(ref2, ["timeouy"])
     assert index2._expand(["timeouy"]) == ["timeouy", "timeout"]
     assert index._expand(["timeouy"]) != index2._expand(["timeouy"])
+
+
+def test_multi_unknown_expand_first_appearance_order():
+    """Contract A2: two unknown words -> first-appearance order in both backends.
+
+    The vendored implementation iterates a `set(terms)` (hash order, not
+    reproducible); Python and Rust both use first-appearance order, which
+    selects the same word per unknown and yields the same expansion set.
+    """
+    _require_rust()
+    docs = [("a", ["timeout", "gateway"]), ("b", ["timeout"]), ("c", ["gateway", "ledger"])]
+    index = retrieval.build_index(docs, force_branch="bigram")
+    ref = _python_reference(docs)
+    terms = ["timeouy", "gatway"]
+    want = ["timeouy", "gatway", "timeout", "gateway"]
+    assert ref._expand(terms) == want
+    assert index._expand(terms) == want
+    vendored = retrieval.b4a_tok.BM25._expand(ref, terms)
+    # same expansion set; per-unknown selection identical (checked one at a time)
+    assert set(vendored) == set(want)
+    assert ref._expand(["timeouy"]) == ["timeouy", "timeout"]
+    assert ref._expand(["gatway"]) == ["gatway", "gateway"]
+    # ids order identical and scores within rtol 1e-12 (contract A2 (c)/(d))
+    for query in ("timeouy gatway", "gateway timeouy", "timeouy prefetch"):
+        a, impl = retrieval.search_traced(index, query, top_k=10)
+        assert impl == "rust"
+        b = ref._python_search(query, 10)
+        assert [m for m, _ in a] == [m for m, _ in b], query
+        for (ma, sa), (mb, sb) in zip(a, b, strict=True):
+            assert ma == mb
+            assert abs(sa - sb) <= 1e-12 * max(abs(sa), abs(sb), 1e-12), (query, ma, sa, sb)
 
 
 def test_expand_does_not_scan_the_vocabulary(monkeypatch):
@@ -193,15 +229,17 @@ def test_expand_does_not_scan_the_vocabulary(monkeypatch):
 
 
 def test_fallback_import_and_abi_reasons(monkeypatch, tmp_path):
-    # 1) no artifact -> fallback-import, Python index path, impl "python"
-    monkeypatch.setattr(_backend, "_VENDOR_DIR", tmp_path / "missing")
+    # 1) no artifact (test hook per contract A1: monkeypatch artifact_candidates)
+    monkeypatch.setattr(_backend, "artifact_candidates", lambda: [])
     backend = _backend.reset_backend()
     assert backend.probe() is False
     assert backend.reason == _backend.IMPL_FALLBACK_IMPORT
+    assert backend.impl_value() == _backend.IMPL_FALLBACK_IMPORT
     index = retrieval.build_index(DOCS, force_branch="bigram")
     assert isinstance(index, retrieval._LedgerBM25)
     hits, impl = retrieval.search_traced(index, "gateway ledger", top_k=10)
-    assert impl == "python"
+    # contract A4: the probe failure reason travels with every event
+    assert impl == "fallback-import"
     ref = _python_reference()
     assert _hits_sig(hits) == _hits_sig(ref._python_search("gateway ledger", 10))
 
@@ -211,9 +249,10 @@ def test_fallback_import_and_abi_reasons(monkeypatch, tmp_path):
     backend = _backend.reset_backend()
     assert backend.probe() is False
     assert backend.reason == _backend.IMPL_FALLBACK_ABI
+    assert backend.impl_value() == _backend.IMPL_FALLBACK_ABI
     index = retrieval.build_index(DOCS, force_branch="bigram")
     assert isinstance(index, retrieval._LedgerBM25)
-    assert retrieval.search_traced(index, "gateway", top_k=5)[1] == "python"
+    assert retrieval.search_traced(index, "gateway", top_k=5)[1] == "fallback-abi"
 
 
 def test_rust_error_falls_back_same_request_and_breaker_trips():
@@ -234,10 +273,10 @@ def test_rust_error_falls_back_same_request_and_breaker_trips():
         # the same request is answered by Python, with identical results
         assert _hits_sig(hits) == _hits_sig(ref._python_search("gateway ledger", 10))
         assert backend.available is (attempt < _backend.BREAKER_THRESHOLD)
-    # breaker is locked to python: no further attempt, plain python impl
+    # breaker is latched: no further attempt, every event records fallback-error
     assert backend.reason == "breaker"
     hits, impl = retrieval.search_traced(index, "gateway ledger", top_k=10)
-    assert impl == "python"
+    assert impl == "fallback-error"
     assert _hits_sig(hits) == _hits_sig(ref._python_search("gateway ledger", 10))
     assert backend.consecutive_errors == _backend.BREAKER_THRESHOLD
     # a fresh process state (reset) uses the kernel again
@@ -333,3 +372,95 @@ def test_impl_roundtrips_through_obs_store_and_health(tmp_path):
         assert "impl" in text and "rust=1" in text and "fallback-error=1" in text
     finally:
         store.close()
+
+
+# -- contract A1/A4/A5/A8 additions -----------------------------------------
+
+
+def test_token_blob_rejects_whitespace_tokens():
+    """Contract A1: token_blob refuses any token containing whitespace."""
+    assert _backend.token_blob(["a", "b"]) == b"a\nb"
+    assert _backend.token_blob([]) == b""
+    assert _backend.token_blob(["中文", "b"]) == "中文\nb".encode()
+    for bad in (["a b"], ["a", "b\tc"], ["a\nb"], ["a", "b\n"], ["a\u3000b"], [" x"], ["\x0b"]):
+        with pytest.raises(ValueError):
+            _backend.token_blob(bad)
+
+
+def test_build_failure_counts_as_fallback_error_then_clears():
+    """Contract A4: a Rust failure after a successful probe -> fallback-error."""
+    _require_rust()
+    backend = _backend.backend()
+    # whitespace token: token_blob raises inside build_kernel -> python index
+    bad_docs = [("d1", ["ok", "bad token"])]
+    index = retrieval.build_index(bad_docs, force_branch="bigram")
+    assert isinstance(index, retrieval._LedgerBM25)
+    assert backend.consecutive_errors == 1
+    assert backend.impl_value() == "fallback-error"
+    hits, impl = retrieval.search_traced(index, "ok", top_k=5)
+    assert impl == "fallback-error"  # the Python index that replaced the kernel
+    # a later good build + successful Rust scoring clears counter and latch
+    good = retrieval.build_index(DOCS, force_branch="bigram")
+    assert isinstance(good, retrieval.RustIndex)
+    hits, impl = retrieval.search_traced(good, "gateway ledger", top_k=5)
+    assert impl == "rust"
+    assert backend.consecutive_errors == 0
+    assert backend.impl_value() == "rust"
+
+
+def test_impl_write_boundary_normalizes_garbage(tmp_path):
+    """Contract A5: build_event / to_row / insert_event all gate the value."""
+    assert obs_model.normalize_impl("rust") == "rust"
+    assert obs_model.normalize_impl("garbage") == ""
+    assert obs_model.normalize_impl("garbage", default="python") == "python"
+    assert obs_model.normalize_impl(None) == ""
+    assert obs_model.normalize_impl("x" * 40) == ""
+    assert obs_model.normalize_tokenizer_branch("jieba") == "jieba"
+    assert obs_model.normalize_tokenizer_branch("garbage") == ""
+    assert obs_model.normalize_tokenizer_branch("bigram") == "bigram"
+
+    ev = _event("rust")
+    ev.impl = "garbage"  # direct construction bypassing build_event
+    row = dict(zip(obs_model.ROW_COLUMNS, ev.to_row(), strict=True))
+    assert row["impl"] == ""
+    store = ObsStore(tmp_path / "obs.db")
+    try:
+        ev.impl = "garbage"
+        store.insert_event(ev)
+        rows = store.events_for_day(NOW.strftime("%Y-%m-%d"))
+        assert [r.impl for r in rows] == [""]
+    finally:
+        store.close()
+
+
+def test_artifact_sha256sums_and_gitignore_boundary():
+    """Contract A8: artifact hash pinned by SHA256SUMS; not git-ignored."""
+    import hashlib
+    import subprocess
+
+    from core.retrieval import __file__ as _retrieval_file
+
+    root = Path(_retrieval_file).resolve().parent.parent
+    vendor = root / "vendor" / "ledger_core_rs"
+    artifact = vendor / "ledger_core_rs.abi3.pyd"
+    if not artifact.is_file():
+        artifact = vendor / "ledger_core_rs.abi3.so"
+    assert artifact.is_file(), f"missing built artifact under {vendor}"
+    sums = vendor / "SHA256SUMS"
+    assert sums.is_file()
+    entries = {}
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            digest, name = line.split(None, 1)
+            entries[name.strip()] = digest
+    assert artifact.name in entries
+    actual = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    assert entries[artifact.name] == actual
+
+    # .gitignore must not hide the shipped artifact (contract A8)
+    if (root / ".git").exists() and shutil.which("git"):
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", str(artifact.relative_to(root))],
+            cwd=str(root), capture_output=True,
+        )
+        assert proc.returncode != 0, "vendor artifact must not be git-ignored"

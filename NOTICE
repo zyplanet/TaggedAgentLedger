@@ -30,7 +30,8 @@ pyo3 binding. The compiled extension `vendor/ledger_core_rs/ledger_core_rs.abi3.
 compiled artifact shipped.
 
 Build-time crate dependencies (locked in `native/ledger-core-rs/Cargo.lock`;
-none of them is vendored into this repository and none is needed at runtime):
+build-time only — 构建期依赖，不随包分发 — none is vendored into this repository
+and none is needed at runtime):
 
 - `pyo3` 0.27.2 (+ `pyo3-ffi`, `pyo3-macros`, `pyo3-macros-backend`,
   `pyo3-build-config`) — MIT OR Apache-2.0

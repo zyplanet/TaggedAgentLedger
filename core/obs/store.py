@@ -505,6 +505,12 @@ class ObsStore:
             raise sqlite3.OperationalError(self._open_error or "obs store unavailable")
         if self._read_only:
             raise sqlite3.OperationalError("obs schema is newer than this build")
+        # Contract A5: the impl domain is enforced at the write boundary too,
+        # so a hand-built RecallEvent(impl='garbage') lands as '' (no DB CHECK:
+        # adding one would need a table rebuild).
+        impl = model.normalize_impl(event.impl)
+        if impl != event.impl:
+            event.impl = impl
         row = event.to_row()
         cur = conn.execute(_INSERT_SQL, row)
         return int(cur.lastrowid)
