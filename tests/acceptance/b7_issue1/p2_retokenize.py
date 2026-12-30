@@ -333,6 +333,37 @@ def main(argv=None) -> int:
     finally:
         st5.close()
 
+    # ---- C2-7 entry.cancel stops the job at the next chunk boundary ---------
+    # contract C2: "分支切换入口 ... `entry.cancel` 也使 job 在下一块边界停止"
+    db7 = tmp / "c2_7.db"
+    _seed(db7, 120, "bigram")
+    orig_chunk7 = store_mod.RETOKENIZE_CHUNK
+    store_mod.RETOKENIZE_CHUNK = 10
+    st7 = LedgerStore(db7, force_branch="bigram")
+    _state7, _restore7 = _patch_tokenizers(rec, delay_s=0.002)
+    try:
+        job7 = st7.retokenize_branch("jieba")
+        t0 = time.time()
+        while job7.state == "running" and job7.done_count < 10 and time.time() - t0 < 10.0:
+            time.sleep(0.005)
+        done_at_cancel = job7.done_count
+        st7._entry.cancel.set()
+        deadline = time.time() + 3.0
+        while job7.state == "running" and time.time() < deadline:
+            time.sleep(0.01)
+        stopped = job7.state != "running"
+        rec.check(
+            "C2-7",
+            stopped and job7.done_count < job7.total,
+            f"entry.cancel stops the job at the next chunk boundary: "
+            f"done_at_cancel={done_at_cancel} state_after={job7.state} "
+            f"done_after={job7.done_count}/{job7.total} stopped={stopped}",
+        )
+    finally:
+        _restore7()
+        store_mod.RETOKENIZE_CHUNK = orig_chunk7
+        st7.close()
+
     # ---- C2-6 df worker reuse: zero index_fn calls when tokens are current ---
     st6 = LedgerStore(db1, force_branch="jieba")
     state6, restore6 = _patch_tokenizers(rec, delay_s=0.0)

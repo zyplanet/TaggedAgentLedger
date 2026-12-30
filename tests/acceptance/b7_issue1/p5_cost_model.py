@@ -24,6 +24,7 @@ import inspect
 import json
 import logging
 import sys
+import time
 import tempfile
 from pathlib import Path
 
@@ -63,6 +64,28 @@ def _find_warm_block(stats: dict) -> dict | None:
     flat = {k: v for k, v in stats.items() if isinstance(k, str) and ("warm_" in k or k == "warm_cost_backend")}
     if flat:
         return flat
+    return None
+
+
+def _warm_block_for(st, db_path):
+    """Warm accounting block: store.stats() if it carries one, else the
+    per-entry block from core.index_registry.stats() (the existing warm-stats
+    surface, same keys warm_* used by tests/test_warm_budget._stats_for)."""
+    block = _find_warm_block(st.stats())
+    if block:
+        return block
+    try:
+        from core.index_registry import registry as _registry
+    except Exception:
+        return None
+    want = str(Path(db_path).resolve()).replace("\\", "/").lower()
+    branch = str(getattr(st, "_branch", "") or "")
+    for k, v in _registry.stats().items():
+        kk = str(k).replace("\\", "/").lower()
+        if want in kk and (not branch or branch in kk) and isinstance(v, dict):
+            blk = _find_warm_block(v)
+            if blk:
+                return blk
     return None
 
 
@@ -161,7 +184,8 @@ def main(argv=None) -> int:
                 out = st.prepare(warm_wait_ms=4000, detail=True)
                 stats = st.stats()
                 tokens_global = int(sum(len(t) for t in st._tokens.values()))
-                return st, stats, tokens_global, out
+                warm_block = _warm_block_for(st, db)
+                return st, stats, tokens_global, out, warm_block
             except Exception:
                 st.close()
                 raise
@@ -171,9 +195,9 @@ def main(argv=None) -> int:
     # python arm
     restore_py, _bm = force_python_backend()
     try:
-        st_py, stats_py, tok_py, _out = _warm_arm("python", tmp, rec)
+        st_py, stats_py, tok_py, _out, block_py = _warm_arm("python", tmp, rec, "C4-4a")
         try:
-            block = _find_warm_block(stats_py)
+            block = block_py
             backend_val = _warm_stat(block, "cost_backend")
             est_val = _warm_stat(block, "est_global_ms")
             want = round(float(orig_est(tok_py)), 3)
@@ -194,9 +218,9 @@ def main(argv=None) -> int:
     if rust_backend is None:
         rec.red("C4-4b", "Rust artifact/backend probe unavailable: rust-arm warm stats pending")
     else:
-        st_rs, stats_rs, tok_rs, _out = _warm_arm("rust", tmp, rec)
+        st_rs, stats_rs, tok_rs, _out, block_rs = _warm_arm("rust", tmp, rec, "C4-4b")
         try:
-            block = _find_warm_block(stats_rs)
+            block = block_rs
             backend_val = _warm_stat(block, "cost_backend")
             est_val = _warm_stat(block, "est_global_ms")
             want = round(float(orig_est(tok_rs, rust=True)), 3)
@@ -222,9 +246,9 @@ def main(argv=None) -> int:
     try:
         restore_py, _ = force_python_backend()
         try:
-            st_py2, stats_py2, _tok, _ = _warm_arm("python", tmp, rec, "C4-5", est_patch=fake_est)
+            st_py2, stats_py2, _tok, _, block_py2 = _warm_arm("python", tmp, rec, "C4-5", est_patch=fake_est)
             try:
-                block = _find_warm_block(stats_py2)
+                block = block_py2
                 over = _warm_stat(block, "over_budget")
                 if over is None:
                     over = _warm_stat(block, "warm_over_budget")
@@ -242,9 +266,9 @@ def main(argv=None) -> int:
 
         # rust arm: same jieba load is inside budget (model split), no auto-rollback anyway
         if force_rust_backend() is not None:
-            st_rs2, stats_rs2, _tok, _ = _warm_arm("rust", tmp, rec, "C4-5", est_patch=fake_est)
+            st_rs2, stats_rs2, _tok, _, block_rs2 = _warm_arm("rust", tmp, rec, "C4-5", est_patch=fake_est)
             try:
-                block = _find_warm_block(stats_rs2)
+                block = block_rs2
                 over = _warm_stat(block, "over_budget")
                 if over is None:
                     over = _warm_stat(block, "warm_over_budget")
@@ -278,15 +302,45 @@ def main(argv=None) -> int:
                 st_rb = LedgerStore(db_rb)
                 try:
                     st_rb.prepare(warm_wait_ms=4000, detail=True)
+                    # opening a bigram-tokenised db on the jieba branch starts the
+                    # retokenize job + warm accounting asynchronously: let both settle
+                    deadline = time.time() + 30.0
+                    while time.time() < deadline:
+                        status = st_rb.retokenize_status() if hasattr(st_rb, "retokenize_status") else None
+                        if status is None or status.get("state") != "running":
+                            break
+                        time.sleep(0.02)
+                    if hasattr(st_rb, "wait_warm"):
+                        st_rb.wait_warm(30)
+                    n_warn_before = len([r for r in cap.records if "over budget" in r.getMessage().lower()])
+                    # a recall drives the jieba prewarm; the over-budget warning
+                    # and accounting must surface on this python+jieba arm
+                    res_rb = st_rb.tiered_search(
+                        "成本 模型 语料", session_id="s1", project="p1", profile="u1",
+                        warm_wait_ms=4000,
+                    )
+                    if hasattr(st_rb, "wait_warm"):
+                        st_rb.wait_warm(30)
                     branch_after = getattr(st_rb, "branch", None)
                     tok_stat = st_rb.stats().get("tokenizer")
-                    block = _find_warm_block(st_rb.stats())
+                    block = _warm_block_for(st_rb, db_rb)
                     over = _warm_stat(block, "over_budget")
+                    new_warns = [
+                        r.getMessage() for r in cap.records
+                        if "over budget" in r.getMessage().lower()
+                    ][n_warn_before:]
+                    mentions = any(
+                        "tokenizer_branch=jieba" in m and "no automatic rollback" in m
+                        for m in new_warns
+                    )
                     rec.check(
                         "C4-5c",
-                        branch_after == "jieba" and tok_stat == "jieba" and bool(over) is True,
-                        f"python+jieba over budget: over={over!r} branch stays {branch_after!r} / "
-                        f"stats.tokenizer={tok_stat!r} (no auto-rollback to bigram)",
+                        branch_after == "jieba" and tok_stat == "jieba" and bool(over) is True
+                        and bool(new_warns) and mentions,
+                        f"python+jieba over budget: over={over!r} new_warnings={len(new_warns)} "
+                        f"mentions_jieba_no_rollback={mentions} branch stays {branch_after!r} / "
+                        f"stats.tokenizer={tok_stat!r} est="
+                        f"{_warm_stat(block, 'est_global_ms')!r} ev={len(res_rb.evidence)}",
                     )
                 finally:
                     st_rb.close()

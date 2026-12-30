@@ -135,6 +135,7 @@ def main(argv=None) -> int:
 
         # ---- C5-4 install staging carries vendor/jieba --------------------------
         staging = tmp / "staging_home"
+        staging.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(
             [sys.executable, str(ROOT / "plugin" / "install.py"), str(staging)],
             cwd=str(ROOT), capture_output=True, text=True, timeout=180,
