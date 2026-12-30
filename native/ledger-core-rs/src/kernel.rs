@@ -1272,7 +1272,8 @@ impl Kernel {
         info.order_key = key;
     }
 
-    /// Tokenise a blob (`"\n"`-joined tokens) into normalised term ids.
+    /// Tokenise a blob (tokens separated by Python whitespace) into
+    /// normalised term ids.
     /// `counts` receives `(term_id, tf)` in first-occurrence order, exactly
     /// like the reference `Counter(seq).items()`.
     fn encode(&mut self, blob: &[u8]) -> (Vec<u32>, Vec<(u32, u32)>) {

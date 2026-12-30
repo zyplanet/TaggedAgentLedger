@@ -120,16 +120,19 @@ _DROP_BYTES = bytes(b for b in range(256) if b not in _KEEP_BYTES)
 
 
 def token_blob(tokens: "str | Sequence[str]") -> bytes:
-    """``\\n``-joined UTF-8 token blob for the Rust kernel (contract A1).
+    """Token blob for the Rust kernel (contract A1 / A7 addendum).
 
-    The kernel frames documents by splitting on ``\\n`` and treats every other
-    character as part of the token, so a token containing whitespace would
-    make the two implementations diverge silently. Any whitespace in a token
-    (``\\n``, space, tab, any ``str.isspace`` character) raises ``ValueError``
-    — a build failure that the backend counts as ``fallback-error`` (A4).
+    ``str`` input is a raw ``memories.tokens`` string: returned UTF-8 encoded
+    as-is (no join) and the kernel splits it on runs of Python whitespace,
+    exactly like ``str.split()``. A token sequence is joined with ``\\n`` and
+    validated first: the kernel treats every non-separator character as part
+    of a token, so whitespace inside a token would make the two backends
+    diverge silently. Any whitespace in a token (``\\n``, space, tab, any
+    ``str.isspace`` character) raises ``ValueError`` — a build failure the
+    backend counts as ``fallback-error`` (A4).
 
-    Bytes, not str: pyo3 copies a PyBytes payload straight into Rust, while a
-    non-ASCII Python str costs a per-document transcode there.
+    Bytes, not str: pyo3 borrows a PyBytes payload straight from Python,
+    while a non-ASCII Python str costs a per-document transcode there.
     """
     if type(tokens) is str:
         # Raw persisted `memories.tokens` string (contract A7 addendum): no

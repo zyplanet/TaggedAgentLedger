@@ -2,8 +2,9 @@
 //!
 //! Entry points (batch6 §7):
 //!   * `Kernel(ids, blobs, config)` – production build: an index from the
-//!     persisted raw index tokens (one `"\n"`-joined UTF-8 blob per document,
-//!     same order as `ids`);
+//!     persisted raw index tokens (one UTF-8 blob per document, same order as
+//!     `ids`; tokens are separated by Python whitespace — a `"\n"`-joined
+//!     token list and a raw `memories.tokens` string tokenise identically);
 //!   * `Kernel.search(query_terms, top_k)` – score already-tokenised,
 //!     already-normalised query terms and return `[(doc_id, score), ...]`;
 //!   * `Kernel.add_document(doc_id, blob)` / `Kernel.set_document(doc_id, blob)`
