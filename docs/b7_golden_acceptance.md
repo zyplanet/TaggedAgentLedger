@@ -99,6 +99,8 @@ python3 tools/b7_golden_gate.py
 ## 7. 当前遗留（待 @dev / @designer）
 
 1. **A7 `<100ms` 未达（唯一性能 FAIL）**：冻结语料 rust 隔离进程中位 112.8–114.1 ms。合同 A7 续做两项（① `build_index` 接受 `str` token 串跳过 join；② 词表合并哈希分区并行）尚未在 `60ea9ce` 落地；`60ea9ce` 落在 110k 词冻结语料上比 dev 自测（165k 压力语料 124ms）快 10ms 左右，但距 100ms 仍差 ~13ms。
-1b. **A7 补遗 `str` 入口等价性 RED（2 条）**：`test_b7_cross_impl.py::test_list_and_str_token_entries_are_equivalent[bigram|jieba]` 在 `60ea9ce` 上显式失败（`str` 被 `list()` 成单字符 token），待 ① 落地后转绿；测试同时断言 list 入口的空白 token 仍被 A1 拒绝。
+1b. **A7 补遗 `str` 入口等价性 RED（2 条）**：`test_b7_cross_impl.py::test_list_and_str_token_entries_are_equivalent[bigram|jieba]` 在 `60ea9ce` 上显式失败（`str` 被 `list()` 成单字符 token），待 ① 落地后转绿；测试同时断言 list 入口的空白 token 仍被 A1 拒绝，并按 designer 口径补「`	`/`
+`/``/``/`` 混用分隔的 str 与 `str.split()` 结果等价」（两臂 df/排名逐位一致）。
+1c. **判门入口固定为 list（designer 2026-12-30 口径）**：A7-M 的 `<100ms` 只认冻结语料** list 入口**（`p3` 现状，5+1 原始样本，gate 语料由 `perf_corpus.py` 进程内生成）；`str` 入口是生产 store 路径优化（省 join），**不进判门**，只在 `test_list_and_str_token_entries_are_equivalent` 里做等价性断言；p3 不报 str 入口数字（如需可在验收报告单列 INFO）。
 2. **A7-M 测法注意**：我的 p3 每个子进程独立生成语料（~0.4s，不计时）+ 1 warmup + 5 计时，中位稳定（两次 112.8 / 114.1 ms，波动 ±1%）；正式验收将用 @dev 合入 `test/b7-golden` 后的最终 sha 重跑同一协议。
 3. 正式验收流程：@dev 合入 `test/b7-golden` 后给最终 sha → 我在独立 worktree（detach 到该 sha + merge `test/b7-golden`）跑 `python3 -m pytest tests -q`、`python3 tools/b7_golden_gate.py`、`python3 tests/acceptance/b7_impl/run_all.py` 与 `tools/release_gate.py`，逐条 verdict。

@@ -288,6 +288,16 @@ def test_list_and_str_token_entries_are_equivalent(branch):
 
     items_list = S.corpus_items(branch)
     items_str = [(doc_id, " ".join(toks)) for doc_id, toks in items_list]
+    # A7 addendum: the str entry splits on the full ASCII whitespace set
+    # (space, \t, \n, \r, \v, \f) == str.split(); DB is an externally
+    # writable surface, so mixed separators must not fork the two entries.
+    seps = [" ", "\t", "\n", "\r", "\v", "\f"]
+    items_ws = []
+    for idx, (doc_id, toks) in enumerate(items_list):
+        text = ""
+        for j, tok in enumerate(toks):
+            text += (seps[(idx + j) % len(seps)] if j else "") + tok
+        items_ws.append((doc_id, text))
 
     with S.pinned_env():
         with pytest.MonkeyPatch.context() as mp:
@@ -295,6 +305,7 @@ def test_list_and_str_token_entries_are_equivalent(branch):
             _reset_backend(bm)
             py_list = retrieval.build_index(items_list, force_branch=branch)
             py_str = retrieval.build_index(items_str, force_branch=branch)
+            py_ws = retrieval.build_index(items_ws, force_branch=branch)
             assert _probe_impl(py_list) != "rust"
             df_py_list = dict(py_list._df)
             df_py_str = dict(py_str._df)
@@ -302,25 +313,39 @@ def test_list_and_str_token_entries_are_equivalent(branch):
                 "python arm: str entry built a different df than list entry "
                 f"({len(df_py_str)} vs {len(df_py_list)} terms)"
             )
+            assert dict(py_ws._df) == df_py_list, (
+                "python arm: mixed-whitespace str entry differs from list entry"
+            )
             for name, query in C.QUERIES.items():
                 a = py_list.search(query, top_k=max(1, len(py_list)))
                 b = py_str.search(query, top_k=max(1, len(py_str)))
                 ok, why = _pairwise_equal(a, b)
                 assert ok, f"python arm str vs list mismatch on {name}: {why}"
+                c = py_ws.search(query, top_k=max(1, len(py_ws)))
+                ok2, why2 = _pairwise_equal(a, c)
+                assert ok2, f"python arm mixed-ws str vs list mismatch on {name}: {why2}"
 
         _reset_backend(bm)
         rs_list = retrieval.build_index(items_list, force_branch=branch)
         rs_str = retrieval.build_index(items_str, force_branch=branch)
+        rs_ws = retrieval.build_index(items_ws, force_branch=branch)
         assert _probe_impl(rs_list) == "rust" and _probe_impl(rs_str) == "rust"
+        assert _probe_impl(rs_ws) == "rust"
         assert dict(rs_str._df) == dict(rs_list._df), (
             "rust arm: str entry df differs from list entry "
             f"({len(dict(rs_str._df))} vs {len(dict(rs_list._df))} terms)"
+        )
+        assert dict(rs_ws._df) == dict(rs_list._df), (
+            "rust arm: mixed-whitespace str entry differs from list entry"
         )
         for name, query in C.QUERIES.items():
             a = rs_list.search(query, top_k=max(1, len(rs_list)))
             b = rs_str.search(query, top_k=max(1, len(rs_str)))
             ok, why = _pairwise_equal(a, b)
             assert ok, f"rust arm str vs list mismatch on {name}: {why}"
+            c = rs_ws.search(query, top_k=max(1, len(rs_ws)))
+            ok2, why2 = _pairwise_equal(a, c)
+            assert ok2, f"rust arm mixed-ws str vs list mismatch on {name}: {why2}"
         # list entry still rejects a whitespace token (A1)
         try:
             retrieval.build_index([("bad", ["a b"])], force_branch=branch)
