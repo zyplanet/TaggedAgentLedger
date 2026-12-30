@@ -699,11 +699,13 @@ def test_meta_rows_exclude_tokens_and_plan_uses_sql_only(store, db_path, monkeyp
     assert calls["n"] == 0  # SQL-only probe
     assert store.prepare() is True
     assert calls["n"] == 0  # prepare did not meta-scan either
-    # batch3b: the write already published a new immutable state on the
-    # shared registry entry; this store adopts it without a meta scan
+    # batch6 issue#1 claim 4: the adopt branch now requires dv == _dv_seen.
+    # `other.add` committed on another connection, so this store re-syncs from
+    # SQLite (one meta scan) instead of adopting blind; it then points at the
+    # state `other` already published (no second publish).
     res = store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
     assert res.deadline_hit is False and res.evidence
-    assert calls["n"] == 0
+    assert calls["n"] == 1
 
 
 def test_plan_sync_reports_full_on_delete_without_meta_scan(store, monkeypatch):

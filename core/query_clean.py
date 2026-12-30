@@ -28,11 +28,21 @@ length-neutral step that settles after one pass — so ``len(text)`` decreases
 monotonically after that and the loop is bounded by the input length. ``flags``
 accumulate across passes and describe what happened relative to the raw input;
 a second ``clean`` of the result is always a no-op with empty flags.
+
+Short-circuit matching (issue #1 claim 1, frozen): ``match_template_prefix`` is
+a byte-exact, index-0 ``str.startswith`` check against the known template /
+notification prefix families (plus operator-supplied prefixes from
+``LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES``, parsed by
+``parse_template_prefixes``). It must run BEFORE ``clean_prefetch_query``:
+cleaning rewrites the head (last-user block, whitespace tidy), so a matcher
+placed after it would never see the raw prefix. No stripping, no casefolding,
+no regex, no generic ``[xxx:`` rule — anything unrecognised keeps searching.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 MAX_PREFETCH_QUERY_CHARS = 800
@@ -224,6 +234,95 @@ def _clean_once(text: str, flags: set[str]) -> str:
     return text
 
 
+ENV_TEMPLATE_SHORTCIRCUIT_PREFIXES = "LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES"
+# Frozen literal whitelist (order is the match order): (literal, family)
+TEMPLATE_PREFIX_FAMILIES = (
+    ("[discussion:", "discussion"),
+    ("[internal notification", "internal_notification"),
+    ("[important:", "important"),
+    ("[async delegation batch complete", "async_delegation_batch"),
+    ("@url:", "url"),
+)
+# "[important:" is a compound family: only the machine notification head counts
+# (trailing space = word boundary). "[important: 用户正文]" and
+# "[member-quoted important: ...]" both keep searching.
+IMPORTANT_MACHINE_HEADS = ("background process ",)
+MAX_TEMPLATE_PREFIX_ENTRIES = 16
+MIN_TEMPLATE_PREFIX_LEN = 4
+MAX_TEMPLATE_PREFIX_LEN = 64
+_TPL_SPLIT = re.compile(r"[\n;]")
+
+
+def match_template_prefix(raw: str | None, extra: Sequence[str] = ()) -> str | None:
+    """Byte-exact index-0 template/notification prefix match (issue #1).
+
+    ``extra`` entries (operator env prefixes, literal startswith only) are
+    tried first in input order, then the built-in families in tuple order.
+    Returns the matched literal itself (built-in literal or env entry) or None.
+    No strip / casefold / norm / regex; empty or None input -> None.
+    """
+    if not raw:
+        return None
+    for entry in extra or ():
+        if entry and raw.startswith(entry):
+            return entry
+    for literal, family in TEMPLATE_PREFIX_FAMILIES:
+        if not raw.startswith(literal):
+            continue
+        if family == "important":
+            rest = raw[len(literal):]
+            head = rest[1:] if rest.startswith(" ") else rest
+            if any(head.startswith(h) for h in IMPORTANT_MACHINE_HEADS):
+                return literal
+            continue
+        return literal
+    return None
+
+
+def parse_template_prefixes(raw: str | None) -> tuple[tuple[str, ...], str | None]:
+    """Parse ``LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES`` (pure; no env read).
+
+    Separators: newline or ``;`` (a comma is NOT a separator — entries may
+    contain commas). Each entry: 4..64 chars, no control characters, not made
+    only of ``[``/whitespace; duplicates keep the first; at most 16 entries
+    (extra entries dropped with a warning). Invalid entries are skipped with
+    the frozen warning text. Returns ``(entries, first_warning_or_None)``.
+    """
+    if raw is None or not str(raw).strip():
+        return (), None
+    entries: list[str] = []
+    seen: set[str] = set()
+    warning: str | None = None
+    for part in _TPL_SPLIT.split(str(raw)):
+        entry = part.strip()
+        if not entry:
+            continue
+        bad = (
+            len(entry) < MIN_TEMPLATE_PREFIX_LEN
+            or len(entry) > MAX_TEMPLATE_PREFIX_LEN
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in entry)
+            or all(ch == "[" or ch.isspace() for ch in entry)
+        )
+        if bad:
+            if warning is None:
+                warning = (
+                    f"invalid {ENV_TEMPLATE_SHORTCIRCUIT_PREFIXES} entry {entry!r}; ignored"
+                )
+            continue
+        if entry in seen:
+            continue
+        if len(entries) >= MAX_TEMPLATE_PREFIX_ENTRIES:
+            if warning is None:
+                warning = (
+                    f"{ENV_TEMPLATE_SHORTCIRCUIT_PREFIXES} keeps only the first "
+                    f"{MAX_TEMPLATE_PREFIX_ENTRIES} entries; extra entries ignored"
+                )
+            continue
+        seen.add(entry)
+        entries.append(entry)
+    return tuple(entries), warning
+
+
 def clean_prefetch_query(raw: str | None) -> CleanedQuery:
     """Clean one raw prefetch query (deterministic, idempotent).
 
@@ -256,17 +355,23 @@ def clean_prefetch_query(raw: str | None) -> CleanedQuery:
 
 __all__ = [
     "CleanedQuery",
+    "ENV_TEMPLATE_SHORTCIRCUIT_PREFIXES",
     "FLAG_CODE_BLOCK",
     "FLAG_LAST_USER",
     "FLAG_RAW_TRUNCATED",
     "FLAG_TRUNCATED",
     "HEAD_CHARS",
+    "IMPORTANT_MACHINE_HEADS",
     "MAX_PREFETCH_QUERY_CHARS",
     "MAX_RAW_QUERY_CHARS",
+    "MAX_TEMPLATE_PREFIX_ENTRIES",
     "MAX_TOOL_QUERY_CHARS",
     "QUERY_USED_FLAG_ORDER",
     "TAIL_CHARS",
+    "TEMPLATE_PREFIX_FAMILIES",
     "WORD_BACKOFF_CHARS",
     "clean_prefetch_query",
+    "match_template_prefix",
+    "parse_template_prefixes",
     "truncate_text",
 ]

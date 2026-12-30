@@ -571,6 +571,10 @@ def test_health_exact_quantiles_on_raw_window(tmp_path, capsys):
         srs = [1.0, 2.0, 3.0, 4.0, 5.0]
         for i, (d, s) in enumerate(zip(durs, srs)):
             obs.insert_event(_event(NOW + timedelta(seconds=i), query=f"q{i}", dur=d, search=s))
+        # issue #1 later adds "not e.matched_prefix" to the exact population;
+        # this fixture has no short-circuit rows (matched_prefix == ""), so the
+        # exact_n and exact values below stay bit-identical after that change.
+        assert all(e.matched_prefix == "" for e in obs.raw_events_between(DAY, DAY))
         h = report.health(obs, "24h", now=NOW)
         assert h["quantile_method"] == "linear(k=q*(n-1))"
         lat = h["latency_ms"]

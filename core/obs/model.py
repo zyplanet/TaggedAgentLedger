@@ -190,6 +190,10 @@ class RecallEvent:
     # Read-only: recall_event.id when the row was loaded from the sidecar
     # (None for events built in memory) — used by join-claims samples.
     event_id: int | None = None
+    # Additive column (issue #1 claim 1): the matched template/notification
+    # prefix literal for a short-circuited query; "" = normal search / old row.
+    # Short-circuit identity is ``matched_prefix != ""`` (outcome stays "empty").
+    matched_prefix: str = ""
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -230,6 +234,7 @@ class RecallEvent:
                 if self.phase
                 else ""
             ),
+            str(self.matched_prefix or "")[:64],
         )
 
 
@@ -240,7 +245,7 @@ ROW_COLUMNS = (
     "search_ms", "search_source", "tiers_json", "items_json",
     "corpus_missing_json", "missed_json", "cold_start", "origin",
     "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
-    "build_ms", "warm_ready", "phase_json",
+    "build_ms", "warm_ready", "phase_json", "matched_prefix",
 )
 
 
@@ -317,6 +322,7 @@ def row_to_event(row: Any) -> RecallEvent:
             if _safe_get(get, "id", None) is not None
             else None
         ),
+        matched_prefix=str(_safe_get(get, "matched_prefix", "") or "")[:64],
     )
 
 
@@ -503,6 +509,7 @@ def build_event(
     build_ms: float = 0.0,
     phase: Mapping[str, Any] | None = None,
     warm_ready: bool = True,
+    matched_prefix: str = "",
 ) -> RecallEvent:
     _assert_warm_invariant(bool(deadline_hit), bool(warm_ready))
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
@@ -560,6 +567,52 @@ def build_event(
     ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + (
         f"{now.microsecond // 1000:03d}Z"
     )
+    sc_prefix = str(matched_prefix or "")[:64]
+    if sc_prefix:
+        # Template short-circuit event (issue #1 §3.4, frozen shape): no search
+        # ran. Identity is ``matched_prefix != ""``; ``outcome`` stays the
+        # literal "empty" (the CHECK constraint is frozen). No tokenizer call
+        # (query_terms = 0), no phase, no tiers/items; duration_ms is the
+        # measured elapsed time, search_ms/build_ms are 0.
+        count = 0
+        candidates = 0
+        skipped_ledger = 0
+        coverage_min = None
+        coverage_max = None
+        outcome = "empty"
+        err = ""
+        tiers_payload: list[dict[str, Any]] = []
+        items_payload: list[dict[str, Any]] = []
+        corpus_missing = []
+        missed = []
+        query_terms_value = 0
+        search_ms_value = 0.0
+        source = "search"
+        cold_flag = 0
+        query_used_trim = ""
+        query_used_len = 0
+        query_used_flags = ""
+        deadline_flag = 0
+        warm_ready_flag = 1
+        build_ms_value = 0.0
+        phase_value: dict[str, Any] = {}
+    else:
+        tiers_payload = cap_tiers_json([tier_projection(t) for t in tier_traces])
+        items_payload = [item_projection(ev) for ev in injected[:MAX_ITEMS]]
+        query_terms_value = _query_terms(raw_query)
+        coverage_min = min(covs) if covs else None
+        coverage_max = max(covs) if covs else None
+        search_ms_value = round(float(timings.get("search_ms") or 0.0), 3)
+        cold_flag = 1 if cold_start else 0
+        query_used_trim = norm_query(raw_query if used_query is None else used_query)[
+            :MAX_QUERY_TRIM
+        ]
+        query_used_len = len(raw_query if used_query is None else used_query)
+        query_used_flags = ",".join(str(f) for f in (used_flags or ()) if str(f))
+        deadline_flag = 1 if deadline_hit else 0
+        warm_ready_flag = 1 if warm_ready else 0
+        build_ms_value = round(float(build_ms or 0.0), 3)
+        phase_value = phase_projection(phase if phase is not None else getattr(result, "phase", None))
     return RecallEvent(
         ts=ts,
         day=local.strftime("%Y-%m-%d"),
@@ -569,35 +622,34 @@ def build_event(
         query_hash=query_hash(normalized),
         query_trim=normalized[:MAX_QUERY_TRIM],
         query_len=len(raw_query),
-        query_terms=_query_terms(raw_query),
+        query_terms=query_terms_value,
         # query_trim collapses whitespace (frozen §3.1), so line structure for
         # Q3's template dimension must be captured here (errata E15).
         query_lines=max(1, len([ln for ln in raw_query.splitlines() if ln.strip()])),
         count=count,
         candidates=candidates,
         skipped_ledger=skipped_ledger,
-        coverage_min=min(covs) if covs else None,
-        coverage_max=max(covs) if covs else None,
+        coverage_min=coverage_min,
+        coverage_max=coverage_max,
         outcome=outcome,
         error=err,
         duration_ms=round(float(timings.get("duration_ms") or 0.0), 3),
-        search_ms=round(float(timings.get("search_ms") or 0.0), 3),
+        search_ms=search_ms_value,
         search_source=source,
-        tiers=cap_tiers_json([tier_projection(t) for t in tier_traces]),
-        items=[item_projection(ev) for ev in injected[:MAX_ITEMS]],
+        tiers=tiers_payload,
+        items=items_payload,
         corpus_missing=corpus_missing,
         missed=missed,
-        cold_start=1 if cold_start else 0,
+        cold_start=cold_flag,
         origin=origin,
-        query_used_trim=norm_query(raw_query if used_query is None else used_query)[
-            :MAX_QUERY_TRIM
-        ],
-        query_used_len=len(raw_query if used_query is None else used_query),
-        query_used_flags=",".join(str(f) for f in (used_flags or ()) if str(f)),
-        deadline_hit=1 if deadline_hit else 0,
-        warm_ready=1 if warm_ready else 0,
-        build_ms=round(float(build_ms or 0.0), 3),
-        phase=phase_projection(phase if phase is not None else getattr(result, "phase", None)),
+        query_used_trim=query_used_trim,
+        query_used_len=query_used_len,
+        query_used_flags=query_used_flags,
+        deadline_hit=deadline_flag,
+        warm_ready=warm_ready_flag,
+        build_ms=build_ms_value,
+        phase=phase_value,
+        matched_prefix=sc_prefix,
     )
 
 

@@ -79,15 +79,27 @@ class RollupDay:
         empty_n = sum(1 for e in evs if e.outcome == "empty")
         error_n = sum(1 for e in evs if e.outcome == "error")
         delivery = delivery_buckets(evs)
+        # issue #1 §3.5: template short-circuit rows count in events / literal
+        # outcome / delivery buckets and their own two counters, and NEVER in
+        # any search-quality or latency statistic below.
+        shortcircuit_n = sum(1 for e in evs if e.matched_prefix)
+        sc_counter: Counter[str] = Counter(
+            e.matched_prefix for e in evs if e.matched_prefix
+        )
+        top_sc = dict(sorted(sc_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:16])
+        sc_other = sum(v for k, v in sc_counter.items() if k not in top_sc)
+        if sc_other:
+            top_sc["_other"] = sc_other
+        qevs = [e for e in evs if not e.matched_prefix]
         # E6 + E2: a zero hit is a completed search with nothing to inject; an
         # errored call never ran the pipeline and is counted in error_n only.
         zero_hit_n = sum(
-            1 for e in evs if e.outcome != "error" and e.count == 0 and e.candidates == 0
+            1 for e in qevs if e.outcome != "error" and e.count == 0 and e.candidates == 0
         )
         dedup_empty_n = sum(
-            1 for e in evs if e.outcome != "error" and e.count == 0 and e.candidates > 0
+            1 for e in qevs if e.outcome != "error" and e.count == 0 and e.candidates > 0
         )
-        hit_n = sum(1 for e in evs if e.count > 0)
+        hit_n = sum(1 for e in qevs if e.count > 0)
         # "检索侧注入条目数" (selected items, = sum of items_json rows); NOT the
         # delivery column injected (recall_event.injected). Frozen semantics.
         injected_n = sum(int(e.count) for e in evs)
@@ -114,7 +126,7 @@ class RollupDay:
         missing_occ_n = 0
         template_missing_n = 0
 
-        for e in evs:
+        for e in qevs:
             if e.search_source == "cache":
                 cache_n += 1
             else:
@@ -243,6 +255,8 @@ class RollupDay:
             "cold_n": cold_n,
             "cold_max_ms": round(cold_max_ms, 3),
             "delivery_json": delivery,
+            "shortcircuit_n": shortcircuit_n,
+            "shortcircuit_prefix": top_sc,
             "rollup_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "memory_day": memory_day,
         }
