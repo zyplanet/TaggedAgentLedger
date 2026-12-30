@@ -71,6 +71,11 @@
   `add_document(id, blob) -> bool`、`set_document(id, blob) -> bool`、`doc_ids()/lens_list()/total_len()/df_items()/doc_len()/doc_term_counts()`、`__len__`。
 - token 传输 `"\n".join(tokens).encode("utf-8")`；**`_backend.token_blob` 必须校验 token 不含任何空白**（含 `\n`、空格、tab），
   命中即 `raise ValueError`（走 A4 的 build 失败 → `fallback-error`）。理由：kernel 把 `\n` 当分隔符、空格不是，含空白 token 会让两实现静默分叉。
+- **该 `ValueError` 只在 `core/_backend.py` 边界内被 `build_kernel` 捕获**（2026-12-30 裁定）：`build_index`/`search_traced`/store **不得**把异常抛给调用方——
+  表现为连续错误 +1、error latch、退回 Python 索引、事件 `impl='fallback-error'`（以 `p2 FB-BUILD-1/2` 为准）。
+  对应测试拆两层（`tests/golden` 那条 `assert raised` 断言按此改）：① `_backend.token_blob(["a b"])` 直接单测抛 `ValueError`；
+  ② `build_index([("bad", ["a b"])])` **不抛**、与纯 Python 参考逐位一致、后端 `consecutive_errors` +1 且 latch 置位、store 层事件记 `fallback-error`。
+  `str` 入口语义见 A7（按 ASCII 空白全集切分，不存在"含空白 token"）。
 
 ### A2 `_expand` 语义、tie-break、多未知词（回答 verifier §6.4）
 
@@ -356,6 +361,10 @@
   `batch7: issue#1 主张二 jieba（显式分支 + 可中止切换 + tokenizer_branch + vendor + 成本模型分档）`；
   文档：`README.md`、`README.zh-CN.md`（`LEDGER_TOKENIZER_BRANCH` 语义 + fallback+jieba 告警）、
   `NOTES.md`（A3 纠正、默认分支、切换任务、`tokenizer_branch` 列、成本两档与标定、jieba 版本/sha256/体积/import 耗时、min_coverage 顺序、切换轮降级）、`NOTICE`。
+- **A7-① 残余（2026-12-30 裁定：延后进 T7-ISSUE1，不阻断 #3 关闭）**：`store` 建索引调用点直传 `memories.tokens` 原串——Rust 侧 str 入口、ASCII 空白全集切分与双入口等价性已在 `4199124` 就绪，
+  但 `state.tokens` 仍是 list、被 ~20 处当 list 消费（含 `tokens_map[i] != self._tokens.get(i)` 比较），改值类型不宜在验收冻结中的 `feat/b7-rust-kernel` 里做；
+  T7-ISSUE1 本来就要改同一模块的 retokenize/prewarm，顺手落地：断言 `_prewarm_once`/`_full_rebuild`/`_build_scope_index` 对 `token_branch == self._branch` 的行把 DB 原串直接交 `build_index`（无 join/split 往返），
+  list/str 混入均可用；报告记录 prewarm 建索引段前后实测数字。
 - 测试解释器：全量 `pytest tests -q` 用系统 `python3`（3.14.9，带 pytest、jieba 0.42.1）；生产同构探针/基准用 Hermes 网关 venv python（无 pytest、无 jieba）。
   「默认分支 = bigram」的断言必须在两种解释器下都成立（系统 python 有 jieba 也不自动切）；jieba 分支断言只在系统 python3 跑且先断言 `tokenizer_available()`。
 - 已知 flake：`tests/test_service_skeleton.py::test_auth_unknown_method_bad_request_and_body_limit` 在 Windows loopback 偶发 `WinError 10053`；
@@ -394,3 +403,8 @@
   续做项冻结为两项都要做：① `build_index` items 允许 `(doc_id, tokens: str | Sequence[str])`，传 `str` 跳过 join（生产 store 直传持久化 `tokens` 串；
   A1 空白校验保留），② 词表合并哈希分区并行；两项后仍 ≥100ms 才回到 designer 裁定。
   A8 **sha256 唯一权威改为 `vendor/ledger_core_rs/SHA256SUMS`**（合同不再 pin 摘要数值；`a1dfcb9c…` 作废，现值 `518144 bytes / b88ee597…`）。
+- 2026-12-30 @designer 裁定（T7-RUST `4199124` 收口时）：
+  A1 与 A4 的表面冲突以 **A4 为准**——`token_blob` 的 `ValueError` 只在 `core/_backend.py` 边界内被 `build_kernel` 捕获（计连续错误 + latch + 退回 Python 索引 + 事件 `fallback-error`），
+  `build_index` 不向调用方抛异常；`tests/golden` 的 `assert raised` 断言拆成两层（`token_blob` 单测抛错 + `build_index` 不抛且等价）。
+  A7-① 残余（store 调用点直传 `memories.tokens` 原串）延后进 T7-ISSUE1，不阻断 #3 关闭（理由：`state.tokens` 值类型被 ~20 处消费）。
+  T7-RUST 冻结语料 A7-M 判门通过：list 入口中位 **87.07ms < 100ms**（`4199124`，制品 541696 bytes / `5f433ee5…`，以 `SHA256SUMS` 为准）。
