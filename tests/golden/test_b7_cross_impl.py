@@ -274,7 +274,7 @@ def test_multi_unknown_expand_first_appearance_order_and_parity():
 
 
 @pytest.mark.parametrize("branch", ["bigram", "jieba"])
-def test_list_and_str_token_entries_are_equivalent(branch):
+def test_list_and_str_token_entries_are_equivalent(branch, tmp_path):
     """Contract §A7 addendum: build_index accepts (doc_id, tokens: str|Sequence).
 
     ``str`` = the persisted ``memories.tokens`` string (split on ASCII
@@ -346,13 +346,67 @@ def test_list_and_str_token_entries_are_equivalent(branch):
             c = rs_ws.search(query, top_k=max(1, len(rs_ws)))
             ok2, why2 = _pairwise_equal(a, c)
             assert ok2, f"rust arm mixed-ws str vs list mismatch on {name}: {why2}"
-        # list entry still rejects a whitespace token (A1)
-        try:
-            retrieval.build_index([("bad", ["a b"])], force_branch=branch)
-            raised = False
-        except ValueError:
-            raised = True
-        assert raised, "list entry with a whitespace token must raise (A1)"
+        # Whitespace token contract (designer ruling dev@29f7992, A1/A4 split):
+        #   (1) _backend.token_blob itself raises ValueError for a whitespace token;
+        #   (2) build_index never raises to callers: build_kernel catches it inside
+        #       the single core/_backend.py boundary -> consecutive_errors +1,
+        #       fallback-error latch, Python index returned (df/ranking equal to
+        #       the pure Python reference), and events record fallback-error.
+        _reset_backend(bm)
+        for bad_tok in ("a b", "a\tb", "a\nb"):
+            with pytest.raises(ValueError):
+                bm.token_blob(["ok", bad_tok])
+        backend = bm.backend()
+        assert backend.probe() is True, "probe failed before the whitespace-token build check"
+        bad_items = [("ok1", ["alpha", "bravo"]), ("bad", ["a b"])]
+        idx_bad = retrieval.build_index(bad_items, force_branch=branch)  # must NOT raise
+        hits_bad, impl_bad = retrieval.search_traced(idx_bad, "alpha bravo", top_k=5)
+        assert impl_bad == "fallback-error", (
+            f"build fallback impl={impl_bad!r}, expected 'fallback-error'"
+        )
+        assert int(getattr(backend, "consecutive_errors", 0)) == 1, (
+            f"consecutive_errors={getattr(backend, 'consecutive_errors', None)} (expected 1)"
+        )
+        assert backend.impl_value() == "fallback-error", (
+            f"impl_value()={backend.impl_value()!r} after the build failure (latch must be set)"
+        )
+        # df / ranking parity with a pure vendored-BM25 reference
+        from brain4agent import tokenize as b4a_tok
+
+        index_fn, query_fn = retrieval.tokenizers(branch)
+        ref = b4a_tok.BM25(
+            k1=retrieval.BM25_K1, b=retrieval.BM25_B, index_fn=index_fn, query_fn=query_fn,
+            fuzzy=True, normalize=b4a_tok.stem_term,
+            phrase_bonus=retrieval.PHRASE_BONUS, proximity_bonus=retrieval.PROXIMITY_BONUS,
+            proximity_window=retrieval.PROXIMITY_WINDOW,
+            proximity_min_terms=retrieval.PROXIMITY_MIN_TERMS,
+            proximity_min_doc_tokens=retrieval.PROXIMITY_MIN_DOC_TOKENS,
+        )
+        ref.index_tokens([(d, list(t)) for d, t in bad_items])
+        assert dict(idx_bad._df) == dict(ref._df), "fallback index df differs from reference"
+        ref_hits = ref.search("alpha bravo", top_k=5)
+        ok_bad, why_bad = _pairwise_equal(hits_bad, ref_hits)
+        assert ok_bad, f"fallback ranking differs from reference: {why_bad}"
+        # event column carries the fallback reason
+        from datetime import datetime, timezone
+
+        from core.models import TieredResult
+        from core.obs import model as obs_model
+        from core.obs.store import ObsStore
+
+        ev = obs_model.build_event(
+            datetime.now(timezone.utc), "b7s", "alpha bravo", [], TieredResult(query="alpha bravo", impl=impl_bad),
+            {"duration_ms": 1.0, "search_ms": 1.0, "source": "search"}, "",
+        )
+        ost = ObsStore(tmp_path / "bad_tok_obs.db")
+        assert ost.check() == ""
+        ost.insert_event(ev)
+        rows = ost.all_events()
+        ost.close()
+        assert rows and rows[0].impl == "fallback-error", (
+            f"obs event impl={rows[0].impl if rows else None!r}, expected 'fallback-error'"
+        )
+        _reset_backend(bm)
 
 
 @pytest.fixture(scope="module")
