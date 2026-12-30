@@ -179,6 +179,9 @@ def _new_agg() -> dict[str, Any]:
         # are excluded from every quality/latency counter below.
         "shortcircuit_n": 0,
         "shortcircuit_prefix": Counter(),
+        # issue #3: scoring implementation distribution (raw event value ->
+        # count; '' = short-circuit / unset).
+        "impl": Counter(),
     }
 
 
@@ -267,6 +270,7 @@ def _add_daily(agg: dict[str, Any], row: dict[str, Any]) -> None:
 
 def _add_event(agg: dict[str, Any], e: model.RecallEvent, seen: set[tuple[str, str]]) -> None:
     agg["events"] += 1
+    agg["impl"][str(getattr(e, "impl", "") or "")] += 1
     if e.outcome == "ok":
         agg["ok_n"] += 1
     elif e.outcome == "empty":
@@ -1052,6 +1056,14 @@ def health(
         "prefixes": sc_top,
     }
     empty_n_effective = int(m["empty_n"]) - sc_n
+    # -- issue #3: scoring implementation distribution (raw events) ------------
+    impl_counter = data["agg"]["impl"]
+    impl_block: dict[str, int] = {
+        ("unset" if v == "" else v): int(impl_counter.get(v, 0)) for v in model.IMPLS
+    }
+    for k, v in impl_counter.items():
+        if k not in model.IMPLS:
+            impl_block[str(k) or "unset"] = int(v)
     # -- issue #2: delivery block (three states, never NULL-as-0) ------------
     dl = data["agg"]["delivery"]
     recorded_n = int(dl["recorded"])
@@ -1116,6 +1128,7 @@ def health(
         "empty_n": m["empty_n"],
         "empty_n_effective": empty_n_effective,
         "shortcircuit": shortcircuit,
+        "impl": impl_block,
         "error_n": m["error_n"],
         "error_rate": m["error_rate"],
         "hit_rate": m["hit_rate"],
@@ -1649,6 +1662,9 @@ def render_health(d: dict[str, Any]) -> str:
         "(excluded from latency hists / R7)",
         f"search_source   : cache={d['search_source']['cache']} / search={d['search_source']['search']} "
         f"(cache_share={d['search_source']['cache_share']:.2f})",
+        "impl            : "
+        + " ".join(f"{k}={v}" for k, v in (d.get("impl") or {}).items())
+        + "  (raw events; rust = every scored part ran in Rust; fallback-* excluded from rust targets)",
         f"coverage        : p50_est={_fmt(d['coverage']['p50_est'])}  low(<0.4)={d['coverage']['low_rate']:.2f}",
         f"injected        : {d['injected']['rows']} rows / {d['injected']['events']} events (avg {d['injected']['avg']:.1f})",
         f"delivery        : delivered={d['delivery']['delivered_n']} recorded={d['delivery']['recorded_n']} "

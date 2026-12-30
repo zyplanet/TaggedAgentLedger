@@ -19,3 +19,26 @@ grepGraph is an independent project and no grepGraph code is vendored here. The
 single optional hygiene item (log-damped coverage boost in
 `core/_score_hygiene.py`) is an original re-implementation and ships disabled by
 default.
+
+## Rust scoring kernel (`native/ledger-core-rs/`, `vendor/ledger_core_rs/`)
+
+`native/ledger-core-rs` is this project's own code (Apache-2.0, same as the
+rest of the repository): a port of the scoring half of
+`vendor/brain4agent/tokenize.py` (Apache-2.0, see above) into Rust, plus the
+pyo3 binding. The compiled extension `vendor/ledger_core_rs/ledger_core_rs.abi3.pyd`
+(or `.so`) is built from that source by `tools/build_rust.py` and is the only
+compiled artifact shipped.
+
+Build-time crate dependencies (locked in `native/ledger-core-rs/Cargo.lock`;
+build-time only — 构建期依赖，不随包分发 — none is vendored into this repository
+and none is needed at runtime):
+
+- `pyo3` 0.27.2 (+ `pyo3-ffi`, `pyo3-macros`, `pyo3-macros-backend`,
+  `pyo3-build-config`) — MIT OR Apache-2.0
+- `libc`, `memoffset`, `once_cell`, `portable-atomic`, `heck`, `indoc`,
+  `unindent`, `proc-macro2`, `quote`, `syn`, `rustversion`, `target-lexicon`,
+  `unicode-ident`, `autocfg` — MIT OR Apache-2.0 / Apache-2.0 OR MIT
+
+The kernel contains no other third-party code; its BM25 semantics, `stem_term`
+rules, `_within_one_edit`, `_phrasable` and `window_proximity` follow the
+vendored Brain4Agent module named above.

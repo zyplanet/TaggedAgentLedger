@@ -125,6 +125,10 @@ def test_loader_discovers_and_runs_provider_in_isolated_home(tmp_path):
     assert (target / "core" / "store.py").is_file()
     assert (target / "adapter" / "provider.py").is_file()
     assert (target / "vendor" / "brain4agent" / "tokenize.py").is_file()
+    # contract A8: the shipped Rust kernel artifact (and its checksum) travel
+    # with vendor/** into the staged plugin
+    assert (target / "vendor" / "ledger_core_rs" / "ledger_core_rs.abi3.pyd").is_file()
+    assert (target / "vendor" / "ledger_core_rs" / "SHA256SUMS").is_file()
 
     db = tmp_path / "ledger.db"
     env = {
