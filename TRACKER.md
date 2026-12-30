@@ -30,7 +30,7 @@
 | T7-CONTRACT | @designer | @orchestrator | 无 | batch7 合同 `issues/batch7_issue1.md`（A1–A8 接口补遗、B1–B4 M1b、C1–C6 jieba） | — | `334b5be` 已核单文件 | 已落库 | ✅ |
 | T7-RUST | @dev | @verifier | — | #3 Rust 内核 + A1–A8 | — | `4199124` 已合入 `dev`/`main`；verdict=PASS（含 M1 CRLF minor 与 A7-① store str 残余，均转 T7-ISSUE1） | `docs/b7_rust_acceptance.md` | ✅ |
 | T7-GOLD | @verifier | @orchestrator | — | #4 金标/语义/tie/探针与正式验收 | — | `test/b7-golden@1db036d`（含验收报告与 `efc3997` 断言修正） | `docs/b7_rust_acceptance.md` | ✅ |
-| T7-ISSUE1 | @dev | @verifier | `feat/b7-issue1` 已合探针 `2b2f8fd` | 实现合同 B/C + A7-① + M1 LF + 发布门挂载 | 探针目录与 TRACKER 零直改（已核 `2b2f8fd..1fb01da` 为空） | `86f2f11` + `1fb01da` 已推 origin；自测 pytest 628 passed、release gate PASS、golden gate PASS；p1–p4/p8 全 PASS，剩 p5 参数调用 bug 与 p6 staging 目录未 mkdir（探针缺陷） | 见下：verifier 修 p5/p6 后独立 detach worktree 正式验收 | 🟨 待正式验收 |
+| T7-ISSUE1 | @dev | @verifier | `feat/b7-issue1@1fb01da` 验收 FAIL 1 项（`test/b7-issue1@b416446` 报告 `docs/b7_issue1_verdict.md`） | 修复唯一阻断 RED **C2-7**：`_retokenize_run` 循环顶/行内/块后同时检查 `entry.cancel.is_set()`（或 `close()`/`retokenize_branch` 接线 `job.cancel()`），使 `entry.cancel` 置位后 job 在下一块边界置 `cancelled` 且 `done<total`；`tests/test_b7_tokenizer_branch.py` 补单测。顺手非阻断：D1 README 双语第二张 env 表旧 `interpreter probe` 行、O1 NOTES/报告注明干净树口径（jieba 7.70MB / vendor 8.31MB / staged 9.13MB，区分含 `__pycache__` 数）、O3 `close()` 先 `job.cancel(); job.wait(...)` 再关连接（注意 worker 退出后再关 SQLite 连接避免新竞态）；O2 写 NOTES 说明不改已验收 `global_ready` 逻辑 | 不改 verifier 独占测试目录、`TRACKER.md` | 新 commit + push `feat/b7-issue1` | `pytest tests/test_b7_tokenizer_branch.py -q`；merge 最新 `test/b7-issue1` 后 `run_all.py`（目标 87 PASS/0 FAIL）+ 快速回归 | 🟨 修复回路 R1（仅此 1 项 FAIL，其余 86 探针断言/628 pytest/两 gate 全 PASS） |
 
 ## 3. 阻塞与待用户确认项
 
@@ -39,9 +39,9 @@
 
 ## 4. 下一步
 
-1. 验收方：在 `wt-b7-golden-i1`（`test/b7-issue1`）修 `p5_cost_model.py` `_warm_arm` 少传 `check_prefix` 与 `p6_jieba_vendor.py` staging 目录未 `mkdir` 两处探针缺陷，并全跑复核其余探针无类似自身错误；同时独立审查 dev 对 `tests/test_warm_budget.py`/`test_entry_validation.py`/`test_b7_rust.py` 的断言调整是否未削弱合同本意。提交 push 后通知群里新 head。
-2. 验收方在独立 detach worktree（`1fb01da` + 修正后 `test/b7-issue1` head）做 T7-ISSUE1 正式验收（合同全项 + p5 C4-4/5 跑通 + A7-① + M1 + 发布门 + 全量 + 两 gate + Rust `.pyd` sha 一致性）。不过则列 RED 由开发方在 `feat/b7-issue1` 修复；守住 `1fb01da` 不在验收期私改。
-3. 过验后 @orchestrator 合 `dev`→`main` 推送并部署 live（sha256 核对含 `.pyd`/`SHA256SUMS`/`vendor/jieba`），向用户给出准确 gateway 重启命令执行 ≥3 轮采样，跑 `p7_b4_post_restart_check.py` 与 `impl` 分布核对后关闭 #1/#3/#4。
+1. 开发方在 `wt-b7-issue1`（`feat/b7-issue1`）merge `origin/test/b7-issue1@b416446`（拿 C2-7 探针与 verdict 报告），修 C2-7（及 D1/O1/O3，O2 写 NOTES）+ 补单测后 push 并在群里回新 sha 与 `@verifier`。
+2. 验收方复验 C2-7（`p2` 15/15、`run_all` 87/0）+ 关键回归（`pytest`、release gate / 必要时完整 golden gate），在 `test/b7-issue1` 更新 verdict 报告并 push。
+3. 复验 PASS 后 @orchestrator 将 `feat/b7-issue1` **和最新 `test/b7-issue1`（含探针与验收报告）** 合入 `dev` → `main` 推送，再部署 live（sha256 含 `.pyd`/`SHA256SUMS`/`vendor/jieba`），向用户交 gateway 重启命令执行 ≥3 轮 B4 采样后关闭 #1/#3/#4。
 
 ## 5. 已裁决事项
 
@@ -61,3 +61,4 @@
 - 2026-12-30 @orchestrator：核 `test/b7-golden@c35990c`（混用空白等价 + list-only 判门，仅测试/报告）与 `test/b7-issue1@cfefa0e`（10 文件均在授权目录，B7-M2 探针就绪 ✅）。查 `wt-b7-rust` 仍在 `60ea9ce` 且无未提交改动，立即派 @dev 开工 A7 续做①②；新增 #裁决-6。
 - 2026-12-30 @orchestrator：T7-RUST `4199124` + `test/b7-golden@1db036d` 正式验收 **PASS**（冻结语料 list 中位 86.246ms）。干净合并 `feat/b7-rust-kernel` 与 `test/b7-golden` 入 `dev`，合并树与 verifier 验收树 `f091074` **diff 为空**；推 `dev@d0b7de3`、`main@041eeb6`。建 `wt-b7-issue1`/`feat/b7-issue1` 并派 T7-ISSUE1，新增 #裁决-7。
 - 2026-12-30 @orchestrator：T7-ISSUE1 交付 `86f2f11`/`1fb01da`（已合 `test/b7-issue1@2b2f8fd`，相对探针 commit 对独占测试目录零改动）。开发方自测 pytest 628 passed、两 gate PASS；p5（`_warm_arm` 少参）与 p6（staging 未 mkdir）为探针缺陷，转验收方修正并做独立正式验收。
+- 2026-12-30 @orchestrator：T7-ISSUE1 首轮正式验收（`test/b7-issue1@b416446`）verdict=FAIL，唯一阻断 RED 为 **C2-7**（`entry.cancel` 未使 `RetokenizeJob` 在块边界停止，实测继续跑完 120/120 `state=done`）；其余 86 探针断言、628 pytest、两 gate 全 PASS。派开发方修复回路 R1（并处理 D1/O1/O3，O2 写文档）。
