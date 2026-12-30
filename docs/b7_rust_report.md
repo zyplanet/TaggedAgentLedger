@@ -186,7 +186,7 @@ python3 tools/release_gate.py --json <gate.json>
 | A2 `_expand` 首现序 | Python/Rust 两侧一致；≤1 未知词与 vendor 逐位；多未知词断言「每词选中词相同 + 扩展集相同 + id 顺序相同 + rtol ≤1e-12」 |
 | A5 值域写入侧 | `obs.model.normalize_impl`（+ `normalize_tokenizer_branch`，C3 同形）在 `build_event`、`RecallEvent.to_row`、`ObsStore.insert_event` 三处执行；`RecallEvent(impl='garbage')` 落库读回 `''`，无 DB CHECK |
 | A6 Latin 单源 | `.rs` 中无 fold 表（只有 ASCII `stem_term`） |
-| A8 制品与打包 | `vendor/ledger_core_rs/SHA256SUMS` 由 `tools/build_rust.py` 写出并被测试校验一致；测试用 `git check-ignore` 断言制品未被忽略；`tests/test_plugin_loader.py` 断言 staged 含 `.pyd` 与 `SHA256SUMS`；`NOTICE` 写明「构建期依赖，不随包分发」。本分支重编译后的制品：519168 bytes，sha256 见 `vendor/ledger_core_rs/SHA256SUMS`（合同 A8 里钉的是 `45eda56` 时的 `a1dfcb9c…`，每次重编都会变，**请以 SHA256SUMS 为准**） |
+| A8 制品与打包 | `vendor/ledger_core_rs/SHA256SUMS` 由 `tools/build_rust.py` 写出并被测试校验一致；测试用 `git check-ignore` 断言制品未被忽略；`tests/test_plugin_loader.py` 断言 staged 含 `.pyd` 与 `SHA256SUMS`；`NOTICE` 写明「构建期依赖，不随包分发」。本分支重编译后的制品：518144 bytes，sha256 见 `vendor/ledger_core_rs/SHA256SUMS`（合同 A8 里钉的是 `45eda56` 时的 `a1dfcb9c…`，每次重编都会变，**请以 SHA256SUMS 为准**） |
 
 ### 6.2 A7 复测（隔离进程，bigram，5000 行 / 1.9M tokens）
 
