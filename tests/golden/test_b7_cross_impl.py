@@ -1,0 +1,207 @@
+"""Cross-implementation golden (issue #4 claim 1 + issue #3): Python vs Rust.
+
+RED until ``feat/b7-rust-kernel`` lands the crate artifact
+(``vendor/ledger_core_rs/ledger_core_rs.abi3.pyd``), ``core/_backend.py`` and
+the ``impl`` plumbing.  The tests fail loudly (never skip): a missing kernel
+must not look like a pass.
+
+Interface points used here (to be pinned by the batch7 contract addendum):
+
+* ``core._backend`` module: process-wide probe with ``reset_backend()`` and an
+  ``artifact_candidates()`` seam so one process can build the Python arm and
+  the Rust arm over the same corpus;
+* ``core.retrieval.build_index(items, force_branch=...)`` keeps its signature
+  and returns an index whose ``search(query, top_k)`` matches the vendor BM25
+  surface (frozen §7.2);
+* ``retrieval.search_traced(index, query, top_k=...) -> (hits, impl)`` (or an
+  equivalent probe) names the implementation that scored;
+* ``SearchResult.impl`` / ``TieredResult.impl`` carry the frozen value domain.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+GOLDEN_DIR = Path(__file__).resolve().parent
+ROOT = GOLDEN_DIR.parents[1]
+for _p in (str(GOLDEN_DIR), str(ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import b7_support as S  # noqa: E402
+import corpus as C  # noqa: E402
+from gen_golden import GOLDEN_PATH  # noqa: E402
+
+
+def _backend_mod():
+    try:
+        return importlib.import_module("core._backend")
+    except ModuleNotFoundError:
+        return None
+
+
+def _require_backend():
+    bm = _backend_mod()
+    if bm is None:
+        pytest.fail(
+            "RUST BACKEND NOT DELIVERED (RED): core/_backend.py is missing; "
+            "cross-impl golden cannot run until feat/b7-rust-kernel lands"
+        )
+    return bm
+
+
+def _artifact_present() -> bool:
+    vend = ROOT / "vendor" / "ledger_core_rs"
+    if not vend.is_dir():
+        return False
+    return bool(list(vend.glob("ledger_core_rs*.pyd")) or list(vend.glob("ledger_core_rs*.so")))
+
+
+def _require_rust_artifact():
+    if not _artifact_present():
+        pytest.fail(
+            "RUST KERNEL NOT DELIVERED (RED): vendor/ledger_core_rs/ledger_core_rs*.pyd "
+            "missing; build with tools/build_rust.py (feat/b7-rust-kernel)"
+        )
+
+
+def _reset_backend(bm):
+    fn = getattr(bm, "reset_backend", None)
+    if fn is not None:
+        return fn()
+    return None
+
+
+def _probe_impl(index) -> str:
+    from core import retrieval
+
+    fn = getattr(retrieval, "search_traced", None)
+    if fn is None:
+        return ""
+    _hits, impl = fn(index, "alpha", top_k=1)
+    return str(impl)
+
+
+def _pairwise_equal(a, b) -> tuple[bool, str]:
+    if len(a) != len(b):
+        return False, f"len {len(a)} != {len(b)}"
+    for i, ((ida, sa), (idb, sb)) in enumerate(zip(a, b, strict=True)):
+        if ida != idb or float(sa).hex() != float(sb).hex():
+            return False, f"rank {i}: ({ida},{float(sa).hex()}) != ({idb},{float(sb).hex()})"
+    return True, ""
+
+
+def _require_branch(branch: str):
+    if branch == "jieba":
+        from core import retrieval  # noqa: F401
+
+        from brain4agent import tokenize as b4a_tok
+
+        if b4a_tok.load_jieba() is None:
+            pytest.fail(
+                f"jieba branch requires an interpreter with jieba (system python3); "
+                f"current: {sys.executable}"
+            )
+
+
+def test_rust_kernel_artifact_and_probe_ready():
+    bm = _require_backend()
+    _require_rust_artifact()
+    backend = _reset_backend(bm)
+    if backend is None:
+        backend = bm.backend()
+    assert backend.probe() is True, (
+        f"probe failed: reason={getattr(backend, 'reason', '?')!r} "
+        f"last_error={getattr(backend, 'last_error', '?')!r}"
+    )
+    assert getattr(backend, "reason", "") == ""
+
+
+@pytest.mark.parametrize("branch", ["bigram", "jieba"])
+def test_python_and_rust_golden_bit_exact(branch, golden):
+    bm = _require_backend()
+    _require_rust_artifact()
+    _require_branch(branch)
+
+    with S.pinned_env():
+        # ---- Python arm: artifact probe disabled for this block ------------
+        with pytest.MonkeyPatch.context() as mp:
+            assert hasattr(bm, "artifact_candidates"), (
+                "core._backend has no artifact_candidates() seam; the cross-impl "
+                "test needs a deterministic way to force the Python arm"
+            )
+            mp.setattr(bm, "artifact_candidates", lambda: [])
+            _reset_backend(bm)
+            idx_py = S.build_shipped_index(branch)
+            assert _probe_impl(idx_py) != "rust", "Python arm unexpectedly used Rust"
+            py_hits = {
+                name: idx_py.search(query, top_k=max(1, len(idx_py)))
+                for name, query in C.QUERIES.items()
+            }
+
+        # ---- Rust arm: fresh probe sees the artifact ------------------------
+        _reset_backend(bm)
+        idx_rs = S.build_shipped_index(branch)
+        assert _probe_impl(idx_rs) == "rust", (
+            "core.retrieval.build_index did not select the Rust kernel after a "
+            "successful probe"
+        )
+
+        case_map = golden["branches"][branch]["queries"]
+        checked = 0
+        for name, query in C.QUERIES.items():
+            rs = idx_rs.search(query, top_k=max(1, len(idx_rs)))
+            ok, why = _pairwise_equal(rs, py_hits[name])
+            assert ok, f"{branch}/{name}: python vs rust diverge: {why}"
+            # Rust must also match the frozen golden (same process, same data)
+            case = case_map[name]
+            S.compare_rankings(
+                rs,
+                case["ranking"],
+                boundary_top_k=case["boundary_top_k"],
+                annotation=case["annotation"],
+                label=f"rust/{branch}/{name}",
+                expect_empty=case["expect_empty"],
+            )
+            # top_k truncation is a prefix of the Rust full ranking
+            k = C.BOUNDARY_TOP_K[name]
+            cut = idx_rs.search(query, top_k=k)
+            assert cut == rs[:k], f"rust/{branch}/{name}: top_k={k} is not a ranking prefix"
+            checked += 1
+        assert checked == len(C.QUERIES)
+
+
+def test_store_search_and_tiered_impl_reports_rust(tmp_path):
+    bm = _require_backend()
+    _require_rust_artifact()
+    _reset_backend(bm)
+    from core.store import LedgerStore
+
+    db = tmp_path / "cross_impl.db"
+    store = LedgerStore(db, force_branch="bigram")
+    try:
+        for doc_id_text in (
+            "gateway timeout in the control pipe",
+            "pottery class schedule for beginners",
+            "ledger prefetch 超时 掉线",
+        ):
+            store.add(kind="fact", tags=["project:b7x"], text=doc_id_text)
+        res = store.search("gateway timeout", limit=5)
+        assert res.evidence, "store.search returned nothing"
+        assert res.impl == "rust", f"SearchResult.impl={res.impl!r}, expected 'rust'"
+        tiered = store.tiered_search(
+            "gateway timeout", session_id="b7x", project="b7x", profile="b7x"
+        )
+        assert tiered.impl == "rust", f"TieredResult.impl={tiered.impl!r}, expected 'rust'"
+    finally:
+        store.close()
+
+
+@pytest.fixture(scope="module")
+def golden() -> dict:
+    return json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))

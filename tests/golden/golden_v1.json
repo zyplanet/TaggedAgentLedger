@@ -1,0 +1,1499 @@
+{
+ "branches": {
+  "bigram": {
+   "docs": 21,
+   "queries": {
+    "empty": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "",
+     "ranking": []
+    },
+    "fuzzy_df_competition": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.5c8dbe85a3b05p+1",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "gateway"
+      ],
+      "hits": 4,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "gatewaz",
+     "ranking": [
+      [
+       "fz-2",
+       "0x1.5c8dbe85a3b05p+1"
+      ],
+      [
+       "fz-1",
+       "0x1.5304a1df3bf9bp+1"
+      ],
+      [
+       "mix-1",
+       "0x1.416e51c467daep+1"
+      ],
+      [
+       "fz-big",
+       "0x1.08ebf474b07dfp+0"
+      ]
+     ]
+    },
+    "fuzzy_short_threshold": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "route",
+     "ranking": []
+    },
+    "fuzzy_transposition": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "router"
+      ],
+      "hits": 1,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "routre",
+     "ranking": [
+      [
+       "fz-4",
+       "0x1.1edb022b82d51p+2"
+      ]
+     ]
+    },
+    "latin": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 1,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "cafe naive resume van de",
+     "ranking": [
+      [
+       "lat-1",
+       "0x1.702daabf7d615p+4"
+      ]
+     ]
+    },
+    "mixed": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.04eb3d4e2ea08p+4",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 4,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "ledger prefetch 超时 掉线",
+     "ranking": [
+      [
+       "mix-1",
+       "0x1.04eb3d4e2ea08p+4"
+      ],
+      [
+       "fz-3",
+       "0x1.e4773b4323d12p+1"
+      ],
+      [
+       "zh-2",
+       "0x1.2ddd4a0c1248cp+1"
+      ],
+      [
+       "zh-1",
+       "0x1.1ec9825b6f462p+1"
+      ]
+     ]
+    },
+    "phrase_control": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.da06c9d8fecf6p+2",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 4,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "gateway timeout",
+     "ranking": [
+      [
+       "fz-1",
+       "0x1.da06c9d8fecf6p+2"
+      ],
+      [
+       "mix-1",
+       "0x1.7cf517b6f1e47p+2"
+      ],
+      [
+       "fz-2",
+       "0x1.5c8dbe85a3b05p+1"
+      ],
+      [
+       "fz-big",
+       "0x1.08ebf474b07dfp+0"
+      ]
+     ]
+    },
+    "phrase_exact": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.0ee9c33e45002p+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 2,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "pottery class",
+     "ranking": [
+      [
+       "ph-b",
+       "0x1.0ee9c33e45002p+3"
+      ],
+      [
+       "ph-a",
+       "0x1.c436aa60933aep+2"
+      ]
+     ]
+    },
+    "phrase_typo_neighbor": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.91cd32ba99854p+2",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "gateway"
+      ],
+      "hits": 4,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "gatewaz timeout",
+     "ranking": [
+      [
+       "fz-1",
+       "0x1.91cd32ba99854p+2"
+      ],
+      [
+       "mix-1",
+       "0x1.7cf517b6f1e47p+2"
+      ],
+      [
+       "fz-2",
+       "0x1.5c8dbe85a3b05p+1"
+      ],
+      [
+       "fz-big",
+       "0x1.08ebf474b07dfp+0"
+      ]
+     ]
+    },
+    "prox_exact": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.c5472fefb091ap+2",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 5
+     },
+     "boundary_top_k": 5,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 6,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta echo",
+     "ranking": [
+      [
+       "pr-tight",
+       "0x1.1a6bc48022391p+4"
+      ],
+      [
+       "pr-120",
+       "0x1.1a6bc48022391p+4"
+      ],
+      [
+       "fz-big",
+       "0x1.7a640c9111aafp+3"
+      ],
+      [
+       "pr-near",
+       "0x1.1f87a6651b570p+3"
+      ],
+      [
+       "pr-119",
+       "0x1.c5472fefb091ap+2"
+      ],
+      [
+       "pr-far",
+       "0x1.f8645160ad606p+1"
+      ]
+     ]
+    },
+    "prox_five_control": {
+     "annotation": "explicit boundary tie (bigram/prox_five_control): ids ['pr-120'] ranked after top_k=2 share boundary score 0x1.7a640c9111aafp+3 with the last kept position; cross-cut order is not compared (issue #4 claim 3)",
+     "boundary": {
+      "boundary_score_hex": "0x1.7a640c9111aafp+3",
+      "cut_reached": true,
+      "tied_outside": [
+       "pr-120"
+      ],
+      "top_k": 2
+     },
+     "boundary_top_k": 2,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 9,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta gateway",
+     "ranking": [
+      [
+       "fz-big",
+       "0x1.221031eafe37ap+4"
+      ],
+      [
+       "pr-tight",
+       "0x1.7a640c9111aafp+3"
+      ],
+      [
+       "pr-120",
+       "0x1.7a640c9111aafp+3"
+      ],
+      [
+       "pr-near",
+       "0x1.bfc7023bec831p+2"
+      ],
+      [
+       "pr-119",
+       "0x1.5915d68412d73p+2"
+      ],
+      [
+       "pr-far",
+       "0x1.88c03e1076474p+1"
+      ],
+      [
+       "fz-2",
+       "0x1.5c8dbe85a3b05p+1"
+      ],
+      [
+       "fz-1",
+       "0x1.5304a1df3bf9bp+1"
+      ],
+      [
+       "mix-1",
+       "0x1.416e51c467daep+1"
+      ]
+     ]
+    },
+    "prox_fuzzy_gate": {
+     "annotation": "explicit boundary tie (bigram/prox_fuzzy_gate): ids ['pr-120'] ranked after top_k=2 share boundary score 0x1.7a640c9111aafp+3 with the last kept position; cross-cut order is not compared (issue #4 claim 3)",
+     "boundary": {
+      "boundary_score_hex": "0x1.7a640c9111aafp+3",
+      "cut_reached": true,
+      "tied_outside": [
+       "pr-120"
+      ],
+      "top_k": 2
+     },
+     "boundary_top_k": 2,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "gateway"
+      ],
+      "hits": 9,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta gatewaz",
+     "ranking": [
+      [
+       "fz-big",
+       "0x1.c33e89645bcd9p+3"
+      ],
+      [
+       "pr-tight",
+       "0x1.7a640c9111aafp+3"
+      ],
+      [
+       "pr-120",
+       "0x1.7a640c9111aafp+3"
+      ],
+      [
+       "pr-near",
+       "0x1.bfc7023bec831p+2"
+      ],
+      [
+       "pr-119",
+       "0x1.5915d68412d73p+2"
+      ],
+      [
+       "pr-far",
+       "0x1.88c03e1076474p+1"
+      ],
+      [
+       "fz-2",
+       "0x1.5c8dbe85a3b05p+1"
+      ],
+      [
+       "fz-1",
+       "0x1.5304a1df3bf9bp+1"
+      ],
+      [
+       "mix-1",
+       "0x1.416e51c467daep+1"
+      ]
+     ]
+    },
+    "prox_near": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.1a6bc48022391p+4",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 2
+     },
+     "boundary_top_k": 2,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 6,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta echo",
+     "ranking": [
+      [
+       "pr-tight",
+       "0x1.1a6bc48022391p+4"
+      ],
+      [
+       "pr-120",
+       "0x1.1a6bc48022391p+4"
+      ],
+      [
+       "fz-big",
+       "0x1.7a640c9111aafp+3"
+      ],
+      [
+       "pr-near",
+       "0x1.1f87a6651b570p+3"
+      ],
+      [
+       "pr-119",
+       "0x1.c5472fefb091ap+2"
+      ],
+      [
+       "pr-far",
+       "0x1.f8645160ad606p+1"
+      ]
+     ]
+    },
+    "prox_tie": {
+     "annotation": "explicit boundary tie (bigram/prox_tie): ids ['tie-pr-a'] ranked after top_k=1 share boundary score 0x1.ec6798affdbcbp+4 with the last kept position; cross-cut order is not compared (issue #4 claim 3)",
+     "boundary": {
+      "boundary_score_hex": "0x1.ec6798affdbcbp+4",
+      "cut_reached": true,
+      "tied_outside": [
+       "tie-pr-a"
+      ],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 2,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "ember frost glacier harbor ivory",
+     "ranking": [
+      [
+       "tie-pr-b",
+       "0x1.ec6798affdbcbp+4"
+      ],
+      [
+       "tie-pr-a",
+       "0x1.ec6798affdbcbp+4"
+      ]
+     ]
+    },
+    "punct_only": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "？？？……！！！",
+     "ranking": []
+    },
+    "tie_short": {
+     "annotation": "explicit boundary tie (bigram/tie_short): ids ['tie-a'] ranked after top_k=1 share boundary score 0x1.1bfcf4959f3c9p+3 with the last kept position; cross-cut order is not compared (issue #4 claim 3)",
+     "boundary": {
+      "boundary_score_hex": "0x1.1bfcf4959f3c9p+3",
+      "cut_reached": true,
+      "tied_outside": [
+       "tie-a"
+      ],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 2,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "lorem ipsum",
+     "ranking": [
+      [
+       "tie-b",
+       "0x1.1bfcf4959f3c9p+3"
+      ],
+      [
+       "tie-a",
+       "0x1.1bfcf4959f3c9p+3"
+      ]
+     ]
+    },
+    "zh_food": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 1,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "番茄炒蛋",
+     "ranking": [
+      [
+       "zh-3",
+       "0x1.88aee66fd41d2p+3"
+      ]
+     ]
+    },
+    "zh_pool": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 1,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "连接池参数 缓存预热策略",
+     "ranking": [
+      [
+       "zh-2",
+       "0x1.09cc4e25d0151p+5"
+      ]
+     ]
+    },
+    "zh_timeout": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.6e00ca7c74adcp+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 3,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "服务超时报警",
+     "ranking": [
+      [
+       "zh-1",
+       "0x1.6e00ca7c74adcp+3"
+      ],
+      [
+       "zh-2",
+       "0x1.12febff78d6cap+3"
+      ],
+      [
+       "mix-1",
+       "0x1.74555163ee143p+1"
+      ]
+     ]
+    },
+    "zh_unknown": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "量子纠缠调度器",
+     "ranking": []
+    }
+   },
+   "tokenizer_branch": "bigram",
+   "vocab": 119
+  },
+  "jieba": {
+   "docs": 21,
+   "queries": {
+    "empty": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "",
+     "ranking": []
+    },
+    "fuzzy_df_competition": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.9d4890c67a683p+1",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "gateway"
+      ],
+      "hits": 4,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "gatewaz",
+     "ranking": [
+      [
+       "fz-2",
+       "0x1.9d4890c67a683p+1"
+      ],
+      [
+       "fz-1",
+       "0x1.967552eab9e1ap+1"
+      ],
+      [
+       "mix-1",
+       "0x1.87e578b40df8fp+1"
+      ],
+      [
+       "fz-big",
+       "0x1.a2be39374d01cp+0"
+      ]
+     ]
+    },
+    "fuzzy_short_threshold": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "route",
+     "ranking": []
+    },
+    "fuzzy_transposition": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "router"
+      ],
+      "hits": 1,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "routre",
+     "ranking": [
+      [
+       "fz-4",
+       "0x1.57eb4a3c82ee2p+2"
+      ]
+     ]
+    },
+    "latin": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 1,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "cafe naive resume van de",
+     "ranking": [
+      [
+       "lat-1",
+       "0x1.5edb6f1b1c68ep+4"
+      ]
+     ]
+    },
+    "mixed": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.390115622198cp+4",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 4,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "ledger prefetch 超时 掉线",
+     "ranking": [
+      [
+       "mix-1",
+       "0x1.390115622198cp+4"
+      ],
+      [
+       "fz-3",
+       "0x1.1d9382c090bc5p+2"
+      ],
+      [
+       "zh-2",
+       "0x1.9fe1969e2410ap+1"
+      ],
+      [
+       "zh-1",
+       "0x1.8fd7707dbb530p+1"
+      ]
+     ]
+    },
+    "phrase_control": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.14fa61c75f778p+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 4,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "gateway timeout",
+     "ranking": [
+      [
+       "fz-1",
+       "0x1.14fa61c75f778p+3"
+      ],
+      [
+       "mix-1",
+       "0x1.d078f3d82dabap+2"
+      ],
+      [
+       "fz-2",
+       "0x1.9d4890c67a683p+1"
+      ],
+      [
+       "fz-big",
+       "0x1.a2be39374d01cp+0"
+      ]
+     ]
+    },
+    "phrase_exact": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.3df9f5ca87879p+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 2,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "pottery class",
+     "ranking": [
+      [
+       "ph-b",
+       "0x1.3df9f5ca87879p+3"
+      ],
+      [
+       "ph-a",
+       "0x1.11fa371cc2444p+3"
+      ]
+     ]
+    },
+    "phrase_typo_neighbor": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.e1bb2c7059a4ep+2",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "gateway"
+      ],
+      "hits": 4,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "gatewaz timeout",
+     "ranking": [
+      [
+       "fz-1",
+       "0x1.e1bb2c7059a4ep+2"
+      ],
+      [
+       "mix-1",
+       "0x1.d078f3d82dabap+2"
+      ],
+      [
+       "fz-2",
+       "0x1.9d4890c67a683p+1"
+      ],
+      [
+       "fz-big",
+       "0x1.a2be39374d01cp+0"
+      ]
+     ]
+    },
+    "prox_exact": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.c67a6cdd35151p+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 5
+     },
+     "boundary_top_k": 5,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 6,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta echo",
+     "ranking": [
+      [
+       "pr-119",
+       "0x1.7a6189f357a7ep+4"
+      ],
+      [
+       "pr-tight",
+       "0x1.794729a176aadp+4"
+      ],
+      [
+       "pr-120",
+       "0x1.794729a176aadp+4"
+      ],
+      [
+       "fz-big",
+       "0x1.fc631f9d48b75p+3"
+      ],
+      [
+       "pr-near",
+       "0x1.c67a6cdd35151p+3"
+      ],
+      [
+       "pr-far",
+       "0x1.02f0aba0990eap+3"
+      ]
+     ]
+    },
+    "prox_five_control": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.fde61ad4ed5dcp+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 2
+     },
+     "boundary_top_k": 2,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 9,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta gateway",
+     "ranking": [
+      [
+       "fz-big",
+       "0x1.83f59d4d6ead7p+4"
+      ],
+      [
+       "pr-119",
+       "0x1.fde61ad4ed5dcp+3"
+      ],
+      [
+       "pr-tight",
+       "0x1.fc631f9d48b75p+3"
+      ],
+      [
+       "pr-120",
+       "0x1.fc631f9d48b75p+3"
+      ],
+      [
+       "pr-near",
+       "0x1.61e2942a2d4dfp+3"
+      ],
+      [
+       "pr-far",
+       "0x1.47a4cc1eb42a6p+2"
+      ],
+      [
+       "fz-2",
+       "0x1.9d4890c67a683p+1"
+      ],
+      [
+       "fz-1",
+       "0x1.967552eab9e1ap+1"
+      ],
+      [
+       "mix-1",
+       "0x1.87e578b40df8fp+1"
+      ]
+     ]
+    },
+    "prox_fuzzy_gate": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.fde61ad4ed5dcp+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 2
+     },
+     "boundary_top_k": 2,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [
+       "gateway"
+      ],
+      "hits": 9,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta gatewaz",
+     "ranking": [
+      [
+       "fz-big",
+       "0x1.37c551463ef25p+4"
+      ],
+      [
+       "pr-119",
+       "0x1.fde61ad4ed5dcp+3"
+      ],
+      [
+       "pr-tight",
+       "0x1.fc631f9d48b75p+3"
+      ],
+      [
+       "pr-120",
+       "0x1.fc631f9d48b75p+3"
+      ],
+      [
+       "pr-near",
+       "0x1.61e2942a2d4dfp+3"
+      ],
+      [
+       "pr-far",
+       "0x1.47a4cc1eb42a6p+2"
+      ],
+      [
+       "fz-2",
+       "0x1.9d4890c67a683p+1"
+      ],
+      [
+       "fz-1",
+       "0x1.967552eab9e1ap+1"
+      ],
+      [
+       "mix-1",
+       "0x1.87e578b40df8fp+1"
+      ]
+     ]
+    },
+    "prox_near": {
+     "annotation": "explicit boundary tie (jieba/prox_near): ids ['pr-120'] ranked after top_k=2 share boundary score 0x1.794729a176aadp+4 with the last kept position; cross-cut order is not compared (issue #4 claim 3)",
+     "boundary": {
+      "boundary_score_hex": "0x1.794729a176aadp+4",
+      "cut_reached": true,
+      "tied_outside": [
+       "pr-120"
+      ],
+      "top_k": 2
+     },
+     "boundary_top_k": 2,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 6,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "alpha bravo charlie delta echo",
+     "ranking": [
+      [
+       "pr-119",
+       "0x1.7a6189f357a7ep+4"
+      ],
+      [
+       "pr-tight",
+       "0x1.794729a176aadp+4"
+      ],
+      [
+       "pr-120",
+       "0x1.794729a176aadp+4"
+      ],
+      [
+       "fz-big",
+       "0x1.fc631f9d48b75p+3"
+      ],
+      [
+       "pr-near",
+       "0x1.c67a6cdd35151p+3"
+      ],
+      [
+       "pr-far",
+       "0x1.02f0aba0990eap+3"
+      ]
+     ]
+    },
+    "prox_tie": {
+     "annotation": "explicit boundary tie (jieba/prox_tie): ids ['tie-pr-a'] ranked after top_k=1 share boundary score 0x1.488b3bc2edf44p+5 with the last kept position; cross-cut order is not compared (issue #4 claim 3)",
+     "boundary": {
+      "boundary_score_hex": "0x1.488b3bc2edf44p+5",
+      "cut_reached": true,
+      "tied_outside": [
+       "tie-pr-a"
+      ],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 2,
+      "phrase": true,
+      "proximity": true
+     },
+     "query": "ember frost glacier harbor ivory",
+     "ranking": [
+      [
+       "tie-pr-b",
+       "0x1.488b3bc2edf44p+5"
+      ],
+      [
+       "tie-pr-a",
+       "0x1.488b3bc2edf44p+5"
+      ]
+     ]
+    },
+    "punct_only": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "？？？……！！！",
+     "ranking": []
+    },
+    "tie_short": {
+     "annotation": "explicit boundary tie (jieba/tie_short): ids ['tie-a'] ranked after top_k=1 share boundary score 0x1.4754d9b49e105p+3 with the last kept position; cross-cut order is not compared (issue #4 claim 3)",
+     "boundary": {
+      "boundary_score_hex": "0x1.4754d9b49e105p+3",
+      "cut_reached": true,
+      "tied_outside": [
+       "tie-a"
+      ],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 2,
+      "phrase": true,
+      "proximity": false
+     },
+     "query": "lorem ipsum",
+     "ranking": [
+      [
+       "tie-b",
+       "0x1.4754d9b49e105p+3"
+      ],
+      [
+       "tie-a",
+       "0x1.4754d9b49e105p+3"
+      ]
+     ]
+    },
+    "zh_food": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 1,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "番茄炒蛋",
+     "ranking": [
+      [
+       "zh-3",
+       "0x1.48fa8536742e4p+3"
+      ]
+     ]
+    },
+    "zh_pool": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 1,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "连接池参数 缓存预热策略",
+     "ranking": [
+      [
+       "zh-2",
+       "0x1.7bbaff62341a9p+4"
+      ]
+     ]
+    },
+    "zh_timeout": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": "0x1.6c404f30da6f5p+3",
+      "cut_reached": true,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": false,
+     "paths": {
+      "expanded": [],
+      "hits": 3,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "服务超时报警",
+     "ranking": [
+      [
+       "zh-1",
+       "0x1.6c404f30da6f5p+3"
+      ],
+      [
+       "zh-2",
+       "0x1.c5f121eb724c4p+2"
+      ],
+      [
+       "mix-1",
+       "0x1.c5f52e2066266p+1"
+      ]
+     ]
+    },
+    "zh_unknown": {
+     "annotation": null,
+     "boundary": {
+      "boundary_score_hex": null,
+      "cut_reached": false,
+      "tied_outside": [],
+      "top_k": 1
+     },
+     "boundary_top_k": 1,
+     "expect_empty": true,
+     "paths": {
+      "expanded": [],
+      "hits": 0,
+      "phrase": false,
+      "proximity": false
+     },
+     "query": "量子纠缠调度器",
+     "ranking": []
+    }
+   },
+   "tokenizer_branch": "jieba",
+   "vocab": 142
+  }
+ },
+ "corpus_sha": "c3242bcc860422117392b8053108412e0eb17aa911b405a22b849e47656a0b15",
+ "coverage": {
+  "cjk": [
+   [
+    "bigram",
+    "zh_timeout"
+   ],
+   [
+    "bigram",
+    "zh_pool"
+   ],
+   [
+    "bigram",
+    "zh_food"
+   ],
+   [
+    "jieba",
+    "zh_timeout"
+   ],
+   [
+    "jieba",
+    "zh_pool"
+   ],
+   [
+    "jieba",
+    "zh_food"
+   ]
+  ],
+  "empty_result": [
+   [
+    "bigram",
+    "fuzzy_short_threshold"
+   ],
+   [
+    "bigram",
+    "zh_unknown"
+   ],
+   [
+    "bigram",
+    "punct_only"
+   ],
+   [
+    "bigram",
+    "empty"
+   ],
+   [
+    "jieba",
+    "fuzzy_short_threshold"
+   ],
+   [
+    "jieba",
+    "zh_unknown"
+   ],
+   [
+    "jieba",
+    "punct_only"
+   ],
+   [
+    "jieba",
+    "empty"
+   ]
+  ],
+  "fuzzy": [
+   [
+    "bigram",
+    "prox_fuzzy_gate"
+   ],
+   [
+    "bigram",
+    "fuzzy_df_competition"
+   ],
+   [
+    "bigram",
+    "fuzzy_transposition"
+   ],
+   [
+    "jieba",
+    "prox_fuzzy_gate"
+   ],
+   [
+    "jieba",
+    "fuzzy_df_competition"
+   ],
+   [
+    "jieba",
+    "fuzzy_transposition"
+   ]
+  ],
+  "no_phrase_after_expand": [
+   [
+    "bigram",
+    "phrase_typo_neighbor"
+   ],
+   [
+    "jieba",
+    "phrase_typo_neighbor"
+   ]
+  ],
+  "phrase": [
+   [
+    "bigram",
+    "phrase_exact"
+   ],
+   [
+    "bigram",
+    "phrase_control"
+   ],
+   [
+    "jieba",
+    "phrase_exact"
+   ],
+   [
+    "jieba",
+    "phrase_control"
+   ]
+  ],
+  "proximity": [
+   [
+    "bigram",
+    "prox_exact"
+   ],
+   [
+    "bigram",
+    "prox_near"
+   ],
+   [
+    "bigram",
+    "prox_five_control"
+   ],
+   [
+    "bigram",
+    "prox_tie"
+   ],
+   [
+    "jieba",
+    "prox_exact"
+   ],
+   [
+    "jieba",
+    "prox_near"
+   ],
+   [
+    "jieba",
+    "prox_five_control"
+   ],
+   [
+    "jieba",
+    "prox_tie"
+   ]
+  ],
+  "tie": [
+   [
+    "bigram",
+    "prox_tie"
+   ],
+   [
+    "bigram",
+    "tie_short"
+   ],
+   [
+    "jieba",
+    "prox_tie"
+   ],
+   [
+    "jieba",
+    "tie_short"
+   ]
+  ]
+ },
+ "generated_by": "tests/golden/gen_golden.py",
+ "jieba_version": "0.42.1",
+ "note": "Frozen Python B4A reference for issue #4. Scores are float.hex() bit-exact. Do not hand-edit; regenerate with gen_golden.py.",
+ "params": {
+  "b": 0.75,
+  "en_stopwords": "on",
+  "fuzzy": true,
+  "k1": 1.5,
+  "normalize": "brain4agent.tokenize.stem_term",
+  "phrase_bonus": 0.3,
+  "proximity_bonus": 1.5,
+  "proximity_min_doc_tokens": 0,
+  "proximity_min_terms": 5,
+  "proximity_window": 40,
+  "zh_stopwords": "on"
+ },
+ "python_version": "3.14.9",
+ "schema": "b7-golden-v1"
+}
