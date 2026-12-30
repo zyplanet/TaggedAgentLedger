@@ -6,6 +6,9 @@ __pycache__/
 *.db-shm
 .env
 .venv/
+# Rust build scratch (the shipped artifact lives in vendor/ledger_core_rs/)
+native/**/target/
+*.whl
 # acceptance harness scratch (b3/readme gates)
 tests/acceptance/**/_work_*/
 tests/acceptance/**/_reports/

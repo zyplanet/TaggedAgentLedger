@@ -38,7 +38,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from core import retrieval
+from core import _backend, retrieval
 from core._score_hygiene import COVERAGE_BETA, apply_coverage_boost, hygiene_enabled
 from core.paths import resolve_db_path
 from core.taxonomy import (
@@ -2709,7 +2709,8 @@ class LedgerStore:
         # query is scored; the wall can only cut candidates (candidate_cap /
         # deadline after the floor), and any overrun stays visible in
         # duration_ms / S. index.search itself is non-preemptible.
-        raw = index.search(query, top_k=top_k)
+        raw, impl = retrieval.search_traced(index, query, top_k=top_k)
+        result.impl = impl
         # P0-A: expanded query terms are computed ONCE per call (per-call
         # local; no cross-call memo, no cross-tier sharing).
         q_terms = retrieval.expanded_query_terms(index, query) if raw else None
@@ -3172,6 +3173,7 @@ class LedgerStore:
         out: list[Evidence] = []
         seen: set[str] = set()
         traces: list[TierTrace] = []
+        impls: list[str] = []
         leftover = 0
         for (name, scope_tags), base_budget in zip(tiers, budgets, strict=True):
             _yield_gil()  # P2: yield between tiers
@@ -3304,6 +3306,7 @@ class LedgerStore:
                     )
                 if res.deadline_hit:
                     deadline_hit = True
+                impls.append(res.impl)
                 trace.searched = res.searched
                 trace.candidates = len(res.evidence)
                 trace.candidate_cap = res.candidate_cap
@@ -3365,6 +3368,7 @@ class LedgerStore:
             deadline_hit=deadline_hit,
             warm_ready=bool(outcome),
             build_ms=build_ms,
+            impl=_backend.merge_impls(impls),
         )
 
     # -- injection ledger ---------------------------------------------------

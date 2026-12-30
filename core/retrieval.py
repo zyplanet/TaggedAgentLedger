@@ -17,6 +17,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
+from typing import Any
 
 _VENDOR = Path(__file__).resolve().parent.parent / "vendor"
 if str(_VENDOR) not in sys.path:
@@ -35,6 +36,8 @@ if _loaded_vendor is not None:
         )
 
 from brain4agent import tokenize as b4a_tok  # noqa: E402
+
+from core import _backend  # noqa: E402  (scoring backend: Rust kernel or Python)
 
 # Scoring constants carried over from the B4A store's own defaults. They are the
 # base scorer's behaviour, not part of the facade hygiene layer: do not tune
@@ -217,13 +220,400 @@ def tokenizer_branch(force: str | None = None) -> str:
     return "jieba" if tokenizer_available() else "bigram"
 
 
-def build_index(
-    items: Iterable[tuple[str, Sequence[str]]],
-    *,
-    force_branch: str | None = None,
-) -> b4a_tok.BM25:
-    index_fn, query_fn = tokenizers(force_branch)
-    index = b4a_tok.BM25(
+def _deletion_signatures(term: str) -> tuple[str, ...]:
+    """The term plus every single-deletion string (candidate index keys).
+
+    Two terms within one edit share at least one signature: a substitution or
+    adjacent transposition deletes the differing/swapped position to a common
+    string, and a one-character insertion/deletion makes the shorter term the
+    longer one's own signature (hence the term itself is included).
+    """
+    out = [term]
+    for i in range(len(term)):
+        out.append(term[:i] + term[i + 1 :])
+    return tuple(dict.fromkeys(out))
+
+
+def _expand_indexed(index: Any, terms: list[str]) -> list[str]:
+    """Reference ``BM25._expand`` with an indexed candidate lookup.
+
+    Walks a deletion-signature candidate index built from ``index._df``
+    instead of the whole ``_fuzzy_candidates()`` vocabulary (issue #3 entry
+    gate). The selected word per unknown is identical to the vendored scan:
+    candidates are visited in ``_df`` insertion order and the first word with
+    the strictly largest df wins; the six-letter query threshold, the
+    ASCII-alphabetic guard and ``_within_one_edit`` are the reference's.
+
+    Unknown words are visited in first-appearance order (the reference
+    iterates a ``set``, whose order depends on ``PYTHONHASHSEED``); the word
+    chosen per unknown is identical.
+    """
+    if not index.fuzzy:
+        return terms
+    out = list(terms)
+    df = index._df
+    cached = getattr(index, "_ledger_fuzzy", None)
+    for term in dict.fromkeys(terms):
+        if term in df or len(term) < 6 or not term.isascii() or not term.isalpha():
+            continue
+        if cached is None:
+            cached = _ledger_fuzzy_index(index)
+        sigs, rank = cached
+        n = len(term)
+        cands: set[str] = set()
+        for sig in _deletion_signatures(term):
+            bucket = sigs.get(sig)
+            if bucket:
+                cands.update(bucket)
+        best: str | None = None
+        best_df = -1
+        for candidate in sorted(cands, key=rank.__getitem__):
+            count = df[candidate]
+            if count <= best_df or abs(len(candidate) - n) > 1:
+                continue
+            if b4a_tok._within_one_edit(term, candidate):
+                best = candidate
+                best_df = count
+        if best is not None and best not in out:
+            out.append(best)
+    return out
+
+
+def _ledger_fuzzy_index(index: Any):
+    """Lazy (signature buckets, ``_df``-order rank) for ``_expand_indexed``."""
+    sigs: dict[str, list[str]] = {}
+    rank: dict[str, int] = {}
+    for pos, term in enumerate(index._df):
+        if len(term) < 5 or not term.isascii() or not term.isalpha():
+            continue
+        rank[term] = pos
+        for sig in _deletion_signatures(term):
+            bucket = sigs.get(sig)
+            if bucket is None:
+                sigs[sig] = [term]
+            else:
+                bucket.append(term)
+    cached = (sigs, rank)
+    index._ledger_fuzzy = cached
+    return cached
+
+
+def _idf_of_python(index: Any, term: str) -> float:
+    """Reference ``BM25._idf_of`` from the Python tables (0.0 when df == 0)."""
+    n = float(index._n)
+    df = index._df.get(term) or 0
+    if not df or n < 1:
+        return 0.0
+    import math
+
+    return math.log(1.0 + (n - df + 0.5) / (df + 0.5))
+
+
+def _index_config() -> dict[str, Any]:
+    return {
+        "k1": BM25_K1,
+        "b": BM25_B,
+        "fuzzy": True,
+        "phrase_bonus": PHRASE_BONUS,
+        "proximity_bonus": PROXIMITY_BONUS,
+        "proximity_window": PROXIMITY_WINDOW,
+        "proximity_min_terms": PROXIMITY_MIN_TERMS,
+        "proximity_min_doc_tokens": PROXIMITY_MIN_DOC_TOKENS,
+    }
+
+
+class _LedgerBM25(b4a_tok.BM25):
+    """Vendored BM25 with the ledger-side ``_expand`` acceleration.
+
+    Used for every index when the Rust kernel is unavailable (fallback path)
+    and as the Python side of a scored view. ``_expand`` walks a
+    deletion-signature candidate index instead of the whole vocabulary;
+    everything else is the vendored implementation, untouched.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._ledger_fuzzy = None  # lazy (signature buckets, df-order rank)
+        self._rs_kernel = None  # always None here: Python scores this index
+        self._rs_view = False
+
+    def index_tokens(self, items) -> None:
+        super().index_tokens(items)
+        self._ledger_fuzzy = None
+
+    def add_document(self, doc_id: str, tokens: list[str]) -> bool:
+        ok = super().add_document(doc_id, tokens)
+        if ok:
+            self._ledger_fuzzy = None
+        return ok
+
+    def set_document(self, doc_id: str, tokens: list[str]) -> bool:
+        ok = super().set_document(doc_id, tokens)
+        if ok:
+            self._ledger_fuzzy = None
+        return ok
+
+    def search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
+        hits, _impl = _backend.backend().search(self, query, top_k)
+        return hits
+
+    def _python_search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
+        """Vendored Python scoring (never recurses into the backend)."""
+        return b4a_tok.BM25.search(self, query, top_k)
+
+    def _expand(self, terms: list[str]) -> list[str]:
+        return _expand_indexed(self, terms)
+
+    # -- table hooks shared with the Rust index adapter ----------------------
+    def doc_ids(self) -> list[str]:
+        return list(self._ids)
+
+    def total_len(self) -> int:
+        return int(sum(self._lens))
+
+    def df_counter(self):
+        from collections import Counter
+
+        return Counter(self._df)
+
+    def doc_term_counts(self, doc_id: str):
+        pos = self._order.get(doc_id)
+        if pos is None:
+            return None
+        return self._docs[pos]
+
+    def doc_len(self, doc_id: str):
+        pos = self._order.get(doc_id)
+        if pos is None:
+            return None
+        return int(self._lens[pos])
+
+
+def _as_tokens(tokens: "str | Sequence[str]") -> Sequence[str]:
+    """Token sequence for the Python-side consumers of an index entry.
+
+    Contract A7 addendum: ``build_index`` accepts either the persisted
+    ``memories.tokens`` string or an already split token sequence. Rust scores
+    a string entry without a join (the kernel splits on runs of Python
+    whitespace, exactly ``str.split()``); the lazy Python tables and the
+    vendored fallback split it here on first use.
+    """
+    return tokens.split() if type(tokens) is str else tokens
+
+
+class RustIndex:
+    """Rust-backed index exposed through the vendor BM25 surface core uses.
+
+    Built by :func:`build_index` when the kernel is available. The Rust kernel
+    owns postings, pair postings, sequences, lengths and df, and scores every
+    query. The Python-only tables that a few callers still read (``_docs``,
+    ``_df``, ``_lens``, ``_order``, ``_ids``, ``_seqs``, ``_postings``,
+    ``_pair_postings``, ``_n``, ``_avgdl``) are materialized from the retained
+    tokens on first access and cached, so a full build never pays for them.
+
+    ``_python_search`` builds the vendored Python index on demand: it is the
+    fallback used when a Rust call raises (core/_backend.py) and must return
+    exactly the same hits.
+    """
+
+    _LAZY_NAMES = frozenset({
+        "_ids", "_order", "_n", "_lens", "_avgdl", "_df", "_docs", "_seqs",
+        "_postings", "_pair_postings", "_idf", "_fuzzy_vocab", "_stats_stale",
+        "_ledger_fuzzy",
+    })
+
+    def __init__(self, kernel: Any, prepared: list[tuple[str, list[str]]], *,
+                 index_fn: Callable[[str], list[str]],
+                 query_fn: Callable[[str], list[str]],
+                 config: dict[str, Any]) -> None:
+        self._rs_kernel = kernel
+        self._rs_view = False
+        self._prepared = prepared
+        self._pos = {doc_id: pos for pos, (doc_id, _toks) in enumerate(prepared)}
+        self.index_fn = index_fn
+        self.query_fn = query_fn
+        self.normalize = b4a_tok.stem_term
+        for key, value in config.items():
+            setattr(self, key, value)
+        self._lazy_store: dict[str, Any] = {}
+        self._py_fallback = None
+
+    # -- lazy vendor tables --------------------------------------------------
+    def __getattr__(self, name: str) -> Any:
+        if name in RustIndex._LAZY_NAMES:
+            return self._materialize(name)
+        raise AttributeError(name)
+
+    def _materialize(self, name: str) -> Any:
+        store = self.__dict__.get("_lazy_store")
+        if store is not None and name in store:
+            return store[name]
+        kernel = self._rs_kernel
+        if name == "_ids":
+            value = [doc_id for doc_id, _toks in self._prepared]
+        elif name == "_order":
+            value = {doc_id: pos for pos, (doc_id, _t) in enumerate(self._prepared)}
+        elif name == "_n":
+            value = len(self._prepared)
+        elif name == "_lens":
+            value = kernel.lens_list()
+        elif name == "_avgdl":
+            n = len(self._prepared)
+            value = (kernel.total_len() / n) if n else 0.0
+        elif name == "_df":
+            from collections import Counter
+
+            value = Counter(dict(kernel.df_items()))
+        elif name == "_docs":
+            norm = self.normalize
+            from collections import Counter
+
+            value = [
+                Counter(norm(t) for t in _as_tokens(toks)) for _doc, toks in self._prepared
+            ]
+        elif name == "_seqs":
+            norm = self.normalize
+            value = [[norm(t) for t in _as_tokens(toks)] for _doc, toks in self._prepared]
+        elif name == "_postings":
+            value = {}
+            for pos, counts in enumerate(self._docs):
+                for term, tf in counts.items():
+                    value.setdefault(term, []).append((pos, tf))
+        elif name == "_pair_postings":
+            value = {}
+            for pos, seq in enumerate(self._seqs):
+                pairs = dict.fromkeys(
+                    f"{a} {b}"
+                    for a, b in zip(seq, seq[1:])
+                    if b4a_tok._phrasable(a) and b4a_tok._phrasable(b)
+                )
+                for pair in pairs:
+                    value.setdefault(pair, []).append(pos)
+        elif name == "_idf":
+            value = {}
+        elif name == "_fuzzy_vocab":
+            value = None
+        elif name == "_stats_stale":
+            value = False
+        elif name == "_ledger_fuzzy":
+            value = None
+        else:  # pragma: no cover - guarded by _LAZY_NAMES
+            raise AttributeError(name)
+        self.__dict__.setdefault("_lazy_store", {})[name] = value
+        setattr(self, name, value)
+        return value
+
+    def _invalidate_tables(self) -> None:
+        self._lazy_store = {}
+        self._py_fallback = None
+        for name in ("_ids", "_order", "_n", "_lens", "_avgdl", "_df", "_docs",
+                     "_seqs", "_postings", "_pair_postings", "_ledger_fuzzy"):
+            self.__dict__.pop(name, None)
+
+    # -- vendor BM25 surface -------------------------------------------------
+    def __len__(self) -> int:
+        return len(self._prepared)
+
+    def search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
+        hits, _impl = _backend.backend().search(self, query, top_k)
+        return hits
+
+    def add_document(self, doc_id: str, tokens: "str | Sequence[str]") -> bool:
+        if not self._rs_kernel.add_document(str(doc_id), _backend.token_blob(tokens)):
+            return False
+        key = str(doc_id)
+        self._pos[key] = len(self._prepared)
+        self._prepared.append((key, tokens if type(tokens) is str else list(tokens)))
+        self._invalidate_tables()
+        return True
+
+    def set_document(self, doc_id: str, tokens: "str | Sequence[str]") -> bool:
+        if not self._rs_kernel.set_document(str(doc_id), _backend.token_blob(tokens)):
+            return False
+        key = str(doc_id)
+        pos = self._pos.get(key)
+        if pos is not None:
+            self._prepared[pos] = (key, tokens if type(tokens) is str else list(tokens))
+        self._invalidate_tables()
+        return True
+
+    def _expand(self, terms: list[str]) -> list[str]:
+        kernel = self._rs_kernel
+        if kernel is not None:
+            return kernel.expand_terms(list(terms))
+        return _expand_indexed(self, terms)
+
+    def _idf_of(self, term: str) -> float:
+        kernel = self._rs_kernel
+        if kernel is not None:
+            return float(kernel.idf_of(term))
+        return _idf_of_python(self, term)
+
+    # -- table hooks shared with the vendor object ---------------------------
+    def doc_ids(self) -> list[str]:
+        kernel = self._rs_kernel
+        if kernel is not None:
+            return kernel.doc_ids()
+        return [doc_id for doc_id, _toks in self._prepared]
+
+    def total_len(self) -> int:
+        kernel = self._rs_kernel
+        if kernel is not None:
+            return int(kernel.total_len())
+        return sum(len(_as_tokens(toks)) for _doc, toks in self._prepared)
+
+    def df_counter(self):
+        from collections import Counter
+
+        kernel = self._rs_kernel
+        if kernel is not None:
+            return Counter(dict(kernel.df_items()))
+        return Counter(self._df)
+
+    def doc_term_counts(self, doc_id: str):
+        kernel = self._rs_kernel
+        if kernel is not None:
+            items = kernel.doc_term_counts(str(doc_id))
+            return None if items is None else dict(items)
+        pos = self._pos.get(str(doc_id))
+        if pos is None:
+            return None
+        counters = self._docs
+        return counters[pos]
+
+    def doc_len(self, doc_id: str):
+        kernel = self._rs_kernel
+        if kernel is not None:
+            value = kernel.doc_len(str(doc_id))
+            return None if value is None else int(value)
+        pos = self._pos.get(str(doc_id))
+        if pos is None:
+            return None
+        return len(_as_tokens(self._prepared[pos][1]))
+
+    # -- python fallback -----------------------------------------------------
+    def _python_index(self) -> _LedgerBM25:
+        idx = self.__dict__.get("_py_fallback")
+        if idx is None:
+            idx = _build_python_index(
+                [(doc_id, _as_tokens(toks)) for doc_id, toks in self._prepared],
+                self.index_fn,
+                self.query_fn,
+            )
+            self.__dict__["_py_fallback"] = idx
+        return idx
+
+    def _python_search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
+        return self._python_index()._python_search(query, top_k)
+
+
+def _build_python_index(
+    prepared: list[tuple[str, Sequence[str]]],
+    index_fn: Callable[[str], list[str]],
+    query_fn: Callable[[str], list[str]],
+) -> _LedgerBM25:
+    """Vendored Python BM25 with the ledger ``_expand`` acceleration."""
+    index = _LedgerBM25(
         k1=BM25_K1,
         b=BM25_B,
         index_fn=index_fn,
@@ -236,8 +626,69 @@ def build_index(
         proximity_min_terms=PROXIMITY_MIN_TERMS,
         proximity_min_doc_tokens=PROXIMITY_MIN_DOC_TOKENS,
     )
-    index.index_tokens([(doc_id, list(tokens)) for doc_id, tokens in items])
+    # A str entry (raw `memories.tokens` string) is split here: the vendored
+    # BM25 only ever sees token lists.
+    index.index_tokens([(doc_id, _as_tokens(toks)) for doc_id, toks in prepared])
     return index
+
+
+def build_index(
+    items: Iterable[tuple[str, Sequence[str]]],
+    *,
+    force_branch: str | None = None,
+) -> Any:
+    """Build a scoring index (same signature for both backends).
+
+    Rust path: the kernel builds the index directly from the persisted raw
+    tokens (batch6 §7.2 — tokenisation stays in Python) and the returned
+    ``RustIndex`` keeps the vendor surface; ~150-250 ms for a 5000-row corpus
+    instead of the seconds the Python tables take. Python path (kernel absent
+    or build failed): the vendored BM25 subclass, unchanged semantics.
+    """
+    index_fn, query_fn = tokenizers(force_branch)
+    # Token sequences are treated as immutable (the store replaces lists rather
+    # than mutating them), so an existing list is reused instead of copied:
+    # copying the 1.9M-token corpus cost more than the Rust build itself.
+    # Contract A7 addendum: `tokens` is either the persisted `memories.tokens`
+    # string (the kernel splits it on Python whitespace, no join on this side)
+    # or an already split token sequence (whitespace tokens rejected by
+    # `token_blob`). Both entries build the same index.
+    prepared: list[tuple[str, Any]] = []
+    for doc_id, tokens in items:
+        key = doc_id if type(doc_id) is str else str(doc_id)
+        if type(tokens) is str or type(tokens) is list:
+            prepared.append((key, tokens))
+        else:
+            prepared.append((key, list(tokens)))
+    config = _index_config()
+    kernel = _backend.backend().build_kernel(prepared, config)
+    if kernel is not None:
+        return RustIndex(kernel, prepared, index_fn=index_fn, query_fn=query_fn, config=config)
+    return _build_python_index(prepared, index_fn, query_fn)
+
+
+def search_traced(
+    index: Any, query: str, *, top_k: int = 10
+) -> tuple[list[tuple[str, float]], str]:
+    """Score ``query`` through the backend, returning ``(hits, impl)``.
+
+    ``impl`` is the frozen value written to ``recall_event.impl``; objects the
+    backend does not know (a plain vendored BM25 built by a test) score in
+    Python and report ``python``. A composite index (``CombinedIndex``) has its
+    own ``search_traced`` that scores base + overlay layers through the same
+    backend and aggregates the per-part ``impl``.
+    """
+    own = getattr(index, "search_traced", None)
+    if own is not None:
+        return own(query, top_k=top_k)
+    # An instance-level ``search`` override is an explicit hook (tests and
+    # callers swap it to observe or delay scoring): respect it instead of
+    # bypassing it through the backend. The backend did not score, so the
+    # event records ``python``.
+    override = getattr(index, "__dict__", {}).get("search")
+    if override is not None:
+        return override(query, top_k=top_k), _backend.IMPL_PYTHON
+    return _backend.backend().search(index, query, top_k)
 
 
 def _unseen_weight(index: b4a_tok.BM25) -> float:
@@ -272,6 +723,17 @@ def expanded_query_terms(index: b4a_tok.BM25, query: str) -> list[str]:
     return list(dict.fromkeys(index._expand(deduped)))
 
 
+def _doc_term_counts(index: Any, doc_id: str):
+    """Per-document term counts via the index table hook (Python or Rust)."""
+    hook = getattr(index, "doc_term_counts", None)
+    if hook is not None:
+        return hook(doc_id)
+    pos = index._order.get(doc_id)
+    if pos is None:
+        return None
+    return index._docs[pos]
+
+
 def coverage_fields(
     index: b4a_tok.BM25,
     doc_id: str,
@@ -292,14 +754,13 @@ def coverage_fields(
     every call re-tokenises and fuzzy-expands the whole query. Passing ``None``
     keeps the old per-call computation (bit-for-bit identical result).
     """
-    pos = index._order.get(doc_id)
     if q_terms is None:
         q_terms = expanded_query_terms(index, query)
     if not q_terms:
         return 0.0, ()
-    if pos is None:
+    counts = _doc_term_counts(index, doc_id)
+    if counts is None:
         return 0.0, tuple(q_terms)
-    counts = index._docs[pos]
     unseen = _unseen_weight(index)
     total = 0.0
     hit = 0.0
@@ -332,6 +793,7 @@ __all__ = [
     "build_index",
     "coverage_fields",
     "en_stopwords_enabled",
+    "search_traced",
     "expanded_query_terms",
     "filter_zh_stopwords",
     "parse_zh_stopwords",

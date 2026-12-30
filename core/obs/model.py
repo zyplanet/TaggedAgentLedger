@@ -47,6 +47,38 @@ SIGNALS = ("lexical_reuse", "searched_again")
 ORIGINS = ("live", "replay", "fixture")
 SEARCH_SOURCES = ("search", "cache")
 
+# -- scoring implementation path (issue #3, frozen value domain) -------------
+# Written to recall_event.impl; '' = old row / no scoring ran (short-circuit).
+IMPL_PYTHON = "python"
+IMPL_RUST = "rust"
+IMPL_FALLBACK_IMPORT = "fallback-import"
+IMPL_FALLBACK_ABI = "fallback-abi"
+IMPL_FALLBACK_ERROR = "fallback-error"
+IMPLS = ("", IMPL_PYTHON, IMPL_RUST, IMPL_FALLBACK_IMPORT, IMPL_FALLBACK_ABI, IMPL_FALLBACK_ERROR)
+IMPL_MAX_CHARS = 18  # 'fallback-import' / 'fallback-error' = 15, 'fallback-abi' = 12
+
+# -- tokenizer branch (issue #1 claim 2 / contract C3, frozen value domain) --
+TOKENIZER_BRANCHES = ("", "bigram", "jieba")
+TOKENIZER_BRANCH_MAX_CHARS = 16
+
+
+def normalize_impl(value, *, default: str = "") -> str:
+    """Single gate for ``recall_event.impl`` (contract A5).
+
+    Bounded to ``IMPL_MAX_CHARS`` and restricted to ``IMPLS``; anything else
+    becomes ``default``. Applied at every write point (``build_event``,
+    ``RecallEvent.to_row``, ``ObsStore.insert_event``) so a hand-built event
+    with a garbage value still lands in the column as ``''``.
+    """
+    text = str(value or "")[:IMPL_MAX_CHARS]
+    return text if text in IMPLS else default
+
+
+def normalize_tokenizer_branch(value, *, default: str = "") -> str:
+    """Single gate for ``recall_event.tokenizer_branch`` (contract C3, same shape)."""
+    text = str(value or "")[:TOKENIZER_BRANCH_MAX_CHARS]
+    return text if text in TOKENIZER_BRANCHES else default
+
 # -- retention / capacity (design §3.5) -------------------------------------
 RETENTION_DAYS = 14
 CAP_BYTES = 20 * 1024 * 1024
@@ -194,6 +226,9 @@ class RecallEvent:
     # prefix literal for a short-circuited query; "" = normal search / old row.
     # Short-circuit identity is ``matched_prefix != ""`` (outcome stays "empty").
     matched_prefix: str = ""
+    # Additive column (issue #3): which scoring implementation produced this
+    # event's scores — one of IMPLS; "" = old row / no scoring ran.
+    impl: str = ""
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -235,6 +270,7 @@ class RecallEvent:
                 else ""
             ),
             str(self.matched_prefix or "")[:64],
+            normalize_impl(self.impl),
         )
 
 
@@ -245,7 +281,7 @@ ROW_COLUMNS = (
     "search_ms", "search_source", "tiers_json", "items_json",
     "corpus_missing_json", "missed_json", "cold_start", "origin",
     "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
-    "build_ms", "warm_ready", "phase_json", "matched_prefix",
+    "build_ms", "warm_ready", "phase_json", "matched_prefix", "impl",
 )
 
 
@@ -323,6 +359,7 @@ def row_to_event(row: Any) -> RecallEvent:
             else None
         ),
         matched_prefix=str(_safe_get(get, "matched_prefix", "") or "")[:64],
+        impl=normalize_impl(_safe_get(get, "impl", "")),
     )
 
 
@@ -510,6 +547,7 @@ def build_event(
     phase: Mapping[str, Any] | None = None,
     warm_ready: bool = True,
     matched_prefix: str = "",
+    impl: str = "",
 ) -> RecallEvent:
     _assert_warm_invariant(bool(deadline_hit), bool(warm_ready))
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
@@ -568,6 +606,10 @@ def build_event(
         f"{now.microsecond // 1000:03d}Z"
     )
     sc_prefix = str(matched_prefix or "")[:64]
+    # issue #3: `impl` comes off the search result (SearchResult / TieredResult
+    # carry it) unless the caller passes it explicitly; the value domain is
+    # frozen (contract A5: normalize_impl), anything else is recorded as ''.
+    impl_value = normalize_impl(impl or getattr(result, "impl", "") or "")
     if sc_prefix:
         # Template short-circuit event (issue #1 §3.4, frozen shape): no search
         # ran. Identity is ``matched_prefix != ""``; ``outcome`` stays the
@@ -596,6 +638,7 @@ def build_event(
         warm_ready_flag = 1
         build_ms_value = 0.0
         phase_value: dict[str, Any] = {}
+        impl_value = ""  # short-circuit: no scoring ran
     else:
         tiers_payload = cap_tiers_json([tier_projection(t) for t in tier_traces])
         items_payload = [item_projection(ev) for ev in injected[:MAX_ITEMS]]
@@ -650,6 +693,7 @@ def build_event(
         build_ms=build_ms_value,
         phase=phase_value,
         matched_prefix=sc_prefix,
+        impl=impl_value,
     )
 
 
