@@ -419,6 +419,17 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - **O2 说明（分支切换未完成时的 `global_ready`）**：以 `LEDGER_TOKENIZER_BRANCH=jieba` 打开仍是 bigram 行的库时，`prepare(warm_wait_ms=200)` 可能很快返回 `global_ready=True`，此刻 RetokenizeJob 尚未把行迁到目标分支、本轮索引只含目标分支已有的行（`_tokens` 对尚未迁移的行是占位）。召回面以 `warm_ready`/`deadline_hit` 与部分就绪降级为准：切换未完成时 `tiered_search` 会给出 `warm_ready=False`（可在 `deadline_hit=True` 时拿到全局已有证据），job 完成后标脏重建即 `warm_ready=True`。`PrepareOutcome.global_ready` 只断言 global 索引对象已发布。
 - **测试面**：新增 `tests/test_b7_m1b.py`（B1×4 两臂、B2×4）与 `tests/test_b7_tokenizer_branch.py`（C1/C2/C3/C5/C6 共 13 条）。
 
+### 7.3 install 集合判定与部署清单（issue #7，batch8）
+
+- **分界**：jieba 入仓（`vendor/jieba/`）与 `recall_event.tokenizer_branch` 已由 batch7/T7-ISSUE1 覆盖；本节只讲 `plugin/install.py` 的部署模型。
+- **manifest**：`<hermes_home>/plugins/ledger/.tal-install-manifest.json`，内容 `{"version": 1, "files": [...]}`（`sort_keys`，UTF-8，尾换行）；`files = deploy_files()` —— 本次从仓库拷出的全部目标相对 posix 路径 = `plugin/ledger/**`（落在 target 根）+ `COPY_DIRS` 树 + 存在的 `COPY_FILES`，排除 `__pycache__` / `*.pyc` / `*.pyo` 与 manifest 自身。
+- **判定（按集合，不硬编码路径）**：`known = 旧 manifest.files`（无旧 manifest 时 `= deploy_files()`）；`target_files = scan_target(target) - {manifest}`（跳过 `__pycache__` 目录、`*.pyc`/`*.pyo`，记录空目录为带尾 `/` 的条目）；`extras = sorted(target 中不在 known 里的条目)`。
+- **旧版 ship、新版删的文件**：它在旧 manifest 里 → 不是 extras → 随重建删除（不会永久残留）。**首装无旧 manifest** 的回退：`known = deploy`，target 里不在当前部署集的文件保守保留一次并打印 `note: no previous install manifest; comparing against this repo deploy list`，写回 manifest 后不再误判；用户按打印清单人工清理。**坏 manifest**（解析失败/结构不符）不中止：打印 `note: install manifest unreadable; falling back to repo deploy list`，行为同回退。
+- **保留流程**：`extras` 先 `copy2` 暂存到 target 兄弟目录 `.ledger-install-preserve-<pid>-<rand>` → `rmtree(target)` → 拷 repo（忽略 `__pycache__`/`*.pyc`/`*.pyo`）→ 把 extras 写回 target → 逐文件验存在且字节数一致（目录存在）→ 成功才删暂存目录；任一步失败 `raise RuntimeError("install failed to preserve local additions: ...")`，异常消息带暂存目录路径且不删暂存、不静默丢。
+- **stdout**：每个 extra 一行 `preserve: <rel>`（排序，目录带尾 `/`）；非空时一行 `preserved N repo-external path(s) not shipped by this install`；无旧 manifest 且有 extras 时再加 `note:` 行；无 extras 不打印任何 preserve/汇总/note（普通输出干净）。`install()` 返回值仍 `Path`（target）；`main()` 仍打 `installed ledger provider -> <target>`；`--check` 不变。
+- **守卫与边界**：`is_real_profile_home` 一字未改，未授权真实 home 在**读 target/写任何东西之前** `raise PermissionError`（target 不变）；`--allow-real` 与普通路径共用同一保留逻辑。`home` 不存在 → `NotADirectoryError`；`target` 存在但不是目录 → `NotADirectoryError`（新增明确化）；target 内出现符号链接或非普通文件 → `scan_target` 在任何改动前 `raise RuntimeError`（防 `rmtree` 跟链）。
+- **测试**：`tests/test_install_preserve.py`（deploy 集、干净装、增补保留+打印+pycache 清理、旧 ship 文件删除、无 manifest 回退 note、坏 manifest 不中止、guard/target-is-file、未授权真实 home 不动 target + allow-real 保留）；探针 `tests/acceptance/b8_issues/p2_issue7.py` 14 项（13 PASS + 1 INFO symlink skip）。
+
 ---
 
 ## 8. 归属
