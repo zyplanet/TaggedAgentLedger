@@ -12,7 +12,7 @@
 - 测试解释器：
   - 全量 pytest：`python3`（Python 3.14.9，带 pytest 9.0.2 与系统 jieba）——注意涉及 bigram 默认路径的测试/基准必须显式固定分支或核对环境，避免系统 jieba 污染。
   - 生产同构基准/探针：Hermes 网关 venv `C:/Users/diphda/AppData/Local/hermes/installs/c748b332f02f432e/environments/919bb8ca9951488ba6600f438ed55ffc/venv/Scripts/python.exe`（无 pytest、无 jieba、bigram，跑独立探针脚本）。
-- 原始输入快照：`docs/incoming/2026-12-30/issue-{1,3,4}.md`。
+- 原始输入快照：`docs/incoming/2026-12-30/issue-{1,3,4}.md`、`docs/incoming/2026-12-31/issue-{6,7,8}.md`（含 #7/#8 勘误评论）。
 
 ## 1. 里程碑表
 
@@ -21,7 +21,9 @@
 | B7-M0 | batch7 合同与基线 | @designer / @orchestrator | #1 剩余项（M1b 首查 ≤7.5s + jieba）书面合同落库；#3/#4 按冻结 §7 复核接口无歧义 | ✅ | `dev@334b5be` `issues/batch7_issue1.md`（含 A1–A8 补遗） |
 | B7-M1 | #3 Rust 内核 + #4 bit-exact 金标准 | @dev（实现）/ @verifier（金标准与独立验收） | 全部达成：`_expand` O(1) 索引；crate + abi3 制品入 `SHA256SUMS`；A1–A8 全过；金标 31/31；A7-M 冻结语料 list 中位 86.246ms（<100）、长 query 1.134ms | ✅ | `dev@d0b7de3`、`main@041eeb6`；verdict=PASS 报告 `docs/b7_rust_acceptance.md`（`test/b7-golden@1db036d`） |
 | B7-M2 | #1 主张二 jieba + M1b 首查 ≤7.5s | @dev（实现）/ @verifier（独立验收） | 满足合同 B1–B4/C1–C6/D 残余项（默认 bigram、显式切换可中止可回滚、Rust/Python 分档预算门、许可/校验和、coverage 基线重跑且不动 `min_coverage`）；M1b ≥3 轮重启 3/3 全过 | 🟨 代码已交（`86f2f11`/`1fb01da`），探针小修+正式验收中 | — |
-| B7-M3 | 合并 dev→main、部署与关闭 #1/#3/#4 | @orchestrator / @verifier / 用户（重启门） | verifier verdict=pass；合 dev 再合 main 并 push；live 文件 sha256 对齐 + gateway 重启（用户执行命令）后证据齐；3 个 issue 评论并 close，`gh issue list --state open` 为空 | ⬜ | — |
+| B7-M3 | 合并 dev→main、部署与关闭 #1/#3/#4 | @orchestrator / @verifier / 用户（重启门） | verifier verdict=pass；合 dev 再合 main 并 push；live 文件 sha256 对齐 + gateway 重启（用户执行命令）后证据齐；issue 评论并 close | 🟨 T7-ISSUE1 R1 修复中 | `dev@d0b7de3`/`main@041eeb6` 已含 #3/#4 |
+| B8-M1 | #6 service transport 准入与工具路由修复 | @designer（合同）/ @dev（实现）/ @verifier（验收） | `is_available()` 未 initialize 时只查配置（service.json 可读且 port 有效）并给非空 reason；`get_tool_schemas()` 未 initialize 返回静态完整 schema 且宿主注册路由可命中；`initialize` 失败降级不抛；模拟宿主顺序（is_available→add_provider→initialize_for_agent）测试全绿 | 🟨 合同先行，可与 B7 复验并行开发 | 分支 `feat/issue6-service` / worktree `wt-b8-service` |
+| B8-M2 | #7 install 保留 target 增补 + #8 prewarm LRU 收敛 | @designer（合同）/ @dev（实现）/ @verifier（验收） | install 对 target 多出 repo 清单的文件/目录（忽略 `__pycache__` 等缓存）保留并打印清单（或合同选定拒绝口径），`--allow-real` 同样生效、真实 home 未授权守卫不变；LRU 淘汰同步清 `warm_scope_keys`，cap 后 `len(warm_scope_keys)<=cap`、worker `missing` 可达空、45 scope/cap16 基准达标 | 🟨 合同与 RED 可先行；实现须等 B7 T7-ISSUE1 合入 `dev`（#8 改 `core/store.py`、#7 依赖 C1/C3） | worktree `wt-b8-tests` 分支 `test/b8-issues`（测试） |
 
 ## 2. 任务卡
 
@@ -30,7 +32,9 @@
 | T7-CONTRACT | @designer | @orchestrator | 无 | batch7 合同 `issues/batch7_issue1.md`（A1–A8 接口补遗、B1–B4 M1b、C1–C6 jieba） | — | `334b5be` 已核单文件 | 已落库 | ✅ |
 | T7-RUST | @dev | @verifier | — | #3 Rust 内核 + A1–A8 | — | `4199124` 已合入 `dev`/`main`；verdict=PASS（含 M1 CRLF minor 与 A7-① store str 残余，均转 T7-ISSUE1） | `docs/b7_rust_acceptance.md` | ✅ |
 | T7-GOLD | @verifier | @orchestrator | — | #4 金标/语义/tie/探针与正式验收 | — | `test/b7-golden@1db036d`（含验收报告与 `efc3997` 断言修正） | `docs/b7_rust_acceptance.md` | ✅ |
-| T7-ISSUE1 | @dev | @verifier | `feat/b7-issue1@1fb01da` 验收 FAIL 1 项（`test/b7-issue1@b416446` 报告 `docs/b7_issue1_verdict.md`） | 修复唯一阻断 RED **C2-7**：`_retokenize_run` 循环顶/行内/块后同时检查 `entry.cancel.is_set()`（或 `close()`/`retokenize_branch` 接线 `job.cancel()`），使 `entry.cancel` 置位后 job 在下一块边界置 `cancelled` 且 `done<total`；`tests/test_b7_tokenizer_branch.py` 补单测。顺手非阻断：D1 README 双语第二张 env 表旧 `interpreter probe` 行、O1 NOTES/报告注明干净树口径（jieba 7.70MB / vendor 8.31MB / staged 9.13MB，区分含 `__pycache__` 数）、O3 `close()` 先 `job.cancel(); job.wait(...)` 再关连接（注意 worker 退出后再关 SQLite 连接避免新竞态）；O2 写 NOTES 说明不改已验收 `global_ready` 逻辑 | 不改 verifier 独占测试目录、`TRACKER.md` | 新 commit + push `feat/b7-issue1` | `pytest tests/test_b7_tokenizer_branch.py -q`；merge 最新 `test/b7-issue1` 后 `run_all.py`（目标 87 PASS/0 FAIL）+ 快速回归 | 🟨 修复回路 R1（仅此 1 项 FAIL，其余 86 探针断言/628 pytest/两 gate 全 PASS） |
+| T7-ISSUE1 | @dev | @verifier | R1 修复（本地已有未提交 store/README 改动与 merge `33258de`） | 完成并提交本地 C2-7/D1/O1/O3 改动，push 新 sha | — | 本地 `core/store.py`(+24/-?) 与 README 修改尚未提交 | `pytest tests/test_b7_tokenizer_branch.py`；merge `b416446` 后 `run_all.py` 87/0 | 🟨 催提交闭环 |
+| T8-CONTRACT | @designer | @orchestrator | 无（只读核对 `origin/dev` 与 `feat/b7-issue1@1fb01da` 差异） | 新文件 `issues/batch8_issue6_7_8_contract.md`（git 跟踪）写 #6/#7/#8 可断言合同：#6 `is_available` 配置判据/`_reason` 取值（含 `unavailable_reason` 非空边界）/静态 `get_tool_schemas` 来源（复用 `adapter/provider.py` 静态定义避免两份漂移，或服务端 `tool_schemas` 校准）/`_load_info` 缓存与 `initialize` 降级；#7 差集范围（覆盖整个 target 目录与 `COPY_DIRS+COPY_FILES+plugin/ledger` 源清单，排除 `__pycache__`/`*.pyc`/`*.pyo` 与内部清单文件）、裁定「保留并打印清单」vs「拒绝」，旧 target 已删上游文件是否会被误保留问题（可用 `.tal-install-manifest.json` 记录上次已装清单区分真本地增补，首装无 manifest 的回退规则写死）；#8 核对 `self._warm_scope_keys`（L3944 property 别名）与 `entry.warm_scope_keys` 为同一集，`_publish_scope_state` 淘汰清集 + 检查 L2204/2218/2274/2342/2404/2442 全部 `warm_scope_keys` 读写点，锁序与 B1 空 scope/C2 job 协同 | 不改产品代码；不碰 `TRACKER.md` | 合同 commit hash + 路径（吸收 #7 评论勘误：非生产已删；#8 勘误：真实 session 快照 16/全库 19，非 34） | 合同评审 | 🟨 已派 |
+| T8-GOLD | @verifier | @orchestrator | T8-CONTRACT 的 #6 部分（#7/#8 细节随合同落定补全） | 在 worktree `wt-b8-tests`（分支 `test/b8-issues`）写 RED 测试/探针，全部放新目录 `tests/acceptance/b8_issues/` + 报告 `docs/b8_acceptance.md`（不改产品代码、不改旧测试目录、`TRACKER.md`）：#6 模拟宿主顺序（未 initialize `is_available()==True`（service.json 正常时）→ `add_provider` 前 `get_tool_schemas()` 非空且工具名与初始化后一致 → 初始化后静态路由不变、调用降级不抛；缺 port/坏 json/无文件 → False 且 `unavailable_reason` 非空）；#7 隔离 home target 放本地增补（根下 `start-tal.cmd`、嵌套目录与文件）重装后仍在且清单打印（或按合同拒绝断言），缓存目录不计 extras，`--allow-real` 同保护，真实 home 未授权拒绝不变；#8 cap=2 注 3+ scope `len(warm_scope_keys)<=cap`、`_build_scope_index` 调用 O(1)、worker `missing` 可达空、45 scope/cap16 总 <1s/单次 <100ms | 只用隔离临时 home/DB 副本；绝不碰真实 profile/真实库/gateway | RED 探针 commit + 当前基线失败清单 | `python3 tests/acceptance/b8_issues/run_all.py`（支持 `B8_REPO_ROOT`） | 🟨 已派 |
 
 ## 3. 阻塞与待用户确认项
 
@@ -39,9 +43,11 @@
 
 ## 4. 下一步
 
-1. 开发方在 `wt-b7-issue1`（`feat/b7-issue1`）merge `origin/test/b7-issue1@b416446`（拿 C2-7 探针与 verdict 报告），修 C2-7（及 D1/O1/O3，O2 写 NOTES）+ 补单测后 push 并在群里回新 sha 与 `@verifier`。
-2. 验收方复验 C2-7（`p2` 15/15、`run_all` 87/0）+ 关键回归（`pytest`、release gate / 必要时完整 golden gate），在 `test/b7-issue1` 更新 verdict 报告并 push。
-3. 复验 PASS 后 @orchestrator 将 `feat/b7-issue1` **和最新 `test/b7-issue1`（含探针与验收报告）** 合入 `dev` → `main` 推送，再部署 live（sha256 含 `.pyd`/`SHA256SUMS`/`vendor/jieba`），向用户交 gateway 重启命令执行 ≥3 轮 B4 采样后关闭 #1/#3/#4。
+1. **@dev 第一优先（收尾在途改动，勿丢未提交修改）**：在 `wt-b7-issue1` 核对当前未提交的 `core/store.py`（+24 行左右）与两个 README 改动是否完整（merge `33258de` 已做），在 `tests/test_b7_tokenizer_branch.py` 补上 `entry.cancel` 单测（注意提交前 `git status`/`git diff` 核查，不夹带其它文件），跑 C2-7 与 `run_all` 全绿后 commit + push 新 sha 并 `@verifier` 复验。
+2. **@designer**：并行写 T8-CONTRACT（`issues/batch8_issue6_7_8_contract.md`），#6 部分优先成稿。
+3. **@dev 第二优先（T7-ISSUE1 已 push 后、等复验期间做 #6）**：在 `D:\hermes-workspace\wt-b8-service`（分支 `feat/issue6-service`）按 T8-CONTRACT #6 实现（与 `feat/b7-issue1` 文件面零重叠：`adapter/service_provider.py` 等），merge `test/b8-issues` 探针自测后 push 交 verifier；随后再按顺序接 #7（待 T7-ISSUE1 合 dev 后切分支）与 #8（同样基于含 T7-ISSUE1 的最新 dev 切 `feat/issue8-lru`）。
+4. **@verifier**：① 收到 R1 新 sha 后优先复验 T7-ISSUE1（C2-7 + run_all 87/0 + 关键回归）并更新 verdict 报告；② 间隙在 `wt-b8-tests`（`test/b8-issues`）完成 T8-GOLD RED 探针。
+5. T7-ISSUE1 复验 PASS 后 @orchestrator 立即合 `feat/b7-issue1` + 最新 `test/b7-issue1` 进 `dev`→`main` 并推远端（#8 与 #7 实现分支据此切出），统一安排部署与重启门关闭全部已达标 issue；#6/#7/#8 过验后同样并入 main、同一次部署生效（避免多次重启 gateway）。
 
 ## 5. 已裁决事项
 
@@ -62,3 +68,4 @@
 - 2026-12-30 @orchestrator：T7-RUST `4199124` + `test/b7-golden@1db036d` 正式验收 **PASS**（冻结语料 list 中位 86.246ms）。干净合并 `feat/b7-rust-kernel` 与 `test/b7-golden` 入 `dev`，合并树与 verifier 验收树 `f091074` **diff 为空**；推 `dev@d0b7de3`、`main@041eeb6`。建 `wt-b7-issue1`/`feat/b7-issue1` 并派 T7-ISSUE1，新增 #裁决-7。
 - 2026-12-30 @orchestrator：T7-ISSUE1 交付 `86f2f11`/`1fb01da`（已合 `test/b7-issue1@2b2f8fd`，相对探针 commit 对独占测试目录零改动）。开发方自测 pytest 628 passed、两 gate PASS；p5（`_warm_arm` 少参）与 p6（staging 未 mkdir）为探针缺陷，转验收方修正并做独立正式验收。
 - 2026-12-30 @orchestrator：T7-ISSUE1 首轮正式验收（`test/b7-issue1@b416446`）verdict=FAIL，唯一阻断 RED 为 **C2-7**（`entry.cancel` 未使 `RetokenizeJob` 在块边界停止，实测继续跑完 120/120 `state=done`）；其余 86 探针断言、628 pytest、两 gate 全 PASS。派开发方修复回路 R1（并处理 D1/O1/O3，O2 写文档）。
+- 2026-12-31 @orchestrator：用户告知新增 issue。核实远端 open = **#1 #3 #4 #6 #7 #8**：新 #6（`LEDGER_TRANSPORT=service` 下 `is_available` 依赖 `initialize` + 注册时静态 schema 为空致路由缺失）、#7（`install.py` rmtree 无差别删 target 侧 repo 不 ship 增补；注意 T7-ISSUE1 已解决 jieba vendor 与 `tokenizer_branch` 列，剩余为集合保留/install 差集模型）、#8（LRU 淘汰不清 `warm_scope_keys` 致 prewarm 不收敛；`self._warm_scope_keys` L3944 为 `entry.warm_scope_keys` property 别名）。保存原文+勘误评论到 `docs/incoming/2026-12-31/`，建 `wt-b8-service`/`wt-b8-tests` worktree，排期：#6 可与 R1 复验并行，#7/#8 实现排在 T7-ISSUE1 合 dev 后。发现开发方 R1 本地有未提交改动，催闭环提交。
