@@ -93,3 +93,26 @@ def test_runs_with_socket_blocked(tmp_path):
 
 def test_python_version_floor():
     assert sys.version_info >= (3, 11)
+
+
+def test_adapter_tool_schemas_has_no_core_or_vendor_imports():
+    """Issue #6: adapter/tool_schemas.py is the single static source of the 8
+    ledger tool schemas and must stay importable by the thin service adapter
+    (copy/typing only — no core/vendor/agent/socket imports)."""
+    path = ROOT / "adapter" / "tool_schemas.py"
+    assert path.is_file()
+    banned = ("core", "vendor", "agent", "socket", "http", "urllib", "requests")
+    offenders = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("import ", "from ")):
+            mod = stripped.split()[1].split(".")[0]
+            if mod in banned:
+                offenders.append(stripped)
+    assert not offenders, offenders
+    from adapter.tool_schemas import TOOL_SCHEMAS, tool_schemas
+
+    assert len(TOOL_SCHEMAS) == 8
+    assert tool_schemas() == TOOL_SCHEMAS
+    assert tool_schemas() is not TOOL_SCHEMAS  # deep copy
+

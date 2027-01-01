@@ -101,6 +101,50 @@ class ServiceClient:
                 self._tls.conn = None
             return self._info
 
+    def config_status(self) -> tuple[dict[str, Any] | None, str]:
+        """Config-only availability check (NO network, issue #6).
+
+        The host gates activation with ``provider.is_available()`` BEFORE
+        ``initialize()`` runs (and ``hermes memory status`` never initializes),
+        so availability must be a pure "is this client configured?" question:
+        ``service.json`` exists, parses as a JSON object and carries a usable
+        loopback ``port``. The answer never touches the socket.
+
+        Returns ``(info, "")`` when configured, else ``(None, reason)`` where
+        ``reason`` is a non-empty human-readable string (never raises).
+        Reads through ``_load_info()`` so an unchanged file is served from the
+        mtime-keyed cache.
+        """
+        path = self._path()
+        try:
+            info = self._load_info()
+        except FileNotFoundError:
+            return None, (
+                f"ledger service not configured: {path} does not exist "
+                "(start it with `python -m service run`)"
+            )
+        except Exception as exc:  # bad json / unreadable / not a dict
+            return None, (
+                f"ledger service config unreadable: {path}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        if not isinstance(info, dict):
+            return None, f"ledger service config invalid: {path} is not a JSON object"
+        port = info.get("port")
+        port_ok = False
+        if isinstance(port, bool):
+            port_ok = False
+        elif isinstance(port, int):
+            port_ok = 1 <= port <= 65535
+        elif isinstance(port, str) and port.strip().isdigit():
+            port_ok = 1 <= int(port.strip()) <= 65535
+        if not port_ok:
+            return None, (
+                f"ledger service config invalid: port={port!r} in {path} "
+                "(expected an integer 1..65535)"
+            )
+        return info, ""
+
     def identity(self) -> tuple[int, int] | None:
         """(pid, port) from service.json, or None; a changed identity means the
         service restarted and every instance id is gone."""

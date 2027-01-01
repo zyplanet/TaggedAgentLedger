@@ -557,11 +557,20 @@ def test_compat_missing_fields_and_unknown_fields(service_server, tmp_path):
         def identity(self):
             return None  # same signature as ServiceClient.identity(); fail-open path
 
+        def config_status(self):
+            # issue #6: is_available() asks the client for config status only
+            return {"port": 1}, ""
+
     prov = ServiceLedgerProvider()
     prov._client = _FakeClient()
+    # issue #6: the static schema list is non-empty BEFORE initialize(); a
+    # service response without tool_schemas (older service) keeps the static
+    # list instead of wiping the host's tool routing snapshot.
+    static_schemas = prov.get_tool_schemas()
+    assert any(s["name"] == "memory_search" for s in static_schemas)
     prov.initialize("s1", hermes_home=str(tmp_path), cwd="C:/work/alpha")
     assert prov.is_available() is True
-    assert prov.get_tool_schemas() == []
+    assert prov.get_tool_schemas() == static_schemas
     assert prov.system_prompt_block() == ""
     assert prov.backup_paths() == []
     # new adapter sending unknown param to older service: server ignores it
@@ -575,3 +584,81 @@ def test_compat_missing_fields_and_unknown_fields(service_server, tmp_path):
         token=state.token,
     )
     assert status2 == 200 and payload2["ok"] is True
+
+
+# -- issue #6: availability before initialize + static tool schemas ----------
+
+def test_issue6_is_available_is_config_only_before_initialize(tmp_path, monkeypatch):
+    """Host contract: is_available() checks config/deps only (no network, no
+    initialize()); an empty unavailable_reason() is never produced."""
+    pytest.importorskip("agent.memory_provider")
+    from adapter.service_provider import ServiceLedgerProvider
+
+    sj = tmp_path / "service.json"
+    monkeypatch.setenv("LEDGER_SERVICE_JSON", str(sj))
+    monkeypatch.delenv("LEDGER_SERVICE_PORT", raising=False)
+
+    prov = ServiceLedgerProvider()
+    # 1) not configured yet -> False + non-empty reason (no empty warning)
+    assert prov.is_available() is False
+    assert prov.unavailable_reason().strip() != ""
+
+    # 2) valid service.json (port only, service NOT running) -> True, still no
+    #    network call and no initialize() needed
+    sj.write_text(json.dumps({"pid": 1234, "port": 38123}), encoding="utf-8")
+    prov2 = ServiceLedgerProvider()
+    assert prov2.is_available() is True
+    assert prov2.unavailable_reason() == ""
+
+    # 3) malformed json -> False + non-empty reason
+    sj.write_text("{not json", encoding="utf-8")
+    prov3 = ServiceLedgerProvider()
+    assert prov3.is_available() is False
+    assert prov3.unavailable_reason().strip() != ""
+
+    # 4) bad/missing port -> False + non-empty reason
+    sj.write_text(json.dumps({"pid": 1234, "port": 0}), encoding="utf-8")
+    prov4 = ServiceLedgerProvider()
+    assert prov4.is_available() is False
+    assert "port" in prov4.unavailable_reason()
+
+    # 5) static schemas are non-empty before initialize, same source as the
+    #    in-proc provider
+    from adapter.provider import LedgerProvider
+
+    static = prov4.get_tool_schemas()
+    assert [s["name"] for s in static] == [s["name"] for s in LedgerProvider().get_tool_schemas()]
+    assert "memory_search" in [s["name"] for s in static]
+
+
+def test_issue6_host_order_is_available_then_route_then_initialize(service_server, tmp_path):
+    """Host order (agent_init_memory_provider): is_available() gate -> snapshot
+    get_tool_schemas() into the routing table -> initialize(). All three must
+    work in that order and the routed tools must run against the service."""
+    pytest.importorskip("agent.memory_provider")
+    from adapter.service_provider import ServiceLedgerProvider
+
+    _state, _httpd = service_server
+    prov = ServiceLedgerProvider()
+    # 1) gate: available BEFORE initialize
+    assert prov.is_available() is True
+    assert prov.unavailable_reason() == ""
+    # 2) routing snapshot taken before initialize (as MemoryManager.add_provider)
+    route = {s["name"]: prov for s in prov.get_tool_schemas()}
+    assert route.get("memory_search") is prov and "memory_add" in route
+    # 3) initialize + routed tool call
+    prov.initialize(
+        "s6", hermes_home=str(tmp_path), platform="cli", agent_context="primary",
+        cwd=str(tmp_path),
+    )
+    # the host dispatches through the routed provider: provider.handle_tool_call
+    out = json.loads(route["memory_add"].handle_tool_call(
+        "memory_add",
+        {"kind": "fact", "tags": ["project:alpha"], "text": "服务 路由 可用性 契约 测试"},
+    ))
+    assert out.get("ok") is True
+    res = json.loads(route["memory_search"].handle_tool_call(
+        "memory_search", {"query": "服务 路由 可用性 契约"}
+    ))
+    assert res.get("count", 0) >= 1
+    prov.shutdown()

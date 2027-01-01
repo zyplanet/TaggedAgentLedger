@@ -36,6 +36,7 @@ from typing import Any, Optional
 from agent.memory_provider import MemoryProvider, RecallStatus
 
 from adapter.topics import heuristic_topics, project_slug, resolve_project
+from adapter.tool_schemas import tool_schemas
 from core import lifecycle
 from core.models import Evidence, TieredResult
 from core.obs import api as _obs_api
@@ -1590,106 +1591,9 @@ class LedgerProvider(MemoryProvider):
     # -- tools ---------------------------------------------------------------
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "name": "memory_search",
-                "description": "Search the ledger memory store (scope-filtered BM25; no embeddings).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "What to look for. Queries over 2000 characters are head/tail truncated.",
-                        },
-                        "project": {"type": "string", "description": "Project scope; '*' searches every project."},
-                        "tags": {"type": "array", "items": {"type": "string"}, "description": "Extra tag filter (OR)."},
-                        "kind": {"type": ["string", "array"], "description": "Restrict to one or more kinds."},
-                        "include_superseded": {"type": "boolean", "default": False},
-                        "tiers": {"type": "boolean", "default": False, "description": "Use the four-tier search."},
-                        "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
-                    },
-                    "required": ["query"],
-                },
-            },
-            {
-                "name": "memory_add",
-                "description": "Store one memory. kind and tags are required and have no defaults.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "kind": {
-                            "type": "string",
-                            "enum": ["decision", "fact", "preference", "procedure", "entity", "raw_turn"],
-                        },
-                        "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                        "text": {"type": "string"},
-                        "project": {"type": "string"},
-                    },
-                    "required": ["kind", "tags", "text"],
-                },
-            },
-            {
-                "name": "memory_supersede",
-                "description": "Redirect an outdated memory to its replacement (keeps the old row indexed).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "old_id": {"type": "string"},
-                        "new_id": {"type": "string"},
-                    },
-                    "required": ["old_id", "new_id"],
-                },
-            },
-            {
-                "name": "memory_delete",
-                "description": "Archive a memory to the graveyard (restorable).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "memory_id": {"type": "string"},
-                        "reason": {"type": "string", "default": "manual"},
-                    },
-                    "required": ["memory_id"],
-                },
-            },
-            {
-                "name": "memory_restore",
-                "description": "Restore one memory from the graveyard (by id, or newest of a session).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "memory_id": {"type": "string"},
-                        "session_id": {"type": "string"},
-                    },
-                },
-            },
-            {
-                "name": "memory_duplicates",
-                "description": "Report exact-duplicate groups (never merges).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"min_size": {"type": "integer", "default": 2, "minimum": 2}},
-                },
-            },
-            {
-                "name": "memory_decay",
-                "description": "Decay weights and prune under-weighted rows (guarded; dry_run defaults to true).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "dry_run": {"type": "boolean", "default": True},
-                        "factor": {"type": "number", "default": 0.95},
-                        "floor": {"type": "number", "default": 0.2},
-                        "max_fraction": {"type": "number", "default": 0.5},
-                    },
-                },
-            },
-            {
-                "name": "memory_stats",
-                "description": "Store counts, ledger size, disk bytes, tokenizer branch and last recall details.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        ]
+        # Single static source shared with the service adapter (issue #6):
+        # adapter/tool_schemas.py (kept in sync with the server tool list).
+        return tool_schemas()
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
         args = args if isinstance(args, dict) else {}
