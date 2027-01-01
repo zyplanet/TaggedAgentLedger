@@ -101,18 +101,26 @@ ENV_WARM_WAIT_MS = "LEDGER_WARM_WAIT_MS"
 # (= min(7000, 7000-400) = 6600ms) is ~4.4M tokens; beyond that the first
 # search degrades by design and the background build self-heals.
 WARM_COST_MS_PER_1K_TOKENS = 1.2
+# Contract C4: the same model priced for the Rust backend (measured ~0.072
+# ms/1k index tokens on the reference box; 0.25 is ~3.5x that upper bound, the
+# same conservative direction as the python 1.2 constant above). Selected per
+# build by `_backend.backend().probe()` -> `warm_cost_backend` in stats.
+WARM_COST_MS_PER_1K_TOKENS_RUST = 0.25
 _LOG = logging.getLogger(__name__)
 
 
-def est_build_ms(tokens: int) -> float:
+def est_build_ms(tokens: int, *, rust: bool = False) -> float:
     """Estimated cold index build cost for ``tokens`` index tokens.
 
-    ``ceil(tokens / 1000) * WARM_COST_MS_PER_1K_TOKENS``; pure (module constant
-    read at call time so tests can monkeypatch the calibration)."""
+    ``ceil(tokens / 1000) * WARM_COST_MS_PER_1K_TOKENS[_RUST]``; pure (module
+    constants read at call time so tests can monkeypatch the calibration).
+    ``rust=False`` (default) keeps the python-backend pricing.
+    """
     n = int(tokens or 0)
     if n <= 0:
         return 0.0
-    return math.ceil(n / 1000) * WARM_COST_MS_PER_1K_TOKENS
+    per_1k = WARM_COST_MS_PER_1K_TOKENS_RUST if rust else WARM_COST_MS_PER_1K_TOKENS
+    return math.ceil(n / 1000) * per_1k
 # Wall-clock budget for ONE search entry (tiered_search / search), measured
 # from the entry call: prepare wait + search-lock wait + per-tier checkpoints
 # all live under it (host joins prefetch for 8s; 7000 leaves ~1s for the rest
@@ -127,6 +135,26 @@ ENTRY_BUDGET_MAX_MS = 30000.0
 # global evidence). Nominal call ceiling = ENTRY_BUDGET_MS + reserve = 7400ms;
 # prepare's own overshoot is bounded by one 20ms wait slice (batch2c).
 ENTRY_GLOBAL_RESERVE_MS = 400.0
+# Contract C2: rows per transaction in the retokenize background job (branch
+# switch / rollback). A chunk is one tx() with tokens + token_branch written
+# together, so a cancelled job never leaves an inconsistent row behind.
+RETOKENIZE_CHUNK = 200
+
+# -- M1b (issue #1, contract B2): scope wait cap + frozen layering invariants --
+# After the global index is published, waiting for the remaining scope indexes
+# gets at most this much EXTRA time (still truncated by the prepare ceiling):
+#   scope_deadline = min(global_ready_at + SCOPE_WAIT_CAP_MS, prep_deadline)
+# The global phase keeps the full PREPARE_WAIT_CEIL_MS (global readiness is the
+# only switch between evidence and the zero-evidence degrade, so it must not be
+# compressed); the scope phase no longer drags prepare out to the full 6600ms
+# before degrading. Module constants (not env); tests may monkeypatch.
+SCOPE_WAIT_CAP_MS = 2500.0
+# Frozen layering invariants (tests assert these exact relations):
+#   PREPARE_WAIT_CEIL_MS == LedgerStore._warm_budget_ms() == 6600 (default env)
+#   HARD_CEIL_MS == ENTRY_BUDGET_MS + ENTRY_GLOBAL_RESERVE_MS == 7400
+#   HARD_CEIL_MS + 20 (one wait slice overshoot) < 7500 (exit gate) < 8000 (host join)
+PREPARE_WAIT_CEIL_MS = min(DEFAULT_WARM_WAIT_MS, ENTRY_BUDGET_MS - ENTRY_GLOBAL_RESERVE_MS)
+HARD_CEIL_MS = ENTRY_BUDGET_MS + ENTRY_GLOBAL_RESERVE_MS
 # Degraded exits (prepare timeout / global-only / lock timeout) cap the global
 # tier's candidate scoring to a deterministic floor so the degenerate global
 # pass fits the 400ms reserve (measured: top_k=1500 ~116ms p50 vs full 6976
@@ -469,6 +497,91 @@ def budget_cap(
     return int(sum(int(b) for b, active in zip(budgets, active_flags, strict=True) if active))
 
 
+class RetokenizeJob:
+    """Abortable, resumable branch-switch job (contract C2).
+
+    One worker thread walks ``memories`` rows whose ``token_branch`` differs
+    from ``target``, re-tokenises them with the target branch's index_fn and
+    writes ``tokens`` + ``token_branch`` in the SAME transaction per chunk
+    (``RETOKENIZE_CHUNK`` rows). Resumable: rows already on ``target`` are
+    skipped; a cancelled job leaves a consistent partial migration.
+    ``done_count`` counts rows migrated by THIS job; ``total`` is the COUNT of
+    stale rows taken when the job started.
+    """
+
+    def __init__(self, store: "LedgerStore", target: str, total: int) -> None:
+        self._store = store
+        self.target = target
+        self.total = int(total)
+        self.done_count = 0
+        self.state = "running"  # running | done | cancelled | failed
+        self.error = ""
+        self.started_at = time.time()
+        self.finished_at: float | None = None
+        self._cancel = threading.Event()
+        self._finished = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def cancel(self) -> None:
+        """Ask the worker to stop at the next chunk boundary."""
+        self._cancel.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until the job leaves ``running``; True when it finished."""
+        if not self._finished.wait(timeout=timeout):
+            return False
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.2)
+        return True
+
+    def status(self) -> dict:
+        return {
+            "target": self.target,
+            "state": self.state,
+            "done": int(self.done_count),
+            "total": int(self.total),
+        }
+
+
+class _EmptyScopeIndex:
+    """Ready marker for a requested scope with ZERO snapshot members.
+
+    Contract B1: such a scope is ready immediately and no 0-row index is ever
+    built (``build_index`` is not called at all). Everything downstream only
+    needs ``len() == 0``: the scope tier reports ``searched=0`` with a
+    zero-value trace and the rollover/reconciliation identities keep holding.
+    """
+
+    __slots__ = ()
+    _rs_kernel = None
+    _ledger_fuzzy = None
+
+    def __len__(self) -> int:
+        return 0
+
+    def __bool__(self) -> bool:
+        return True
+
+    def search(self, query: str, top_k: int = 10):  # pragma: no cover - len()==0 exits earlier
+        return []
+
+    def doc_ids(self) -> list[str]:
+        return []
+
+    def total_len(self) -> int:
+        return 0
+
+    def doc_len(self, doc_id: str):
+        return None
+
+    def doc_term_counts(self, doc_id: str):
+        return None
+
+
+_EMPTY_SCOPE_INDEX = _EmptyScopeIndex()
+
+
 class LedgerStore:
     """Facade over one SQLite database (default: ``%LOCALAPPDATA%\\hermes-memory\\ledger.db``)."""
 
@@ -560,6 +673,17 @@ class LedgerStore:
         if self._closed:
             return
         self._closed = True
+        # O3 (C2): stop an active retokenize job at its next chunk boundary
+        # BEFORE the connection goes away — otherwise the worker would hit a
+        # closed connection and the job would end as 'failed' instead of
+        # 'cancelled'. Rows already written stay consistent and the next store
+        # on this db resumes the switch. If the worker does not exit within 5s
+        # the old safe path applies (its exception handler records 'failed';
+        # rows stay consistent and resumable).
+        job = getattr(self, "_retokenize_job", None)
+        if job is not None and job.state == "running":
+            job.cancel()
+            job.wait(5.0)
         with self._conn_lock:
             try:
                 self.conn.close()
@@ -694,30 +818,176 @@ class LedgerStore:
         self._last_state = state
         return state
 
+    def _build_global_index(self, order, tokens, stored=None, exclude=None):
+        """Build the global/base index over ``order`` (contract A7-① / D).
+
+        A row whose stored ``token_branch`` equals the active branch hands its
+        persisted ``memories.tokens`` string straight to
+        ``retrieval.build_index`` (the kernel splits it on Python whitespace;
+        no join/split round trip on this side). Rows recomputed in memory (or
+        without a stored string) pass their token list — the index accepts
+        both shapes, including mixed items. ``state.tokens`` stays a list.
+        """
+        if stored is None:
+            stored = self._fetch_tokens(order)
+        prepared: list[tuple[str, object]] = []
+        exclude = exclude or ()
+        for mid in order:
+            if mid in exclude:
+                continue
+            tok_str, tok_branch = stored.get(mid, ("", ""))
+            if tok_str and tok_branch == self._branch:
+                prepared.append((mid, tok_str))
+            else:
+                toks = tokens.get(mid)
+                if toks is None:
+                    continue
+                prepared.append((mid, toks))
+        return retrieval.build_index(prepared, force_branch=self._force_branch)
+
+    # -- contract C2: branch switch / rollback as an abortable job ----------
+    def _retokenize_slot(self):
+        lock = getattr(self, "_retok_lock", None)
+        if lock is None:
+            lock = self._retok_lock = threading.Lock()
+        return lock
+
+    def retokenize_branch(self, target: str) -> RetokenizeJob:
+        """Start or return the background branch-switch job (contract C2).
+
+        ``target`` is ``"bigram"`` or ``"jieba"`` (ValueError otherwise). While
+        a job with the SAME target is running a second call returns that same
+        job object (one job per store at a time); a job with a different
+        target waits for the running one to finish first (the running job is
+        cancelled). The caller still does the usual prewarm wait/degrade: the
+        switch itself is never an inline non-cancellable loop.
+        """
+        if target not in ("bigram", "jieba"):
+            raise ValueError(f"retokenize target must be 'bigram' or 'jieba', got {target!r}")
+        lock = self._retokenize_slot()
+        with lock:
+            job = getattr(self, "_retokenize_job", None)
+            if job is not None and job.state == "running":
+                if job.target == target:
+                    return job
+                job.cancel()
+                job.wait(30.0)
+            with self._conn_lock:
+                total = int(
+                    self.conn.execute(
+                        "SELECT COUNT(*) FROM memories WHERE token_branch IS NULL OR token_branch != ?",
+                        (target,),
+                    ).fetchone()[0]
+                )
+            job = RetokenizeJob(self, target, total)
+            if total == 0:
+                job.state = "done"
+                job.finished_at = time.time()
+                job._finished.set()
+                self._retokenize_job = job
+                return job
+            thread = threading.Thread(
+                target=self._retokenize_run, args=(job, target),
+                name=f"ledger-retokenize-{target}", daemon=True,
+            )
+            job._thread = thread
+            self._retokenize_job = job
+            thread.start()
+            return job
+
+    def retokenize_status(self) -> dict | None:
+        """Snapshot of the current/last retokenize job (None before any)."""
+        job = getattr(self, "_retokenize_job", None)
+        return job.status() if job is not None else None
+
+    def _retokenize_run(self, job: RetokenizeJob, target: str) -> None:
+        """Worker body: chunked re-tokenisation, one tx per chunk (C2)."""
+        entry = self._entry
+        # contract C2: the job stops at the next chunk boundary when EITHER the
+        # job itself is cancelled OR the registry entry's cancel event fires
+        # (entry.cancel is what the prewarm worker / release uses; e.g. a
+        # branch-switch prewarm being cancelled or the store closing).
+        def _stopped() -> bool:
+            return job._cancel.is_set() or entry.cancel.is_set()
+
+        try:
+            index_fn, _ = retrieval.tokenizers(target)
+            batch = max(1, int(RETOKENIZE_CHUNK))
+            while True:
+                if _stopped():
+                    job.state = "cancelled"
+                    break
+                with self._conn_lock:
+                    rows = self.conn.execute(
+                        "SELECT id, text, index_text FROM memories"
+                        " WHERE token_branch IS NULL OR token_branch != ?"
+                        " ORDER BY rowid LIMIT ?",
+                        (target, batch),
+                    ).fetchall()
+                if not rows:
+                    job.state = "done"
+                    break
+                updates: list[tuple[str, str, str]] = []
+                for r in rows:
+                    if _stopped():
+                        break
+                    # same source the write path uses: index_text (emoji
+                    # skeleton) when present, raw text otherwise
+                    toks = index_fn(r["index_text"] or r["text"] or "")
+                    updates.append((" ".join(toks), target, r["id"]))
+                if updates:
+                    # tokens + token_branch in ONE transaction per chunk: no
+                    # row is ever left with new tokens and the old branch tag
+                    with self.tx() as conn:
+                        conn.executemany(
+                            "UPDATE memories SET tokens = ?, token_branch = ? WHERE id = ?",
+                            updates,
+                        )
+                    job.done_count += len(updates)
+                _yield_gil()
+                if _stopped():
+                    job.state = "cancelled"
+                    break
+                if len(rows) < batch:
+                    job.state = "done"
+                    break
+        except Exception as exc:  # noqa: BLE001 - job state carries the failure
+            job.state = "failed"
+            job.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            job.finished_at = time.time()
+            try:
+                # the migrated rows invalidate every published index: mark this
+                # store dirty (bumps write_gen) and drop cached scope indexes
+                # so the next prepare/search rebuilds for the target branch
+                self._store_dirty = True
+                entry.write_gen += 1
+                entry.last_writer = getattr(self, "_writer_token", "")
+                self._clear_scopes()
+            except Exception:  # noqa: BLE001 - never leave the job un-finished
+                pass
+            job._finished.set()
+
     def _full_state_from_db(self, new_order, new_meta, build_ms_seed: float = 0.0):
         """Fresh immutable base from the DB rows (small stores / branch switch)."""
         rows_map = self._fetch_rows(new_order)
         stored = self._fetch_tokens(new_order)
-        index_fn, _ = retrieval.tokenizers(self._force_branch)
         tokens: dict[str, list[str]] = {}
-        recomputed: list[tuple[str, list[str]]] = []
+        stale: set[str] = set()
         for mid in new_order:
             tok_str, tok_branch = stored.get(mid, ("", ""))
             if tok_str and tok_branch == self._branch:
                 tokens[mid] = tok_str.split()
             else:
-                mem = rows_map.get(mid)
-                if mem is None:
-                    continue
-                toks = index_fn(mem.index_text or mem.text)
-                tokens[mid] = toks
-                recomputed.append((mid, toks))
-        if recomputed:
-            try:
-                self._persist_tokens(recomputed)
-            except Exception:
-                pass
-        base = self._build_scope_index(list(new_order), tokens)
+                # Contract C2: branch switch rows go through the abortable
+                # RetokenizeJob (never an inline loop here). They stay out of
+                # this build; the job marks the store dirty when it finishes.
+                if mid in rows_map:
+                    tokens[mid] = []
+                    stale.add(mid)
+        base = self._build_global_index(new_order, tokens, stored, exclude=stale)
+        if stale:
+            self.retokenize_branch(self._branch)
         return rows_map, tokens, base, base
 
     def _publish_from_meta(self, meta_rows, dv, *, reason: str, force_full: bool = False) -> IndexState:
@@ -1579,14 +1849,34 @@ class LedgerStore:
         plan = self._plan_sync()
         global_ready = plan != "full"
 
+        scope_cap_s = float(SCOPE_WAIT_CAP_MS) / 1000.0
+        global_ready_at: float | None = None
+
         def observe() -> frozenset:
             """Refresh in-memory readiness (no SQL) and return ready scopes."""
-            nonlocal global_ready
+            nonlocal global_ready, global_ready_at
             if not global_ready and self._index is not None and not self._dirty:
                 # a published (immutable) global state exists, either from the
                 # phase-1 worker install or from publish-on-write
                 global_ready = True
+            if global_ready and global_ready_at is None:
+                global_ready_at = time.perf_counter()
             return frozenset(k for k in requested if k in self._scope_cache)
+
+        def active_deadline() -> float | None:
+            """Wait deadline in force right now (contract B2 layering).
+
+            Before the global index is ready the full prepare ceiling applies
+            (global readiness is the only switch between evidence and the
+            zero-evidence degrade). Once global IS ready, waiting for the
+            remaining scope indexes is capped at ``SCOPE_WAIT_CAP_MS`` extra:
+            ``min(global_ready_at + SCOPE_WAIT_CAP_MS, prepare deadline)``.
+            """
+            if deadline is None:
+                return None
+            if global_ready and global_ready_at is not None:
+                return min(deadline, global_ready_at + scope_cap_s)
+            return deadline
 
         def build(timed_out: bool, ready: frozenset) -> PrepareOutcome:
             return PrepareOutcome(
@@ -1601,12 +1891,14 @@ class LedgerStore:
             ready = observe()
             if global_ready and len(ready) == len(requested):
                 return build(False, ready)
-            remaining = None if deadline is None else deadline - time.perf_counter()
+            cur_deadline = active_deadline()
+            remaining = None if cur_deadline is None else cur_deadline - time.perf_counter()
             if remaining is not None and remaining <= 0.0:
                 return build(True, ready)
             if not self._warming:
                 self.start_prewarm(scopes)
-                remaining = None if deadline is None else deadline - time.perf_counter()
+                cur_deadline = active_deadline()
+                remaining = None if cur_deadline is None else cur_deadline - time.perf_counter()
                 ready = observe()
                 if global_ready and len(ready) == len(requested):
                     return build(False, ready)
@@ -1617,11 +1909,12 @@ class LedgerStore:
             ready = observe()
             if global_ready and len(ready) == len(requested):
                 return build(False, ready)
-            if deadline is not None and time.perf_counter() >= deadline:
+            cur_deadline = active_deadline()
+            if cur_deadline is not None and time.perf_counter() >= cur_deadline:
                 return build(True, ready)
             if progressed and not self._warming and remaining is not None:
                 # Worker ended without covering the request: do not spin.
-                pause = min(0.005, max(0.0, deadline - time.perf_counter()))
+                pause = min(0.005, max(0.0, cur_deadline - time.perf_counter()))
                 if pause > 0.0:
                     time.sleep(pause)
 
@@ -2087,30 +2380,29 @@ class LedgerStore:
             rows = self._select_rows()
         rows_map = {m.id: m for m in rows}
         stored_tokens = self._fetch_tokens(new_order)
-        index_fn, _ = retrieval.tokenizers(self._force_branch)
         tokens: dict[str, list[str]] = {}
-        prepared: list[tuple[str, list[str]]] = []
-        recomputed: list[tuple[str, list[str]]] = []
+        stale: set[str] = set()
         for mid in new_order:
             mem = rows_map.get(mid)
             if mem is None:
                 continue
-            meta = new_meta.get(mid)
             tok_str, tok_branch = stored_tokens.get(mid, ("", ""))
             if tok_str and tok_branch == self._branch:
-                toks = tok_str.split()
+                tokens[mid] = tok_str.split()
             else:
-                toks = index_fn(mem.index_text or mem.text)
-                recomputed.append((mid, toks))
-                if meta is not None:
-                    new_meta[mid] = (meta[0], meta[1], meta[2], meta[3], self._branch)
-            tokens[mid] = toks
-            prepared.append((mid, toks))
-        if recomputed:
-            self._persist_tokens(recomputed)
+                # Contract C2: rows not on the active branch are re-tokenised
+                # by the abortable background RetokenizeJob, never by an
+                # inline loop inside the sync path. They are left out of this
+                # build; the job marks the store dirty when it finishes.
+                tokens[mid] = []
+                stale.add(mid)
         self._rows = rows_map
         self._tokens = tokens
-        self._index = retrieval.build_index(prepared, force_branch=self._force_branch)
+        self._index = self._build_global_index(
+            new_order, tokens, stored_tokens, exclude=stale
+        )
+        if stale:
+            self.retokenize_branch(self._branch)
         self._row_order = list(new_order)
         self._snapshot = new_meta
         self._data_version = dv
@@ -2144,6 +2436,19 @@ class LedgerStore:
         right = ",".join(kinds_key or ()) or "*"
         return f"{left}|{right}"
 
+    @staticmethod
+    def _warm_cost_rust() -> bool:
+        """True when the scoring backend probes as Rust (contract C4).
+
+        One probe per process (the backend caches it); a probe failure latches
+        fallback-import/abi and the model falls back to the python pricing,
+        which is exactly the configuration the C4 gate calls out.
+        """
+        try:
+            return bool(_backend.backend().probe())
+        except Exception:  # noqa: BLE001 - never let pricing break prewarm
+            return False
+
     def _warm_plan(self, order, meta_snap, tok_snap, keys):
         """Token-priced prewarm plan over an in-memory snapshot (O(rows x keys)).
 
@@ -2151,7 +2456,10 @@ class LedgerStore:
         ``scored = [(est_scope_ms, label, key, scope_tokens), ...]`` sorted by
         ``(est_scope_ms asc, label)`` - the deterministic P2 scope order (small
         tiers land first, the big ones last; independent of set hash order).
+        The cost model is priced for the backend that will actually build
+        (``_warm_cost_rust()`` -> ``WARM_COST_MS_PER_1K_TOKENS_RUST``).
         """
+        rust = self._warm_cost_rust()
         tokens_global = sum(len(tok_snap.get(mid, ())) for mid in order)
         scored = []
         for key in keys:
@@ -2163,9 +2471,9 @@ class LedgerStore:
                 for mid in order
                 if mid in meta_snap and self._meta_in_scope(meta_snap[mid], tags_key, kinds_key)
             )
-            scored.append((est_build_ms(scope_tokens), self._scope_label(key), key, scope_tokens))
+            scored.append((est_build_ms(scope_tokens, rust=rust), self._scope_label(key), key, scope_tokens))
         scored.sort(key=lambda item: (item[0], item[1]))
-        est_global = est_build_ms(tokens_global)
+        est_global = est_build_ms(tokens_global, rust=rust)
         est_scopes = float(sum(item[0] for item in scored))
         return int(tokens_global), est_global, est_scopes, scored
 
@@ -2177,13 +2485,25 @@ class LedgerStore:
         entry.warm_est_global_ms = round(float(est_global), 3)
         entry.warm_est_scopes_ms = round(float(est_scopes), 3)
         entry.warm_over_budget = bool(over)
+        entry.warm_cost_backend = "rust" if self._warm_cost_rust() else "python"
         entry.warm_scope_order = [item[1] for item in scored]
         if over and not entry.warm_over_budget_warned:
             entry.warm_over_budget_warned = True
+            # C4 ruling: jieba on the python backend is over capacity (6747.6 >
+            # 6600). Surface it loudly and keep running the requested branch --
+            # never auto-roll-back to bigram (operator fixes the artifact or
+            # switches the branch by hand; README/NOTES say so).
+            hint = (
+                " (tokenizer_branch=%s on the %s backend: fix the Rust artifact or switch "
+                "LEDGER_TOKENIZER_BRANCH=bigram manually; no automatic rollback)"
+                % (self._branch, entry.warm_cost_backend)
+                if self._branch == "jieba"
+                else ""
+            )
             _LOG.warning(
                 "ledger prewarm over budget: est_global_ms=%.1f > budget_ms=%.0f "
-                "(tokens_global=%d, est_scopes_ms=%.1f, scopes=%d); background build continues",
-                est_global, budget_ms, tokens_global, est_scopes, len(scored),
+                "(tokens_global=%d, est_scopes_ms=%.1f, scopes=%d); background build continues%s",
+                est_global, budget_ms, tokens_global, est_scopes, len(scored), hint,
             )
 
     def _plan_warm(self, entry, order, meta_snap, tok_snap, keys) -> list:
@@ -2297,22 +2617,41 @@ class LedgerStore:
         return not info["branch_switch"] and not info["removed"] and info["order_ok"]
 
     def _build_scope_index(self, members: list[str], tokens_map) -> object:
-        """Chunked, GIL-yielding BM25 build over ``members`` (private object).
+        """BM25 build for one scope over ``members`` (private object).
 
-        Returns None when the registry entry was cancelled mid-build (the
-        cancelled build must never be published).
+        Contract A7-①/D: rows whose stored ``token_branch`` is the active
+        branch pass the raw ``memories.tokens`` string straight to
+        ``retrieval.build_index``; the in-memory ``tokens_map`` list is only
+        the fallback for rows without a stored string. One build call (no
+        zero-row seed index, no per-row add_document loop). Yields the GIL
+        while collecting and checks the registry cancel flag before building.
+        Returns None when the entry was cancelled (never publish a cancelled
+        build).
         """
         entry = self._entry
-        idx = retrieval.build_index([], force_branch=self._force_branch)
+        if not members:
+            # Ready marker path never reaches here (B1), but stay defensive:
+            # never call build_index with zero rows.
+            return _EMPTY_SCOPE_INDEX
+        stored = self._fetch_tokens(members)
+        prepared: list[tuple[str, object]] = []
         last_y = time.perf_counter()
         for n, mid in enumerate(members):
-            if (n + 1) % self.PREWARM_CHUNK == 0 and entry is not None and entry.cancel.is_set():
+            if entry is not None and entry.cancel.is_set():
                 return None
-            idx.add_document(mid, tokens_map[mid])
+            tok_str, tok_branch = stored.get(mid, ("", ""))
+            if tok_str and tok_branch == self._branch:
+                prepared.append((mid, tok_str))
+            else:
+                toks = tokens_map.get(mid)
+                if toks is not None:
+                    prepared.append((mid, toks))
             if (n + 1) % self.PREWARM_CHUNK == 0 or time.perf_counter() - last_y >= self.YIELD_INTERVAL_S:
                 _yield_gil()
                 last_y = time.perf_counter()
-        return idx
+        if entry is not None and entry.cancel.is_set():
+            return None
+        return retrieval.build_index(prepared, force_branch=self._force_branch)
 
     def _prewarm_once(
         self, scopes: list[tuple[Sequence[str] | None, Sequence[str] | None]]
@@ -2378,31 +2717,32 @@ class LedgerStore:
                 r["id"]: (r["tokens"] or "", r["token_branch"] or "")
                 for r in snapshot_rows
             }
-            index_fn, _ = retrieval.tokenizers(self._force_branch)
             tokens: dict[str, list[str]] = {}
-            recomputed: list[tuple[str, list[str]]] = []
+            stale: set[str] = set()
             last_yield = time.perf_counter()
             for n, mem in enumerate(rows):
                 if (n + 1) % 8 == 0 and entry.cancel.is_set():
                     return False
-                meta = new_meta[mem.id]
                 tok_str, tok_branch = tokens_by_id.get(mem.id, ("", ""))
                 if tok_str and tok_branch == self._branch:
                     tokens[mem.id] = tok_str.split()
                 else:
-                    toks = index_fn(mem.index_text or mem.text)
-                    tokens[mem.id] = toks
-                    recomputed.append((mem.id, toks))
-                    new_meta[mem.id] = (meta[0], meta[1], meta[2], meta[3], self._branch)
-                    if (n + 1) % 8 == 0 or time.perf_counter() - last_yield >= self.YIELD_INTERVAL_S:
-                        _yield_gil()
-                        last_yield = time.perf_counter()
-            if recomputed:
-                self._persist_tokens(recomputed)
+                    # Contract C2: a branch switch is a background
+                    # RetokenizeJob, never an inline loop in prewarm. Stale
+                    # rows stay out of this build until the job finishes and
+                    # marks the store dirty (next prepare rebuilds).
+                    tokens[mem.id] = []
+                    stale.add(mem.id)
+                if (n + 1) % 8 == 0 or time.perf_counter() - last_yield >= self.YIELD_INTERVAL_S:
+                    _yield_gil()
+                    last_yield = time.perf_counter()
+            if stale:
+                self.retokenize_branch(self._branch)
             rows_map = {m.id: m for m in rows}
             # contract 2: capacity accounting before ANY index is built
             self._plan_warm(entry, new_order, new_meta, tokens, entry.warm_scope_keys)
-            index = self._build_scope_index(list(new_order), tokens)
+            # A7-①/D: global build straight from the DB token strings
+            index = self._build_global_index(new_order, tokens, tokens_by_id, exclude=stale)
             if index is None:
                 return False
         finally:
@@ -2465,7 +2805,31 @@ class LedgerStore:
         order_snap = list(state.row_order)
         # deterministic P2 order: est_scope_ms asc, label (small tiers first)
         pending_keys = self._plan_warm(entry, order_snap, meta_snap, tok_snap, pending_keys)
+        # B1: a requested scope with ZERO snapshot members is ready immediately.
+        # The worker writes those readiness marks right after the global state
+        # is installed and BEFORE building any non-empty scope index; no 0-row
+        # index is built (build_index is never called for an empty scope).
+        members_by_key: dict = {}
         for key in pending_keys:
+            if entry.cancel.is_set():
+                return False
+            tags_key, kinds_key = key
+            if key[0] is None and key[1] is None:
+                continue
+            members = [
+                mid
+                for mid in order_snap
+                if mid in meta_snap and self._meta_in_scope(meta_snap[mid], tags_key, kinds_key)
+            ]
+            if not members:
+                self._publish_scope_state(key, _EMPTY_SCOPE_INDEX, bump_epoch=False)
+                state = entry.current
+            else:
+                members_by_key[key] = members
+        for key in pending_keys:
+            members = members_by_key.get(key)
+            if members is None:
+                continue
             if entry.cancel.is_set():
                 return False
             with self._conn_lock:
@@ -2473,14 +2837,6 @@ class LedgerStore:
                 gen2 = entry.write_gen
             if dv2 != dv or gen2 != gen or entry.current is not state:
                 return False
-            tags_key, kinds_key = key
-            members = []
-            for mid in order_snap:
-                if mid not in meta_snap:
-                    continue
-                if not self._meta_in_scope(meta_snap[mid], tags_key, kinds_key):
-                    continue
-                members.append(mid)
             if entry.current is not state:
                 return False
             built = self._build_scope_index(members, tok_snap)
@@ -2517,7 +2873,7 @@ class LedgerStore:
         tag_set = set(norm_tags) if norm_tags is not None else None
         kind_set = set(kind_key) if kind_key is not None else None
         index_fn, _ = retrieval.tokenizers(self._force_branch)
-        prepared: list[tuple[str, list[str]]] = []
+        member_ids: list[str] = []
         for mid in state.row_order:
             mem = state.rows.get(mid)
             if mem is None:
@@ -2525,6 +2881,15 @@ class LedgerStore:
             if kind_set is not None and mem.kind not in kind_set:
                 continue
             if tag_set is not None and not (tag_set & set(mem.tags)):
+                continue
+            member_ids.append(mid)
+        stored = self._fetch_tokens(member_ids) if member_ids else {}
+        prepared: list[tuple[str, object]] = []
+        for mid in member_ids:
+            mem = state.rows[mid]
+            tok_str, tok_branch = stored.get(mid, ("", ""))
+            if tok_str and tok_branch == self._branch:
+                prepared.append((mid, tok_str))
                 continue
             toks = state.tokens.get(mid)
             if toks is None:
@@ -3883,6 +4248,8 @@ class LedgerStore:
             ),
             "db_bytes": self.disk_bytes(),
             "tokenizer": retrieval.tokenizer_branch(self._force_branch),
+            # contract C3: the branch serving recalls on this store
+            "tokenizer_branch": self._branch,
             "health": self._health_stats(),
             "hygiene": {
                 # "enabled" = a hygiene item is actually in effect (ruling 9):
