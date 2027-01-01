@@ -231,6 +231,7 @@
 
 - 前置：T7-RUST + M1b 合 `dev` 并部署 live；gateway 重启由**用户**执行（命令由 @orchestrator 给）。
 - 样本定义：每轮重启后，`recall_event` 中**第一条非模板短路**（`matched_prefix=''`）的 live 事件；**≥3 轮独立重启**，
+  （2026-12-31 补遗：若用户不愿多次重启，可用「1 次真实重启 live 样本 + 2 次生产同构冷进程样本」的等价口径——3 条都要过、live 样本不可省，见 `issues/batch8_issue6_7_8_contract.md` §9.2。）
   每轮样本必须同时满足：`duration_ms < 7500`、`warm_ready=1`、`deadline_hit=0`。
 - 附加记录：`phase_json.prepare_ms`、`impl`（默认须 `rust`；`fallback-*` 单列报数）、`tokenizer_branch='bigram'`（默认分支）、
   样本 pid/StartTime、live 文件 sha256 对齐行；窗口内若出现 `cold_start=1 AND (warm_ready=0 OR deadline_hit=1)` 或 `duration_ms > 7500` 的非 sc 事件 → 该轮 FAIL 并列出事件 id。

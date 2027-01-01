@@ -16,7 +16,8 @@
 - §5 交付、分支、文件、文档
 - §6 明确不做
 - §7 关闭口径
-- §8 变更记录
+- §8 部署与关闭口径补遗（2026-12-31 部署面勘察后，冻结）
+- §9 变更记录
 
 ## 1. 基线事实（2026-12-31 核实）
 
@@ -30,7 +31,9 @@
   测试），本文件把它钉为合同（见 §2，逐条对齐；分支需先 `git merge origin/dev` 补回 `docs/incoming/2026-12-31/` 与 TRACKER）。
   `adapter/provider.py:1580` 起是 8 个 tool 的静态定义：`memory_search/memory_add/memory_supersede/memory_delete/memory_restore/memory_duplicates/memory_decay/memory_stats`。
 - **#7**：`plugin/install.py` 现行：`is_real_profile_home`（L28-53）→ `if target.exists(): shutil.rmtree(target)` → 拷 `plugin/ledger/**` + `COPY_DIRS=("core","adapter","vendor","service")` + `COPY_FILES=("NOTICE","README.md","README.zh-CN.md","NOTES.md")`（拷贝忽略 `__pycache__/*.pyc/*.pyo`），返回 `target`；`main` 打印 `installed ledger provider -> {target}`。
-  勘误口径：**未在生产执行过 install.py**；证据 = 隔离 home 实测复现 + live 侧确有 `vendor/jieba/`、`plugin/ledger/start-tal.cmd` 两项 repo 不 ship 的增补。
+  勘误口径：**未在生产执行过 install.py**。2026-12-31 本机 live 只读勘察（@dev）：本机有两个生效 home（`…\hermes` 与 `…\hermes\profiles\orchestrator`，均 `memory.provider=ledger`、inproc 传输、无 `service.json`、无独立 service 进程），
+  两份 `plugins/ledger` 均为 batch6 时代快照（35 文件）；**本机 live 无 `start-tal.cmd`、无 `vendor/jieba`、无 repo 外增补（首装 extras=0）**。issue 所述「live 存在两项增补」是对方环境的观测，我方本机无法复核 →
+  关闭评论按「对方观测 vs 我方隔离复现」分列，不得写成我方已核事实（见 §9.3）。
   T7-ISSUE1 已落地 jieba vendor（`vendor/jieba/`，batch7 合同 C5）与 `recall_event.tokenizer_branch`（C3）→ issue #7 §4 第 2/3/4 条已被其覆盖，本批剩余 = install 的集合判定/保留。
 - **#8**（行号对 `feat/b7-issue1@516ac62` 的 `core/store.py`）：`Entry.warm_scope_keys: set` 定义在 `core/index_registry.py:343`，`LedgerStore._warm_scope_keys` 属性同源（store.py:4311）。
   写点：`_prepare_wait` update(requested)（:1840）、`start_prewarm` update(arg_keys)（:2524）、`_prewarm_once` update(arg_keys)（:2669）。
@@ -251,14 +254,47 @@ extras = sorted(p for p in target_files if p not in known)   # 文件 + 空目�
 
 ## 7. 关闭口径
 
-- **#6**：§2.6 全过 + verifier verdict=pass + 合 `dev`→`main`；#6 的生效（宿主注册路由）需 gateway 重启，纳入本轮**唯一一次**部署重启；重启后日志无空 reason 告警、`hermes memory status` 在 service 配置下为 available。
-- **#7**：§3.6 全过 + verifier verdict=pass；关闭评论写清「已落地：jieba 入仓（C5）+ `tokenizer_branch` 列（C3）；本批：install 集合判定 + manifest + 保留打印」，并引用勘误口径（隔离复现 + live 存在，非生产已删）。
+- **#6**：§2.6 全过 + verifier verdict=pass + 合 `dev`→`main`；#6 的生效（宿主注册路由）需 gateway 重启，纳入本轮部署（两个 home 见 §8.1；重启次数见 §8.2）；重启后日志无空 reason 告警、`hermes memory status` 在 service 配置下为 available。
+- **#7**：§3.6 全过 + verifier verdict=pass；关闭评论写清「已落地：jieba 入仓（C5）+ `tokenizer_branch` 列（C3）；本批：install 集合判定 + manifest + 保留打印」，并按 §8.3 分列证据（对方观测的 live 增补原样引用；我方隔离复现；本机 live 首装 `extras=0`；非生产已删）。
 - **#8**：§4.5 基准与功能断言全过 + verifier verdict=pass；关闭评论引用勘误口径（真实会话 16/19、id=166/133，不引用 34）。
-- 三个 issue 与 #1/#3/#4 一起在**一次**部署 + 一次用户执行的重启后统一评论关闭；任一条未达 → 保持 OPEN 并写 TARGET-OPEN 指向本文件节号。
+- 三个 issue 与 #1/#3/#4 一起在**一次**部署（两个 home 各一次 `--allow-real`，见 §8.1）后统一评论关闭；重启次数按 §8.2 口径（3 轮重启，或 1 轮重启 + 2 次冷进程样本）；任一条未达 → 保持 OPEN 并写 TARGET-OPEN 指向本文件节号。
 
-## 8. 变更记录
+## 8. 部署与关闭口径补遗（2026-12-31 部署面勘察后，冻结）
+
+### 8.1 部署目标与顺序
+- 本机有**两个生效 home**（`C:\Users\diphda\AppData\Local\hermes` 默认 home、`…\hermes\profiles\orchestrator` profile home），两者 `memory.provider: ledger`、各有一份 `plugins/ledger` 独立副本 →
+  **必须对两个 home 各跑一次 `python plugin/install.py <home> --allow-real`**，否则 orchestrator profile 的会话仍旧代码。
+- 建议顺序：`hermes gateway stop` → 两个 home 各 install → `hermes gateway start`。当前 live 无 `.pyd`，运行中安装理论上可行；但 **Windows 上已加载的 `vendor/ledger_core_rs/*.pyd` 无法被 `rmtree` 删除**，
+  「先停后装」是**后续每次重装的操作前置**（README/NOTES 写：「重装前先停 gateway；install 报 PermissionError 即此因」）。本批不加代码改动（`ef10de7` 冻结）。
+- 本机 live 无独立 ledger service 进程（inproc 传输、无 `service.json`）：重启 gateway 即加载新插件代码，无其它进程需重启；将来切 `LEDGER_TRANSPORT=service` 才需单独 `python -m service run`。
+- 部署后核对（@verifier）：两处 `.tal-install-manifest.json` 的 `files` 与 `origin/dev` `deploy_files()` 全等、逐文件 sha256 对齐、`vendor/ledger_core_rs/ledger_core_rs.abi3.pyd` 与 `SHA256SUMS` 一致；
+  首装 `extras=0`（`preserve:`/`note:` 行都不出现）；两个 home 的插件目录 mtime 同步更新（区别于「只装了一个」）。
+- live 库迁移：`tokenizer_branch` 列由重启后首次 store 打开的既有幂等 additive 迁移补上（WAL 活跃时不得在运行中直接改库）。
+
+### 8.2 B4 采样数量的等价口径（覆盖 batch7 合同 B4「≥3 轮重启」的解释）
+- 默认不变：**3 轮真实 gateway 重启**，每轮后取该进程首条非模板短路 live 召回，3/3 通过。
+- 若用户明确不愿多次重启，接受**等价口径**：**1 轮真实重启的 live 首样本（必选）+ 2 次生产同构冷进程首查样本**。冷进程样本定义：新进程、生产网关 venv python、同一 staged 插件树（`plugins/ledger`）、
+  live DB **只读副本**（`mode=ro` 备份拷贝）、完整 `provider.initialize()` → 首条真实 `prefetch()`（含 prewarm worker + obs df worker + 首条 tiered search），记录字段与 live 样本相同
+  （`duration_ms/prepare_ms/warm_ready/deadline_hit/impl/tokenizer_branch` + 进程 pid/启动时间）。
+- 无论哪种口径：**3 条样本全部满足** `duration_ms < 7500`、`warm_ready=1`、`deadline_hit=0`；`impl` 须为 `rust`（`fallback-*` 单列报数）；`tokenizer_branch='bigram'`；关闭评论按来源分列（`live-restart` / `cold-process`）并给每条原始字段。
+  live 样本不可省；任一不达标 → #1 保持 OPEN。
+
+### 8.3 关闭评论证据口径（通则，含 #7/#8）
+- 凡引用**对方（issue 作者）环境**的事实（#7 的 live 增补、#8 的生产事件 id=166/133 与会话数 16/19 等）一律标注「对方观测」原样引用；我方自己的证据只写本机可复现的（隔离 home / 隔离 DB 副本 / 冻结基准 / 单测 / verdict 报告路径）。
+- **#7 关闭评论要点**：已落地 jieba 入仓（C5）+ `tokenizer_branch` 列（C3）；本批 install = `.tal-install-manifest.json` + 集合差保留并打印 + 暂存回灌校验（存在 + size）；本机 live 首装 `extras=0`
+  （无 repo 外增补可保留，保留逻辑由隔离 home 探针证明；本机 live 现状为 batch6 时代单副本，未见 `start-tal.cmd`/`vendor/jieba`）；`is_real_profile_home` 守卫零改动。
+- **#8 关闭评论要点**：淘汰即移出请求集 + 失效保留 + leaf lock 快照（消除 worker 静默中止）；冻结基准修前/修后（合计 7857 → ~479ms、最差 505 → ~16ms、构建 ~1022 → 45 次）；
+  跨批回归 `b7_issue1/run_all.py` 87 PASS；生产证据标注对方观测 + 我方隔离复现。
+- **#6 关闭评论要点**：is_available 纯配置判定 + 静态 tool_schemas 单源 + 宿主顺序/status 路径证据；生效证据取部署重启后的 gateway 日志（无空 reason 告警）与 `hermes memory status` 输出。
+
+## 9. 变更记录
 
 - 2026-12-31 @designer：落盘。裁定要点：#6 `is_available()` = `ServiceClient.config_status()` 纯配置判定（4 类冻结 reason 文案、port 合法性含 bool/float/范围/字符串）、`unavailable_reason()=="" ⟺ is_available() True`、
   `tool_schemas.py` 单源 + initialize 覆盖/空保留合并规则 + shutdown 不清 schemas；#7 install 改为「manifest（`.tal-install-manifest.json`，记 repo deploy 文件集）+ 集合差保留并打印」，
   淘汰「上一版 ship 新版删」误判、首装无 manifest 回退保守保留一次并打印 note，恢复失败显式 RuntimeError + 保留临时目录，`install()` 返回 `Path` 不变；
   #8 淘汰即从请求集移出、失效保留请求集、`warm_keys_lock` leaf lock + 三个 helper + 快照视图消除裸 set 并发迭代（worker 静默中止隐患），基准冻结为 5000 行/45 scope/cap 16/仅 prepare/rust 臂（合计 <1s、最差 <100ms、构建 ≤46 次、请求集 ≤16）。
+- 2026-12-31 @designer 补遗（部署面勘察后，§1 勘误 + §8）：
+  本机 live 勘察结论入合同（两个生效 home 各需 `--allow-real` 安装；inproc、无独立 service 进程；live 为 batch6 时代快照，无 repo 外增补，首装 `extras=0`），
+  修正 §1 中「live 确有 start-tal.cmd/vendor/jieba」的引用——那是 issue 作者环境的观测，关闭评论按 §8.3「对方观测 vs 我方复现」分列；
+  B4 采样数量新增等价口径（§8.2：默认 3 轮重启；或 1 轮 live 首样本 + 2 次生产同构冷进程样本，3/3 且 live 不可省）；
+  §8.1 记录 Windows 已加载 `.pyd` 不可 rmtree →「先停 gateway 再 install」为后续重装操作前置（本批不改代码）。
