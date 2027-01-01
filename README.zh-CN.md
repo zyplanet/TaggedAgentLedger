@@ -293,6 +293,71 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 
 服务进程（`python -m service run --port 0 --state-dir <dir>`，写出带端口和 token 的 `service.json`）持有库和索引；网关经本机 loopback HTTP 用 Bearer token 访问它，客户端超时 7.6 s（高于服务端名义 7.4 s 入口上限、低于宿主 8 s join）。`prefetch` 把剩余墙钟作为 `budget_ms` 传给服务，服务端把入口预算封顶为 `min(7000, budget_ms − 200)`（下限 1 ms，永不传 0）。索引状态不出服务进程，服务进程是数据库的**唯一写者**。服务端上限：请求体 ≤ 4 MB、`prefetch.query` ≤ 200,000 字符、`tool.call.args` ≤ 1 MB、在飞请求 16（`503 overloaded`，`service.stop` 和 health 豁免）、实例 32（按最久未用驱逐）。`service` 模式下插件入口只在本插件包命名空间内加载 loopback 薄客户端：不向 `sys.path` 加任何路径、不占用顶层 `core`/`adapter`/`service` 名，因此默认 home 与 `profiles/<name>` 两份插件副本可以在同一个 multiplexed gateway 进程里各自 import + 注册（两个 profile 各自保留记忆 provider）。客户端每次请求把超时同步到复用的 keep-alive socket，首请求的短超时（如 `initialize` 3.0 s）不再封顶后续 `prefetch`（契约 7.6 s 预算）。
 
+#### 开机自启与进程守护（Windows 计划任务 + supervisor）
+
+`tools/service_task.py` 是 Windows 上让服务开机自启并自动重拉的通用参考实现（仅标准库、无任何本机硬编码路径）。它复用仓库原生入口 `python -m service run`，注册一个运行 supervisor 循环的计划任务：
+
+```powershell
+# 登录用户时启动（默认模式，普通用户免管理员权限即可安装）
+python tools/service_task.py install --plugin-root <plugin-root> --state-dir <state-dir> --port 18765 --python <python.exe> --tokenizer-branch jieba --hermes-agent-root <hermes-agent-dir>
+
+python tools/service_task.py status --json          # 任务模式、service.json 元数据（绝不含 token）、/v1/health、日志尾部
+python tools/service_task.py uninstall              # 卸载计划任务
+
+python -m service stop --state-dir <state-dir>      # 优雅停止（rc=0）→ supervisor 随之退出，不再重拉
+python -m service restart --state-dir <state-dir>   # 停掉并拉起新进程（仍受守护）
+```
+
+- `--plugin-root` 是包含 `service/`、`core/`、`vendor/` 的目录（仓库根目录，或部署后的 `plugins/ledger`）。它会被放到 `PYTHONPATH` 上且 **`vendor` 在最前**，保证 `import jieba` 用 vendored 版本；服务会 import `agent.*` 时再加 `--hermes-agent-root`。
+- 守护分两层。supervisor 循环在服务**非零退出**（被强杀/崩溃）时等待 `--restart-delay` 秒（默认 3）后重拉；服务**干净退出**（`rc=0`，`python -m service stop` 就是这种）则 supervisor 一起退出。计划任务本身由 `RestartOnFailure`（默认 999 次 / 1 分钟）+ 触发器保活与跨重启拉起，并设 `ExecutionTimeLimit=PT0S`、`MultipleInstancesPolicy=IgnoreNew`、电池不限制。日志写 `<state-dir>/service-supervisor.log`；`service.json` 里的 bearer token 永不打印、永不写日志。
+- **模式与权限边界。** `--mode logon`（默认）注册 `LogonTrigger`（延迟 15 s）+ `InteractiveToken` + `LeastPrivilege`，普通用户可装，但需要该用户登录桌面后才会运行。`--mode boot` 注册 `BootTrigger`（延迟 10 s）+ `LogonTrigger`（延迟 15 s），`LogonType=S4U`，无需交互登录即可启动；注册需要管理员（UAC 提权）终端，非管理员运行会以退出码 5 给出清晰指引，不会硬失败留下一堆坏状态。覆盖同名已有任务时必须显式给 `--backup-dir <dir>`：先导出旧任务 XML，**已有的备份文件永不覆盖**；不给该参数则拒绝安装（退出码 2）且不做任何改动。
+- **分词分支与首次启动。** 传 `--tokenizer-branch jieba`（或安装时设 `LEDGER_TOKENIZER_BRANCH`）会把该环境变量固化进服务环境。把已有库从 `bigram` 切到 `jieba` 会在可中止的后台任务里重分词全部行——约 5000 行需要数十秒（约 40–60 s）；窗口内召回按契约 fail-open 返回空而不是卡死，迁移完成后自动恢复稳态。
+- **升级重装注意。** 升级前先优雅停服务：运行中的服务（以及 `inproc` 模式的 gateway）会内存映射 `vendor/ledger_core_rs/*.pyd` 等原生扩展，Windows 下被映射的文件删不掉。先 `python -m service stop --state-dir <state-dir>`，替换文件后再用计划任务（`schtasks /Run /TN <task-name>`）或 `python -m service restart` 拉起。
+
+Linux / macOS 不套用这个 Windows 工具，直接用系统原生机制（命令仍是 `python -m service run`，`vendor` 放在 `PYTHONPATH` 最前）：
+
+```ini
+# /etc/systemd/system/tal-ledger.service（用户级可放 ~/.config/systemd/user/tal-ledger.service）
+[Unit]
+Description=TAL ledger loopback service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=<plugin-root>
+Environment=PYTHONPATH=<plugin-root>/vendor:<plugin-root>:<hermes-agent-dir>
+Environment=LEDGER_TOKENIZER_BRANCH=jieba
+ExecStart=/usr/bin/python3 -m service run --port 18765 --state-dir <state-dir>
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```xml
+<!-- ~/Library/LaunchAgents/com.example.tal-ledger.plist -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.tal-ledger</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>-m</string><string>service</string>
+    <string>run</string><string>--port</string><string>18765</string>
+    <string>--state-dir</string><string><state-dir></string>
+  </array>
+  <key>WorkingDirectory</key><string><plugin-root></string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PYTHONPATH</key><string><plugin-root>/vendor:<plugin-root>:<hermes-agent-dir></string>
+    <key>LEDGER_TOKENIZER_BRANCH</key><string>jieba</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+```
+
+`Restart=on-failure` 与 `KeepAlive` 配 `SuccessfulExit=false` 都只在异常退出时重拉，因此干净的 `python -m service stop` 会让服务保持停止，直到下次显式启动。
+
 ## 归档
 
 ```bash
