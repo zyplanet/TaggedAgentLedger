@@ -451,6 +451,14 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - **测试**：`tests/test_service_keepalive_timeout.py`（真实 loopback：首请求短超时成功后第二慢请求在较长 timeout 内成功；超时可再降回；服务端不回包时按 deadline fail-open 不卡线程）；`tests/test_ops_svc_multiplex.py`（两份插件副本在不同合成包名下同进程同时 import + `register(ctx)`，先 A 后 B / 先 B 后 A 两序，连同一真实 service 完成 initialize/prefetch/memory_add/memory_search/memory_stats；断言无 guard、`sys.path` 不变、`sys.modules` 无顶层 `core`/`adapter`/`service`/`brain4agent`/`vendor`/`jieba`、两 provider 各得独立 instance；inproc 第二副本仍被 guard 拒绝；薄客户端模块 AST 无绝对 `core`/`adapter`/`service`/`vendor` import）。
 - **注意**：service 模式不再占用顶层命名空间，但插件目录仍须完整（`core/`/`adapter/`/`vendor/` 留在原地，供 inproc 回退与 `install.py` 清单校验）；`plugin/ledger/__init__.py` 源码仍含 `register_memory_provider(...)` 调用（loader AST/文本识别不变）。
 
+### 7.6 jieba 查询侧噪声过滤 C-QN（T-CQN / #裁决-13，2027-01-01）
+
+- **问题（RED-2）**：jieba 支路把纯标点（`，` df 30%、`？` 2.8%）与单字闭类虚词（`是` 22%、`把` 19.7%、`你` 14.5%、`它` 12.5%）当查询词，候选槽被高 df 噪声挤满 → 会话内注入去重后 10/200 事件为空注入、r0 新鲜注入 228(bigram)→189(jieba)。不是切词错误，也不是无匹配。
+- **规则（只动查询侧 jieba 支路，`core/retrieval.py`）**：`_jieba_query_zh` 改为显式组合函数：`raw = list(b4a_tok.query_tokens(text))` → `filter_jieba_query_noise(raw)`（R1 丢 `re.match(r"^[\W_]+$", tok)` 纯符号 token；R2 丢 `len(tok)==1 and tok in JIEBA_SINGLE_NOISE`，集合逐字 19 个单字符 `为 从 他 以 们 你 其 她 它 对 我 把 是 给 被 让 跟 这 那`，禁入否定/连词/内容量词如 `不 没 无 别 未 和 及 或 会 用 问 先 做 有 上 下 内 外 多 少 高 低 各 本 该 每 等 一 个`）→ `filter_zh_stopwords(kept)`（保留 `LEDGER_ZH_STOPWORDS` 开关与既有 fallback）→ **R3**：仅当 `raw` 非空而结果为空时，取 `raw` 中最长非符号 token（并列取首），若 `raw` 全为纯符号则取 `max(raw, key=len)`；空输入仍为空。`b4a_tok.query_tokens` 本体、索引侧 `both_tokens`、`_bigram_query_zh`、BM25 参数（k1/b/phrase/proximity/fuzzy）、`vendor`/`adapter`/`service`/`tools` 均未动，不新增 env、不做 df/N 阈值、不搬 evo 的 484 词表 / `len<2` 全删 / `META_WORDS`。
+- **实测**（G2 zh bench `bench/zh/zh_eval.json` 40 answerable / 127 轮，index=`both_tokens`，k1=1.5 b=0.75）：ledger 现状基线 `_zh_wrap(b4a_tok.query_tokens)` **hit@1 38/40、hit@5 40/40、MRR 0.9633**；交付 `_jieba_query_zh` **hit@1 37/40、hit@5 40/40、MRR 0.9479**（逐题 diff：`zh001` 5→4、`zh037` 1→3，−1 题由去标点后 phrase pair 变化引起；1 题=0.025，bench 仅作回归门，不作 RED-2 判据）。门线 hit@1 ≥37/40、MRR ≥0.9433、hit@5 ≥40/40 达标（贴线过）。注释：`query_tokens`/jieba 把拉丁词折成小写（`HTTP/1.1` → `http`、`/`、`1.1`；`Content-Type` → `content`、`-`、`type`），R1 只滤 `/`、`-` 这类纯符号 token，有效片段保留。
+- **G3 真跑**（新 `run-<ts>`，快照 `snapshot-20270101T085344Z` pre-run sha `b6e1a15d…`，`queries.json` sha `33728325…`，A=`inproc+bigram`（main@2f7b2bf 部署树），B=`service+jieba`（分支树，私有临时 service ephem port+私有副本，不碰 live DB/正式 service），B-ship=未过滤 `service+jieba`（main@2f7b2bf 树）仅作延迟守卫）：结果见 `D:\hermes-workspace\tal-rollout\run-cqn-*` 与交付报告；正式口径只呈现 A vs B 一组对比，B-ship 单列守卫。
+- **测试**：`tests/test_jieba_query_noise.py`（G1 ①–⑦ + `filter_jieba_query_noise` 直接用例 + `LEDGER_ZH_STOPWORDS=0` 下 R1/R2 仍生效且 R3 不返回空 + 空输入为空 + bigram/both_tokens golden 哨兵）。
+
 ---
 
 ## 8. 归属
