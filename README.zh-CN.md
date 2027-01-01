@@ -282,7 +282,7 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 | `HERMES_MEMORY_OBS_DB` | 主库旁 `ledger_obs.db` | 观测 sidecar 路径 |
 | `HERMES_MEMORY_OBS_CAP_BYTES` | `20MB` | sidecar 容量硬上限 |
 | `LEDGER_TRANSPORT` | `inproc` | `service` 时走本机 loopback HTTP 服务 |
-| `LEDGER_TOKENIZER_BRANCH` | 未设（解释器探测） | `bigram` 或 `jieba`，显式钉住分词分支（health 的 `tokenizer_branch` 同源） |
+| `LEDGER_TOKENIZER_BRANCH` | `bigram` | 建索引与查询用的分词分支：`bigram`（默认）或 `jieba`（vendored 0.42.1，显式开启——不因解释器能 import 而自动切）；health/stats 报 `tokenizer_branch`；非法值或 jieba 不可 import 回退 `bigram` 并写 `config_warning` |
 | `LEDGER_ARCHIVE_*` | — | 归档参数（`ROOT`/`LOOKBACK_HOURS`/`DATE`/`REPORT_DIR`/`DRY_RUN`/`PROFILES`） |
 
 非法值一律回退默认值，并把原因记进 `memory_stats.config_warning`，不会静默生效。

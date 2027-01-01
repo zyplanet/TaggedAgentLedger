@@ -20,6 +20,7 @@ import hashlib
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -337,3 +338,101 @@ def test_c6_jieba_corpus_missing_excludes_cross_boundary_bigram_slices(tmp_path,
             assert cross_boundary not in st.corpus_missing("部署日志检索管道参数")
     finally:
         st.close()
+
+
+def test_c2_entry_cancel_stops_job_at_next_chunk_boundary(tmp_path, monkeypatch):
+    """C2: entry.cancel (prewarm/release cancel event) stops the job too.
+
+    The job must end as 'cancelled' (never 'done' / 'failed'), leave the
+    un-migrated rows on the old branch and stay resumable.
+    """
+    db = tmp_path / "entry_cancel.db"
+    _seed(db, 60, "bigram")
+    monkeypatch.setattr(store_mod, "RETOKENIZE_CHUNK", 10)
+    st = LedgerStore(db, force_branch="bigram")
+    orig_tokenizers = retrieval.tokenizers
+
+    def slow_tokenizers(force=None):
+        index_fn, query_fn = orig_tokenizers(force)
+
+        def slow(text):
+            time.sleep(0.003)
+            return index_fn(text)
+
+        return slow, query_fn
+
+    try:
+        monkeypatch.setattr(retrieval, "tokenizers", slow_tokenizers)
+        job = st.retokenize_branch("jieba")
+        deadline = time.time() + 10.0
+        while job.state == "running" and job.done_count < 10 and time.time() < deadline:
+            time.sleep(0.005)
+        st._entry.cancel.set()
+        deadline = time.time() + 3.0
+        while job.state == "running" and time.time() < deadline:
+            time.sleep(0.01)
+        assert job.state == "cancelled"
+        assert 0 < job.done_count < job.total
+        with st._conn_lock:
+            rows = st.conn.execute("SELECT token_branch FROM memories").fetchall()
+        migrated = sum(1 for r in rows if r["token_branch"] == "jieba")
+        assert migrated == job.done_count
+        assert migrated < 60
+    finally:
+        monkeypatch.setattr(retrieval, "tokenizers", orig_tokenizers)
+        st.close()
+    st2 = LedgerStore(db, force_branch="bigram")
+    try:
+        job2 = st2.retokenize_branch("jieba")
+        assert job2.wait(30) is True and job2.state == "done"
+        with st2._conn_lock:
+            rows = st2.conn.execute("SELECT token_branch FROM memories").fetchall()
+        assert all(r["token_branch"] == "jieba" for r in rows)
+    finally:
+        st2.close()
+
+
+def test_c2_close_cancels_running_job_and_store_resumes(tmp_path, monkeypatch):
+    """O3: close() cancels an active retokenize job before dropping the conn.
+
+    Job ends as 'cancelled' (not 'failed'), rows stay consistent, and a new
+    store on the same db resumes the switch to completion.
+    """
+    db = tmp_path / "close_job.db"
+    _seed(db, 80, "bigram")
+    monkeypatch.setattr(store_mod, "RETOKENIZE_CHUNK", 10)
+    st = LedgerStore(db, force_branch="bigram")
+    orig_tokenizers = retrieval.tokenizers
+
+    def slow_tokenizers(force=None):
+        index_fn, query_fn = orig_tokenizers(force)
+
+        def slow(text):
+            time.sleep(0.003)
+            return index_fn(text)
+
+        return slow, query_fn
+
+    try:
+        monkeypatch.setattr(retrieval, "tokenizers", slow_tokenizers)
+        job = st.retokenize_branch("jieba")
+        deadline = time.time() + 10.0
+        while job.state == "running" and job.done_count < 10 and time.time() < deadline:
+            time.sleep(0.005)
+        st.close()
+        assert job.wait(10.0) is True
+        assert job.state == "cancelled", f"close() must cancel, not fail: {job.state} {job.error}"
+        assert job.done_count < job.total
+    finally:
+        monkeypatch.setattr(retrieval, "tokenizers", orig_tokenizers)
+    st2 = LedgerStore(db, force_branch="bigram")
+    try:
+        job2 = st2.retokenize_branch("jieba")
+        assert job2.wait(30) is True and job2.state == "done"
+        idx_j, _ = orig_tokenizers("jieba")
+        with st2._conn_lock:
+            rows = st2.conn.execute("SELECT text, tokens, token_branch FROM memories").fetchall()
+        assert all(r["token_branch"] == "jieba" for r in rows)
+        assert all(r["tokens"] == " ".join(idx_j(r["text"])) for r in rows)
+    finally:
+        st2.close()

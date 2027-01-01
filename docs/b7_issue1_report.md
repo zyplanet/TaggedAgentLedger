@@ -66,8 +66,8 @@
 ### 3.5 体积 / import 耗时（C5）
 | 项 | 值 |
 |---|---|
-| `vendor/jieba/` | 8.94 MB（`__init__.py`、`__main__.py`、`_compat.py`、`dict.txt`、`finalseg/*`、`LICENSE`） |
-| `vendor/` 合计 | 9.60 MB |
+| `vendor/jieba/` | **7.70 MB**（干净树／git tracked；`__init__.py`、`__main__.py`、`_compat.py`、`dict.txt`、`finalseg/*`、`LICENSE`；工作树含运行期 `__pycache__` 时 `du` 显示 8.94 MB） |
+| `vendor/` 合计 | **8.31 MB**（干净树；含 `__pycache__` 时 9.60 MB） |
 | staged 插件（`plugin/install.py` → 临时 home） | 9.13 MB（`vendor/` 8.31 MB，其中 `vendor/jieba` 7.70 MB；含 `.pyd`） |
 | `dict.txt` | 5,071,852 B，sha256 `7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8`（上游 0.42.1 一致） |
 | 冷 import `core.retrieval`（不含 jieba） | 27.5 ms |

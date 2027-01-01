@@ -309,7 +309,7 @@ Four time budgets each govern a different segment; the tightest one wins: **2 s 
 | `HERMES_MEMORY_OBS_DB` | `ledger_obs.db` beside the main db | sidecar path |
 | `HERMES_MEMORY_OBS_CAP_BYTES` | `20MB` | sidecar hard size cap |
 | `LEDGER_TRANSPORT` | `inproc` | `service` = loopback HTTP service |
-| `LEDGER_TOKENIZER_BRANCH` | unset (interpreter probe) | `bigram` or `jieba`; pins the tokenizer branch explicitly (same value reported as `tokenizer_branch` by health) |
+| `LEDGER_TOKENIZER_BRANCH` | `bigram` | tokenizer branch for indexing and queries: `bigram` (default) or `jieba` (vendored 0.42.1, explicit opt-in — never auto-selected from what the interpreter can import); reported as `tokenizer_branch` by health/stats; invalid value or unimportable jieba falls back to `bigram` with `config_warning` |
 | `LEDGER_ARCHIVE_*` | — | archive parameters (`ROOT`/`LOOKBACK_HOURS`/`DATE`/`REPORT_DIR`/`DRY_RUN`/`PROFILES`) |
 
 Invalid values always fall back to the default and record the reason in `memory_stats.config_warning`; nothing takes

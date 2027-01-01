@@ -673,6 +673,17 @@ class LedgerStore:
         if self._closed:
             return
         self._closed = True
+        # O3 (C2): stop an active retokenize job at its next chunk boundary
+        # BEFORE the connection goes away — otherwise the worker would hit a
+        # closed connection and the job would end as 'failed' instead of
+        # 'cancelled'. Rows already written stay consistent and the next store
+        # on this db resumes the switch. If the worker does not exit within 5s
+        # the old safe path applies (its exception handler records 'failed';
+        # rows stay consistent and resumable).
+        job = getattr(self, "_retokenize_job", None)
+        if job is not None and job.state == "running":
+            job.cancel()
+            job.wait(5.0)
         with self._conn_lock:
             try:
                 self.conn.close()
@@ -892,11 +903,18 @@ class LedgerStore:
     def _retokenize_run(self, job: RetokenizeJob, target: str) -> None:
         """Worker body: chunked re-tokenisation, one tx per chunk (C2)."""
         entry = self._entry
+        # contract C2: the job stops at the next chunk boundary when EITHER the
+        # job itself is cancelled OR the registry entry's cancel event fires
+        # (entry.cancel is what the prewarm worker / release uses; e.g. a
+        # branch-switch prewarm being cancelled or the store closing).
+        def _stopped() -> bool:
+            return job._cancel.is_set() or entry.cancel.is_set()
+
         try:
             index_fn, _ = retrieval.tokenizers(target)
             batch = max(1, int(RETOKENIZE_CHUNK))
             while True:
-                if job._cancel.is_set():
+                if _stopped():
                     job.state = "cancelled"
                     break
                 with self._conn_lock:
@@ -911,7 +929,7 @@ class LedgerStore:
                     break
                 updates: list[tuple[str, str, str]] = []
                 for r in rows:
-                    if job._cancel.is_set():
+                    if _stopped():
                         break
                     # same source the write path uses: index_text (emoji
                     # skeleton) when present, raw text otherwise
@@ -927,7 +945,7 @@ class LedgerStore:
                         )
                     job.done_count += len(updates)
                 _yield_gil()
-                if job._cancel.is_set():
+                if _stopped():
                     job.state = "cancelled"
                     break
                 if len(rows) < batch:
