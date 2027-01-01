@@ -360,6 +360,8 @@ class Entry:
         self.warm_est_global_ms = 0.0
         self.warm_est_scopes_ms = 0.0
         self.warm_over_budget = False
+        # "rust" | "python": which backend's cost model priced the plan (C4)
+        self.warm_cost_backend = ""
         self.warm_scope_order: list[str] = []
         self.warm_over_budget_warned = False
 
@@ -440,6 +442,7 @@ class IndexRegistry:
             "warm_est_global_ms": float(entry.warm_est_global_ms),
             "warm_est_scopes_ms": float(entry.warm_est_scopes_ms),
             "warm_over_budget": bool(entry.warm_over_budget),
+            "warm_cost_backend": str(entry.warm_cost_backend or ""),
             "warm_scope_order": list(entry.warm_scope_order),
         }
 

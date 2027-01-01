@@ -76,7 +76,7 @@ of this repository (`B3_ROOT`).
 - **Lifecycle**: `supersede` (version bump, old id redirects to the new one) / `delete` (into the graveyard, with a tombstone) / `restore` / `decay` / `prune` / `duplicates` (simhash + content-hash candidate groups).
 - **Injection ledger**: remembers which version of which memory a session already received, so it is not delivered twice; carrier lines are reconciled after history compaction.
 - **Incremental index with layers**: a write appends an immutable overlay *layer* and publishes a new snapshot; queries never hold a lock. Background maintenance merges comparable layers (binary-counter style) and rebuilds a layer only when its superseded copies outnumber the live documents elsewhere. Layer-chain scoring equals a single rebuilt overlay bit-for-bit.
-- **Bounded warm-up**: the first query waits at most 7 s (`LEDGER_WARM_WAIT_MS`, capped by the 7 s entry budget); the global index is installed first, scope indexes are best-effort inside the same budget. Warm-up cost is priced in tokens (`est_build_ms = ceil(tokens/1000) × 1.2 ms`); a corpus beyond the budget is flagged (`warm_over_budget`) and degrades within budget instead of hanging.
+- **Bounded warm-up**: the first query waits at most 7 s (`LEDGER_WARM_WAIT_MS`, capped by the 7 s entry budget); the global index is installed first, scope indexes are best-effort inside the same budget (after the global index is ready the extra wait for scope indexes is capped at 2.5 s, `SCOPE_WAIT_CAP_MS`; a requested scope with zero rows is ready immediately and builds no empty index). Warm-up cost is priced in tokens **per backend** (`est_build_ms = ceil(tokens/1000) × 1.2 ms` on the Python backend, `× 0.25 ms` when the Rust kernel probes OK; `stats()["warm_cost_backend"]`); a corpus beyond the budget is flagged (`warm_over_budget`) and degrades within budget instead of hanging. `jieba` on the Python backend is over budget on a 5.6 M-token library: it logs a WARNING and **keeps running the requested branch — there is no automatic rollback**; the operator fixes the Rust artifact or switches `LEDGER_TOKENIZER_BRANCH=bigram` by hand.
 - **Observability sidecar + CLI**: `recall_event` kept 14 days, daily rollups 180 days, 20 MB cap; `health / advice / bad-queries / why-memory / why-query / trace` answer questions directly.
 - **Archiver**: deterministically imports history from Hermes `state.db` (rolling 72 h window or a fixed day), idempotent watermark, per-session reconciliation; oversized messages are head-truncated with a marker.
 - **`raw_turn` retention**: per-turn write capped at 8,000 chars; archived then trimmed by 7 days / 200 per session / 2 MB per session / 5,000 global, with tombstones so the next archive run does not re-insert trimmed rows.
@@ -214,7 +214,8 @@ gives `lock_wait_ms ≈ 607 ms` with `deadline_hit=1, warm_ready=0` (evidence fr
 ## Reproducing
 
 ```bash
-python3 tools/release_gate.py                                    # tables A/B + the informational rows; own datasets
+python3 tools/release_gate.py                                    # tables A/B + the informational rows; own datasets (embeds b7_golden_gate.py --skip-probes as a hard gate)
+python3 tools/b7_golden_gate.py                                  # BEFORE A RELEASE: full bit-exact golden gate incl. performance probes
 python3 tools/release_gate.py --transport service --json g.json  # adds table D (spawns a local service)
 python3 tests/acceptance/readme_demo/readme_demo2.py             # the clean-db demo above
 python3 -m pytest tests -q                                       # full test suite
@@ -302,12 +303,13 @@ Four time budgets each govern a different segment; the tightest one wins: **2 s 
 | `LEDGER_MEMORY_SEARCH_DEADLINE_MS` | `2000` | `memory_search` tool soft deadline (ms) |
 | `LEDGER_EN_STOPWORDS` | `1` | English query function-word filtering |
 | `LEDGER_ZH_STOPWORDS` | `1` | Chinese closed-class function-word filtering (query side only; invalid value falls back and records `config_warning`) |
+| `LEDGER_TOKENIZER_BRANCH` | `bigram` | tokenizer branch: `bigram` (default) or `jieba` (vendored 0.42.1, explicit opt-in; never auto-selected even when the interpreter can import jieba). Invalid value or an unimportable jieba falls back to `bigram` and records `config_warning`. Switching branches re-tokenises every row in an abortable background job (`retokenize_branch` / `stats()["retokenize"]`) |
 | `LEDGER_TEMPLATE_SHORTCIRCUIT_PREFIXES` | empty | extra byte-exact head prefixes that short-circuit prefetch (separator `;` or newline, 4–64 chars, max 16; five built-in families already active — `[discussion:`, `[internal notification`, `[important: background process `, `[async delegation batch complete`, `@url:`; invalid entries are skipped and recorded in `config_warning`) |
 | `HERMES_MEMORY_OBS` | `1` | observation master switch (`0` = no sidecar, no config reading) |
 | `HERMES_MEMORY_OBS_DB` | `ledger_obs.db` beside the main db | sidecar path |
 | `HERMES_MEMORY_OBS_CAP_BYTES` | `20MB` | sidecar hard size cap |
 | `LEDGER_TRANSPORT` | `inproc` | `service` = loopback HTTP service |
-| `LEDGER_TOKENIZER_BRANCH` | unset (interpreter probe) | `bigram` or `jieba`; pins the tokenizer branch explicitly (same value reported as `tokenizer_branch` by health) |
+| `LEDGER_TOKENIZER_BRANCH` | `bigram` | tokenizer branch for indexing and queries: `bigram` (default) or `jieba` (vendored 0.42.1, explicit opt-in — never auto-selected from what the interpreter can import); reported as `tokenizer_branch` by health/stats; invalid value or unimportable jieba falls back to `bigram` with `config_warning` |
 | `LEDGER_ARCHIVE_*` | — | archive parameters (`ROOT`/`LOOKBACK_HOURS`/`DATE`/`REPORT_DIR`/`DRY_RUN`/`PROFILES`) |
 
 Invalid values always fall back to the default and record the reason in `memory_stats.config_warning`; nothing takes

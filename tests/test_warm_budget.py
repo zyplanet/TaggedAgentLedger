@@ -80,7 +80,10 @@ def test_tokens_global_and_normal_capacity_stats(tmp_path):
         tokens_global = sum(len(state.tokens[mid]) for mid in state.row_order)
         stats = _stats_for(db)
         assert stats["warm_tokens_global"] == tokens_global
-        assert stats["warm_est_global_ms"] == pytest.approx(store_mod.est_build_ms(tokens_global))
+        # contract C4: the model is priced for the backend that builds
+        assert stats["warm_est_global_ms"] == pytest.approx(
+            store_mod.est_build_ms(tokens_global, rust=LedgerStore._warm_cost_rust())
+        )
         assert stats["warm_est_scopes_ms"] == 0.0
         assert stats["warm_over_budget"] is False
         assert stats["warm_scope_order"] == []
@@ -94,9 +97,10 @@ def test_tokens_global_and_normal_capacity_stats(tmp_path):
 
 
 def test_over_budget_self_heals_and_first_search_is_bounded(tmp_path, monkeypatch, caplog):
-    # tiny warm wait -> budget = min(1ms, 6600ms) = 1ms, so any non-empty
-    # corpus is over capacity (est_global_ms >= 1.2ms > 1ms)
-    monkeypatch.setenv(store_mod.ENV_WARM_WAIT_MS, "1")
+    # tiny warm wait -> budget = min(0.1ms, 6600ms) = 0.1ms, so any non-empty
+    # corpus is over capacity under BOTH cost tiers (python 1.2 / rust 0.25
+    # per 1k tokens; contract C4 pricing)
+    monkeypatch.setenv(store_mod.ENV_WARM_WAIT_MS, "0.1")
     db = tmp_path / "ob.db"
     st = LedgerStore(db, force_branch="bigram")
     try:
@@ -117,7 +121,7 @@ def test_over_budget_self_heals_and_first_search_is_bounded(tmp_path, monkeypatc
             first = st.search("部署 脚本 日志", limit=5, entry_budget_ms=7000)
             dur_ms = (time.perf_counter() - t0) * 1000.0
         entry = _entry_for(db)
-        budget_ms = min(1.0, store_mod.ENTRY_BUDGET_MS - store_mod.ENTRY_GLOBAL_RESERVE_MS)
+        budget_ms = min(0.1, store_mod.ENTRY_BUDGET_MS - store_mod.ENTRY_GLOBAL_RESERVE_MS)
         # behavior upper bound: first search returns within budget + 20ms
         # (+20ms CI slack: the worker thread may not even have started yet)
         assert dur_ms <= budget_ms + 20.0 + 20.0, dur_ms
@@ -171,8 +175,13 @@ def test_scope_order_is_deterministic_and_est_ascending(tmp_path):
         assert order_a == expected
         stats = _stats_for(db_a)
         assert stats["warm_tokens_global"] == 5600
-        assert stats["warm_est_global_ms"] == pytest.approx(store_mod.est_build_ms(5600))
-        assert stats["warm_est_scopes_ms"] == pytest.approx(1.2 + 2.4 + 4.8)
+        rust = LedgerStore._warm_cost_rust()
+        assert stats["warm_est_global_ms"] == pytest.approx(store_mod.est_build_ms(5600, rust=rust))
+        assert stats["warm_est_scopes_ms"] == pytest.approx(
+            store_mod.est_build_ms(400, rust=rust)
+            + store_mod.est_build_ms(1600, rust=rust)
+            + store_mod.est_build_ms(3600, rust=rust)
+        )
         assert stats["warm_over_budget"] is False
     finally:
         A.close()
