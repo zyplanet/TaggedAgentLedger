@@ -441,6 +441,16 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - **基准（冻结协议：5000 行 / 45 `session:s00..s44` / cap 16 / 仅 prepare 45 次 / rust 臂）**：修前（验收方基线）合计 7381–7969 ms、最差 497–522 ms、构建 1006–1041 次；**修后** 3 次重复合计 **417.8 / 423.7 / 446.3 ms**（中位 423.7 < 1000）、最差 **14.3 / 16.5 / 15.8 ms**（中位 15.8 < 100）、构建 **45 次**（≤46）、每次后 `len(_warm_scope_keys) <= 16`、末次 `wait_warm` 真且 `warming=False`。
 - **测试**：`tests/test_b8_prewarm_scopes.py`（cap=2 顺序 3 scope 与请求集同步、重请求已淘汰 scope +1 次、一次请求 4 scope 无风暴、失效保留请求集并重建、并发 1s 无异常且收敛、B1 空 scope 超 cap ready 不构建、Entry helper/锁契约）+ `tests/test_entry_validation.py::test_scope_cache_lru_evicts_oldest` 扩一条淘汰后 `warm_scope_keys ⊆ scope_cache` 且 `len<=2` 断言；探针 `tests/acceptance/b8_issues/p3_issue8.py` 7/7 PASS。
 
+### 7.5 多 profile 同进程加载隔离与服务客户端超时同步（OPS-FIX，2027-01-01）
+
+- **问题**：(a) multiplexed gateway 在同一进程按各 profile home 加载 `plugins/ledger` 副本；原 `plugin/ledger/__init__.py` 在 **import 期**就无条件 `sys.path.insert(_ROOT)` 并 `from adapter.provider import LedgerProvider`（连带顶层 `core`），于是先加载的 home 占用顶层名、后加载的 home 被 namespace guard 拒载（`top-level module 'core' is already loaded from …/profiles/<x>/plugins/ledger/core/__init__.py`），即使 `LEDGER_TRANSPORT=service` 也一样。(b) `adapter/service_client.py::_request` 只在 `HTTPConnection` 建连时应用 `conn.timeout`：复用 keep-alive 连接的 socket 超时停留在**首请求**（`provider.initialize` 的 3.0s），后续 `prefetch`(契约 7.6s)/`tool.call`(24/30s) 在 ~3s 被客户端 fail-open 截断。
+- **修复**：
+  - `plugin/ledger/__init__.py` 按 `LEDGER_TRANSPORT` 分流：`service` 模式只在本插件包命名空间内加载薄客户端（`__package__` 相对导入；无 package 上下文的 bare load 用按插件目录 hash 的私有合成包名）——**零插件根 `sys.path` 注入、零顶层 `core`/`adapter`/`service`/`brain4agent`/`vendor` 占用、不 import `core`/`vendor`/jieba**；`inproc` 模式保留原 `_find_root` + namespace guard（ruling 10）+ `sys.path` 注入 + `LedgerProvider` 导入，行为不变。`register(ctx)` 按调用时的 env 选 provider（service 模式导入后若改回 inproc，懒加载 inproc 类，guard 仍生效）。
+  - `adapter/service_provider.py` 改包内相对导入（`.service_client` / `.tool_schemas`），可在任意合成包命名空间下加载；`service_client.py`/`tool_schemas.py` 仍只依赖 stdlib（service_provider 额外依赖 Hermes `agent.memory_provider`），维持 `core`/`vendor` 零 import 红线（`tests/test_architecture.py`）。
+  - `adapter/service_client.py::_request`：每次请求取 `timeout_s = timeout if timeout is not None else default_timeout`，写 `conn.timeout` 并对**已连接** socket 调用 `conn.sock.settimeout(timeout_s)`（未连接时 connect 沿用 `conn.timeout`）→ 每个请求按各自 timeout 生效（升、降均可）；服务端不回包时仍在该 timeout 抛 `ServiceError`（provider fail-open 返回 `""` / `{"error": …}`，不卡宿主线程）。
+- **测试**：`tests/test_service_keepalive_timeout.py`（真实 loopback：首请求短超时成功后第二慢请求在较长 timeout 内成功；超时可再降回；服务端不回包时按 deadline fail-open 不卡线程）；`tests/test_ops_svc_multiplex.py`（两份插件副本在不同合成包名下同进程同时 import + `register(ctx)`，先 A 后 B / 先 B 后 A 两序，连同一真实 service 完成 initialize/prefetch/memory_add/memory_search/memory_stats；断言无 guard、`sys.path` 不变、`sys.modules` 无顶层 `core`/`adapter`/`service`/`brain4agent`/`vendor`/`jieba`、两 provider 各得独立 instance；inproc 第二副本仍被 guard 拒绝；薄客户端模块 AST 无绝对 `core`/`adapter`/`service`/`vendor` import）。
+- **注意**：service 模式不再占用顶层命名空间，但插件目录仍须完整（`core/`/`adapter/`/`vendor/` 留在原地，供 inproc 回退与 `install.py` 清单校验）；`plugin/ledger/__init__.py` 源码仍含 `register_memory_provider(...)` 调用（loader AST/文本识别不变）。
+
 ---
 
 ## 8. 归属
