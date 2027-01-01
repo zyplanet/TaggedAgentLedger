@@ -92,3 +92,53 @@ B8_REPO_ROOT=<被测仓库路径> python3 tests/acceptance/b8_issues/p3_issue8.p
 
 ### 5.3 结论
 `origin/dev@feac8e5`（及 docs-only `9303a78`）**集成验收 PASS**，可合入 `main` 并进入统一部署：对两个 home（默认 `C:\Users\diphda\AppData\Local\hermes` 与 `...\hermes\profiles\orchestrator`）各跑一次 `plugin/install.py <home> --allow-real`，随后由用户执行一次 gateway 重启；B4 出口门（`p7_b4_post_restart_check.py` live 首样本 + 设计 §8.2 等价口径的冷进程样本）与 #6/#7 部署后 live 核对（两 home manifest 51 条且 == `deploy_files()`、逐文件 sha256 对齐、`.pyd` sha `5f433ee5…ddc949`、首装 `extras=0` 无 `preserve:`/`note:` 行）留部署阶段由 @verifier 执行。
+
+---
+
+## 6. 部署后 live 取证与 B4 出口门（2026-12-31 部署、2027-01-01 重启后）— **verdict = PASS（方案 A 等价口径 3/3）**
+
+### 6.1 部署件独立核对（重启前，只读）
+源：`main@ba9a582` 的 `deploy_files()` 51 个 git blob sha256；两个 home（默认 home 与 `profiles/orchestrator`）安装后：
+- 两处 `.tal-install-manifest.json` 均 `version==1`、51 条、与 `deploy_files()` 集合及顺序全等、manifest 自身不在 `files` 中；
+- 逐文件 sha256：49 个与 `main` blob 逐字节全等；另 2 个（`adapter/topics.py`、`core/obs/__init__.py`）因仓库工作区 `core.autocrlf=true` 以 CRLF 检出，live 字节 == 仓库工作区字节，LF 归一后与 `main` blob 相等 → 非内容偏差；
+- 清单外残留 **0**（无 `__pycache__`/`*.pyc` 残留）；`.pyd` sha256 `5f433ee5…ddc949`（541,696 B）== `SHA256SUMS`（90 B、无 CR）；`vendor/jieba/dict.txt` sha256 `7197c321…e12a8`；
+- 旧快照 35 文件：16 更新 + 16 新增 + 0 残留；备份 `backups/ledger-pre-batch78-20270101T065342Z/{default,orchestrator}/ledger` 存在；安装 stdout 两次各仅一行 `installed ledger provider -> ...`，无 `preserve:`/`note:` 行（extras=0）。
+- 重启前运行中状态未变：旧 PID 35628 仍在跑旧代码；两个 DB 基文件 mtime 未动。
+
+### 6.2 重启与进程
+- 用户于本地 2027-01-01 15:52:55 重启 gateway；新进程 **PID 34796**，`Win32_Process.CreationDate = 2027-01-01 15:52:55`（本机 UTC+8）→ **`2027-01-01T07:52:55.464Z`**（`Get-Process.StartTime = 1798789975464 ms`），命令行 `python -m hermes_cli.main gateway run`；旧 PID 35628 已退出；`gateway-starts.log` 末条 epoch `1798789978.075` 对应本次启动。inproc 传输，无独立 service 进程。
+- obs 迁移（重启后 gateway 首次打开 store 时幂等完成，未手改 live 库）：`ledger_obs.db` `recall_event` 已含 `tokenizer_branch`（无 NULL 行，旧行 `''`）；`impl/tokenizer_branch` 分布：`('', '') 484` 行（部署前旧数据）+ `('rust', 'bigram') 2` 行（重启后新写）。**`impl='rust'` 已在 live 生效**。
+
+### 6.3 live 重启样本（方案 A 必选项）— round 1
+- 方法：`sqlite3.Connection.backup` 以 `mode=ro` 将 live `ledger_obs.db` 快照到隔离 scratch，对快照运行 `tests/acceptance/b7_issue1/p7_b4_post_restart_check.py --restarts 2027-01-01T07:52:55.464Z --rounds-json ...`。
+- 结果：`verdict=PENDING`（脚本判定需 ≥3 轮真实重启；按 §8.2 方案 A 只给 1 轮重启是预期，**未伪造重启时间**）；round 1 `ok=true`、`violations=[]`。
+- 窗口内非短路 live 记录（`matched_prefix==''`）原始字段：
+  | id | ts (UTC) | duration_ms | warm_ready | deadline_hit | cold_start | impl | tokenizer_branch | prepare_ms | tiers_ms | count |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | **485**（首条 = 重启后首个真实会话召回） | 2027-01-01T07:54:17.376Z | **2752.117** | **1** | **0** | 1 | rust | bigram | 1036.153 | 1614.695 | 7 |
+  | 486 | 2027-01-01T07:55:12.929Z | 790.567 | 1 | 0 | 0 | rust | bigram | 0.113 | 743.207 | 4 |
+- 判据：`2752.117 < 7500` ✓、`warm_ready=1` ✓、`deadline_hit=0` ✓、`impl='rust'` ✓、`tokenizer_branch='bigram'` ✓。
+
+### 6.4 生产同构冷进程样本 ×2（§8.2 等价口径）
+- 方法：每次独立新进程，用生产网关 venv python（同版本 3.14.9），从**已部署** `plugins/ledger` 经 `register(ctx)` 取 `LedgerProvider`；env 指定 DB/obs 指向 live DB 快照的**私有副本**（`b8_cold_run1` / `b8_cold_run2`，由 6.3 快照拷贝，live 库零写入）；`HERMES_HOME` 指向默认 home（只读 config），`LEDGER_TRANSPORT`/`LEDGER_TOKENIZER_BRANCH` 未设（默认 inproc/bigram）；`initialize(session_id, platform=web, ...)` 后立即首条真实 `prefetch()`（非模板短路查询，含 prewarm worker + obs df worker + 首次 tiered search）；从临时 obs 库读回事件。
+  | 样本 | pid | 进程启动 (UTC) | init_ms | prefetch_ms | duration_ms | warm_ready | deadline_hit | cold_start | impl | tokenizer_branch | prepare_ms | tiers_ms | search_ms | count | outcome |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | cold-1 | 2952 | 2027-01-01T07:57:20.329714Z | 10.567 | 1007.814 | **996.945** | **1** | **0** | 1 | rust | bigram | 374.133 | 614.284 | 988.725 | 10 | ok |
+  | cold-2 | 29656 | 2027-01-01T07:57:24.720484Z | 11.087 | 1007.976 | **997.805** | **1** | **0** | 1 | rust | bigram | 376.966 | 531.484 | 994.409 | 10 | ok |
+- 判据：两条均 `duration_ms < 7500` ✓、`warm_ready=1` ✓、`deadline_hit=0` ✓、`impl='rust'` ✓、`tokenizer_branch='bigram'` ✓。
+
+### 6.5 B4 出口门结论（§8.2 方案 A）
+| 来源 | 样本 | duration_ms | warm_ready | deadline_hit | impl | tokenizer_branch | 判定 |
+|---|---|---|---|---|---|---|---|
+| live-restart | obs id 485（PID 34796） | 2752.117 | 1 | 0 | rust | bigram | PASS |
+| cold-process | run1 pid 2952 | 996.945 | 1 | 0 | rust | bigram | PASS |
+| cold-process | run2 pid 29656 | 997.805 | 1 | 0 | rust | bigram | PASS |
+**3/3 通过**（不降门：仍逐条判 `duration_ms<7500 & warm_ready=1 & deadline_hit=0`，且 `impl='rust'`、`tokenizer_branch='bigram'`，无 `fallback-*`）；live 样本必选项已取得（id 485）。#1 满足关闭条件。
+
+### 6.6 #6 / #3 部署后生效证据
+- `hermes memory status`（以两个 home 的 `HERMES_HOME` 分别运行 CLI）：默认 home 与 `profiles/orchestrator` 均输出 `Provider: ledger`、`Plugin: installed ✓`、`Status: available ✓`、`ledger (no setup needed) ← active`，**无空 reason / unavailable 文案**。（注：本机默认 shell 的 `HERMES_HOME` 指向 `profiles/verifier`，该 profile 未配 ledger，单跑会显示 built-in，属预期，非缺陷。）
+- gateway 日志自 PID 34796 启动（本地 15:52:55）以来：`gateway.log` 30 行无 ledger 报错；`errors.log` 仅 1 条 `No messaging platforms enabled`；`gateway-stdio.log` 仅既有 `dashboard-auth provider` 归属告警（各 profile 重复注册，与 ledger 无关）+ 2 条 `ledger.provider: memory_write mirror: sync_turn messages truncated`（正常镜像截断告警）；**无 provider unavailable / 空 reason / 加载异常**。
+- Rust 内核 live 生效：见 6.2 `impl='rust'` 新行（id 485/486）；两个 home `Status: available ✓` 表明插件整体加载成功（含 `.pyd` attach）。
+
+### 6.7 证据文件（隔离 scratch，不入库）
+`b8_live_postinstall_check.{py,log}`、`b8_live/p7_live_round1.{json,log}`、`b8_live/rounds.json`、`b8_cold_first_recall.py`、`b8_cold_run{1,2}.out.json`、`b8_live/memory_status_{default,orch}.log`、`b8_live/ledger_obs_final.db`；`docs/b8_acceptance.md` §4/§5 为分支验收与集成验收报告，`docs/b7_issue1_verdict.md`、`docs/b7_rust_acceptance.md` 为前置验收报告。
