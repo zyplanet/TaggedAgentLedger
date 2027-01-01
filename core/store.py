@@ -788,6 +788,14 @@ class LedgerStore:
     ) -> IndexState:
         """Build and install a new frozen IndexState (entry.build_lock held)."""
         entry = self._entry
+        # Issue #8 / B1: the empty-ready memory tracks the published snapshot.
+        # A publish that drops a scope entry (full rebuild, scope invalidation)
+        # forgets the empty-ready mark for that key; keys still published stay.
+        ready_now = entry.empty_scope_ready_snapshot()
+        if ready_now:
+            stale_empty = [k for k in ready_now if k not in scopes]
+            if stale_empty:
+                entry.discard_empty_scope_ready(stale_empty)
         epoch = entry.epoch + (1 if bump_epoch else 0)
         if bump_epoch:
             entry.epoch = epoch
@@ -1174,9 +1182,11 @@ class LedgerStore:
             order = [k for k in old.scope_order if k != key]
             scopes[key] = built
             order.append(key)
+            evicted: list[tuple] = []
             while len(scopes) > self.MAX_SCOPE_CACHE:
                 oldest = order.pop(0)
                 scopes.pop(oldest, None)
+                evicted.append(oldest)
             entry.current = IndexState(
                 epoch=old.epoch + (1 if bump_epoch else 0),
                 key=old.key, rows=old.rows, tokens=old.tokens,
@@ -1187,6 +1197,21 @@ class LedgerStore:
             )
             if bump_epoch:
                 entry.epoch += 1
+            if evicted:
+                # Issue #8 (contract §4.3.1): an LRU eviction ALSO removes the
+                # key from the prewarm request set - but only AFTER the new
+                # state is published (the worker judges `missing` against the
+                # published scopes; dropping it earlier races the publication).
+                # Invalidation removals (_drop_scope/_clear_scopes/full
+                # rebuild) deliberately keep the request set: prewarm must
+                # rebuild those scopes.
+                entry.discard_warm_scope_keys(evicted)
+            if built is _EMPTY_SCOPE_INDEX:
+                # B1 marker: remember the empty ready state (survives the LRU
+                # evicting the marker itself - the snapshot still has 0 rows).
+                entry.mark_empty_scope_ready(key)
+            else:
+                entry.discard_empty_scope_ready((key,))
 
     def _publish_built_global(
         self, rows_map, tokens, index, new_order, new_meta, *, kind: str = "full",
@@ -1728,6 +1753,7 @@ class LedgerStore:
             old = entry.current
             if old is None:
                 return
+            entry.discard_empty_scope_ready((key,))
             scopes = {k: v for k, v in old.scopes.items() if k != key}
             order = tuple(k for k in old.scope_order if k != key)
             entry.current = IndexState(
@@ -1744,6 +1770,7 @@ class LedgerStore:
             old = entry.current
             if old is None:
                 return
+            entry.clear_empty_scope_ready()
             entry.current = IndexState(
                 epoch=old.epoch, key=old.key, rows=old.rows, tokens=old.tokens,
                 snapshot=old.snapshot, row_order=old.row_order, index=old.index,
@@ -1831,13 +1858,14 @@ class LedgerStore:
         ``tx()``; lock order is search -> conn).
         """
         started = time.perf_counter()
+        entry = self._entry
         requested = tuple(self._normalize_scope_keys(scopes))
         if getattr(self._tls, "search_depth", 0) > 0:
             # Nested call inside a held search section: the outer call already
             # waited and owns the lock, so what it requested is ready.
             return PrepareOutcome(True, frozenset(requested), requested, False, 0.0)
         if requested:
-            self._warm_scope_keys.update(requested)
+            self._entry.add_warm_scope_keys(requested)
         budget_ms = resolve_warm_wait_ms(warm_wait_ms)
         deadline = (started + budget_ms / 1000.0) if budget_ms > 0 else None
         if entry_deadline is not None:
@@ -1861,7 +1889,13 @@ class LedgerStore:
                 global_ready = True
             if global_ready and global_ready_at is None:
                 global_ready_at = time.perf_counter()
-            return frozenset(k for k in requested if k in self._scope_cache)
+            cached = frozenset(k for k in requested if k in self._scope_cache)
+            if len(cached) == len(requested):
+                return cached
+            # B1 empty ready markers stay ready even after the LRU evicted the
+            # marker from scope_cache (see Entry.empty_scope_ready).
+            empty_now = entry.empty_scope_ready_snapshot()
+            return cached | frozenset(k for k in requested if k in empty_now)
 
         def active_deadline() -> float | None:
             """Wait deadline in force right now (contract B2 layering).
@@ -1909,6 +1943,18 @@ class LedgerStore:
             ready = observe()
             if global_ready and len(ready) == len(requested):
                 return build(False, ready)
+            if (
+                global_ready
+                and not self._warming
+                and entry.warm_scope_keys_snapshot() <= frozenset(self._scope_cache)
+            ):
+                # Issue #8: the worker is idle and every key of the request
+                # set is already cached, so the remaining requested keys can
+                # never become ready (more scopes requested than
+                # MAX_SCOPE_CACHE: the LRU evicted them out of the request
+                # set). Degrade NOW as partial-ready instead of re-spawning
+                # the worker in an eviction storm.
+                return build(len(ready) < len(requested), ready)
             cur_deadline = active_deadline()
             if cur_deadline is not None and time.perf_counter() >= cur_deadline:
                 return build(True, ready)
@@ -2521,7 +2567,7 @@ class LedgerStore:
         """Start the background single-flight prewarm (global index + scopes)."""
         arg_keys = self._normalize_scope_keys(scopes)
         entry = self._entry
-        entry.warm_scope_keys.update(arg_keys)
+        entry.add_warm_scope_keys(arg_keys)
         with self._conn_lock:
             gen = entry.write_gen
 
@@ -2535,7 +2581,7 @@ class LedgerStore:
                 return None
             st = entry.current
             if st is not None and st.index is not None:
-                pending = [k for k in entry.warm_scope_keys if k not in st.scopes]
+                pending = [k for k in entry.warm_scope_keys_snapshot() if k not in st.scopes]
                 if not pending:
                     ev = threading.Event()
                     ev.set()
@@ -2591,7 +2637,9 @@ class LedgerStore:
                 # keep the SAME worker alive while any requested scope key is
                 # still missing (new scope requests arriving meanwhile only
                 # merge into entry.warm_scope_keys; no second worker spawns)
-                missing = [k for k in self._warm_scope_keys if k not in self._scope_cache]
+                missing = [
+                    k for k in entry.warm_scope_keys_snapshot() if k not in self._scope_cache
+                ]
                 if not missing:
                     break
                 scopes = []
@@ -2666,7 +2714,7 @@ class LedgerStore:
         entry = self._entry
         if entry.cancel.is_set():
             return False
-        entry.warm_scope_keys.update(arg_keys)
+        entry.add_warm_scope_keys(arg_keys)
         with self._conn_lock:
             dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
             gen = entry.write_gen
@@ -2678,7 +2726,10 @@ class LedgerStore:
                 with self._conn_lock:
                     dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
                     gen = entry.write_gen
-            pending_scopes = [k for k in entry.warm_scope_keys if k not in (st.scopes if st else {})]
+            pending_scopes = [
+                k for k in entry.warm_scope_keys_snapshot()
+                if k not in (st.scopes if st else {})
+            ]
             if not pending_scopes:
                 return True
             state_now = entry.current
@@ -2740,7 +2791,9 @@ class LedgerStore:
                 self.retokenize_branch(self._branch)
             rows_map = {m.id: m for m in rows}
             # contract 2: capacity accounting before ANY index is built
-            self._plan_warm(entry, new_order, new_meta, tokens, entry.warm_scope_keys)
+            self._plan_warm(
+                entry, new_order, new_meta, tokens, entry.warm_scope_keys_snapshot()
+            )
             # A7-①/D: global build straight from the DB token strings
             index = self._build_global_index(new_order, tokens, tokens_by_id, exclude=stale)
             if index is None:
@@ -2779,7 +2832,7 @@ class LedgerStore:
                     self._publish_from_meta(meta_now, dv, reason="local")
         pending_scope_keys: list[tuple] = []
         seen_keys: set[tuple] = set()
-        for key in [*entry.warm_scope_keys]:
+        for key in entry.warm_scope_keys_snapshot():
             if key != (None, None) and key not in seen_keys:
                 seen_keys.add(key)
                 pending_scope_keys.append(key)
@@ -2883,6 +2936,11 @@ class LedgerStore:
             if tag_set is not None and not (tag_set & set(mem.tags)):
                 continue
             member_ids.append(mid)
+        if not member_ids:
+            # B1: a zero-member scope is ready immediately - publish the ready
+            # marker, never build a 0-row index (build_index stays untouched).
+            self._publish_scope_state(key, _EMPTY_SCOPE_INDEX, bump_epoch=False)
+            return _EMPTY_SCOPE_INDEX
         stored = self._fetch_tokens(member_ids) if member_ids else {}
         prepared: list[tuple[str, object]] = []
         for mid in member_ids:
@@ -4308,7 +4366,10 @@ LedgerStore._scope_cache_order = property(_scopes_order_get)
 LedgerStore._data_version = property(lambda self: self._dv_seen)
 LedgerStore._write_gen = property(lambda self: self._entry.write_gen)
 LedgerStore._synced_gen = property(lambda self: self._entry.synced_gen)
-LedgerStore._warm_scope_keys = property(lambda self: self._entry.warm_scope_keys)
+# Issue #8: read-only frozenset snapshot of the prewarm request set (locked).
+LedgerStore._warm_scope_keys = property(
+    lambda self: self._entry.warm_scope_keys_snapshot()
+)
 LedgerStore._warming = property(
     lambda self: self._entry.warming,
     lambda self, v: setattr(self._entry, "warming", v),

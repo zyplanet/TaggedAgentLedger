@@ -341,6 +341,22 @@ class Entry:
         self.warm_thread: threading.Thread | None = None
         # prewarm coordination (single-flight)
         self.warm_scope_keys: set[tuple] = set()
+        # Issue #8 (contract §4.3): leaf lock protecting warm_scope_keys.
+        # Lock order is ONLY build_lock -> warm_keys_lock: this lock only wraps
+        # the set copy/update/discard (never I/O, never _plan_warm, never
+        # nests conn_lock/build_lock). Every reader goes through a snapshot so
+        # no thread ever iterates the bare set while another thread updates it
+        # (a concurrent update used to raise "Set changed size during
+        # iteration" inside the prewarm worker, which swallowed it and went
+        # silent).
+        self.warm_keys_lock = threading.Lock()
+        # Issue #8 / B1: keys whose scope was published as the EMPTY ready
+        # marker. B1 readiness is a snapshot property, so it must survive the
+        # LRU evicting the marker from scope_cache (a prepare that requested
+        # more empty scopes than the cap still reports every one as ready).
+        # Cleared on invalidation (_clear_scopes/_drop_scope/full publish) and
+        # when a real (non-empty) index replaces the marker.
+        self.empty_scope_ready: set[tuple] = set()
         self.warming = False
         self.warm_done: threading.Event | None = None
         self.write_gen = 0
@@ -364,6 +380,47 @@ class Entry:
         self.warm_cost_backend = ""
         self.warm_scope_order: list[str] = []
         self.warm_over_budget_warned = False
+
+
+    # -- issue #8: locked accessors for the prewarm request set ------------
+    def add_warm_scope_keys(self, keys) -> None:
+        """Merge requested scope keys into the prewarm request set."""
+        if not keys:
+            return
+        with self.warm_keys_lock:
+            self.warm_scope_keys.update(keys)
+
+    def discard_warm_scope_keys(self, keys) -> None:
+        """Drop keys from the request set (LRU eviction only, contract I2)."""
+        if not keys:
+            return
+        with self.warm_keys_lock:
+            for key in keys:
+                self.warm_scope_keys.discard(key)
+
+    def warm_scope_keys_snapshot(self) -> frozenset:
+        """Locked immutable copy of the request set (iterate THIS, never the set)."""
+        with self.warm_keys_lock:
+            return frozenset(self.warm_scope_keys)
+
+    def mark_empty_scope_ready(self, key: tuple) -> None:
+        with self.warm_keys_lock:
+            self.empty_scope_ready.add(key)
+
+    def discard_empty_scope_ready(self, keys) -> None:
+        if not keys:
+            return
+        with self.warm_keys_lock:
+            for key in keys:
+                self.empty_scope_ready.discard(key)
+
+    def clear_empty_scope_ready(self) -> None:
+        with self.warm_keys_lock:
+            self.empty_scope_ready.clear()
+
+    def empty_scope_ready_snapshot(self) -> frozenset:
+        with self.warm_keys_lock:
+            return frozenset(self.empty_scope_ready)
 
 
 class IndexRegistry:
