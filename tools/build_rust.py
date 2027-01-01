@@ -116,7 +116,11 @@ def main(argv: list[str] | None = None) -> int:
     # Contract A8: the artifact hash is pinned next to it and travels with
     # vendor/** (tests verify the file against this line).
     sums = OUT_DIR / "SHA256SUMS"
-    sums.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
+    # M1: always LF bytes (never text mode with platform newlines) so
+    # `sha256sum -c` works on MSYS/Linux; no CR in the committed file.
+    payload = f"{digest}  {target.name}\n".encode("utf-8")
+    assert b"\r" not in payload
+    sums.write_bytes(payload)
     print(f"build_rust: wrote {target.relative_to(ROOT)} ({size} bytes)")
     print(f"build_rust: wrote {sums.relative_to(ROOT)}")
     print(f"build_rust: sha256 {digest}")

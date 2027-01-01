@@ -455,7 +455,7 @@ def test_provider_events_capture_corpus_missing_and_missed_json(tmp_path, monkey
         obs = ObsStore(tmp_path / "ledger_obs.db")
         try:
             events = obs.all_events()
-            refs = obs.raw_refs_between("2026-01-01", "2026-12-31")
+            refs = obs.raw_refs_between("2020-01-01", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
         finally:
             obs.close()
         assert len(events) == 2

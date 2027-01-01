@@ -229,6 +229,10 @@ class RecallEvent:
     # Additive column (issue #3): which scoring implementation produced this
     # event's scores — one of IMPLS; "" = old row / no scoring ran.
     impl: str = ""
+    # Additive column (issue #1 claim 2, contract C3): tokenizer branch serving
+    # this recall — one of TOKENIZER_BRANCHES (''|bigram|jieba); "" = old row /
+    # template short-circuit (no tokenisation ran).
+    tokenizer_branch: str = ""
 
     def to_row(self) -> tuple[Any, ...]:
         return (
@@ -271,6 +275,7 @@ class RecallEvent:
             ),
             str(self.matched_prefix or "")[:64],
             normalize_impl(self.impl),
+            normalize_tokenizer_branch(self.tokenizer_branch),
         )
 
 
@@ -282,6 +287,7 @@ ROW_COLUMNS = (
     "corpus_missing_json", "missed_json", "cold_start", "origin",
     "query_used_trim", "query_used_len", "query_used_flags", "deadline_hit",
     "build_ms", "warm_ready", "phase_json", "matched_prefix", "impl",
+    "tokenizer_branch",
 )
 
 
@@ -360,6 +366,7 @@ def row_to_event(row: Any) -> RecallEvent:
         ),
         matched_prefix=str(_safe_get(get, "matched_prefix", "") or "")[:64],
         impl=normalize_impl(_safe_get(get, "impl", "")),
+        tokenizer_branch=normalize_tokenizer_branch(_safe_get(get, "tokenizer_branch", "")),
     )
 
 
@@ -548,6 +555,7 @@ def build_event(
     warm_ready: bool = True,
     matched_prefix: str = "",
     impl: str = "",
+    tokenizer_branch: str = "",
 ) -> RecallEvent:
     _assert_warm_invariant(bool(deadline_hit), bool(warm_ready))
     """Pure builder: one prefetch -> one RecallEvent (design §5.1).
@@ -610,6 +618,8 @@ def build_event(
     # carry it) unless the caller passes it explicitly; the value domain is
     # frozen (contract A5: normalize_impl), anything else is recorded as ''.
     impl_value = normalize_impl(impl or getattr(result, "impl", "") or "")
+    # C3: the branch serving this recall (store.branch); short-circuit -> ''.
+    tb_value = normalize_tokenizer_branch(tokenizer_branch)
     if sc_prefix:
         # Template short-circuit event (issue #1 §3.4, frozen shape): no search
         # ran. Identity is ``matched_prefix != ""``; ``outcome`` stays the
@@ -639,6 +649,7 @@ def build_event(
         build_ms_value = 0.0
         phase_value: dict[str, Any] = {}
         impl_value = ""  # short-circuit: no scoring ran
+        tb_value = ""  # short-circuit: no tokenisation ran
     else:
         tiers_payload = cap_tiers_json([tier_projection(t) for t in tier_traces])
         items_payload = [item_projection(ev) for ev in injected[:MAX_ITEMS]]
@@ -694,6 +705,7 @@ def build_event(
         phase=phase_value,
         matched_prefix=sc_prefix,
         impl=impl_value,
+        tokenizer_branch=tb_value,
     )
 
 

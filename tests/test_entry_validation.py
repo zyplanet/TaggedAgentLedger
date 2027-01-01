@@ -329,6 +329,13 @@ def test_tiered_scope_budget_exceeded_degrades_zero_traces(store, monkeypatch):
     # scope times out; only the un-ready tier gets a zero trace whose budget
     # rolls over. deadline_hit=1, warm_ready=0, global evidence non-empty.
     _seed(store, n=30)
+    # B1 (batch7 M1b): a requested scope with ZERO snapshot members is ready
+    # immediately (no 0-row index, no wait), so the timeout case needs a
+    # NON-empty scope that this test has not warmed yet: rows tagged
+    # profile:dev2 exist from the start but only the profile:dev scopes are
+    # warmed by the first search below.
+    store.add(kind="fact", tags=["profile:dev2"], text="部署脚本 日志 第二条 profile 行 一")
+    store.add(kind="fact", tags=["profile:dev2"], text="部署脚本 日志 第二条 profile 行 二")
     store.tiered_search("部署脚本 日志", session_id="s1", project="p1", profile="dev")
     orig = store._build_scope_index
 
@@ -338,7 +345,7 @@ def test_tiered_scope_budget_exceeded_degrades_zero_traces(store, monkeypatch):
 
     monkeypatch.setattr(store, "_build_scope_index", slow)
     res = store.tiered_search(
-        "部署脚本 日志", session_id="s1", project="p1", profile="brandnew",
+        "部署脚本 日志", session_id="s1", project="p1", profile="dev2",
         warm_wait_ms=30,
     )
     assert res.deadline_hit is True and res.warm_ready is False
