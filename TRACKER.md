@@ -46,12 +46,9 @@
 
 ## 4. 下一步
 
-1. **等待用户执行 gateway 重启（唯一确认门）**：orchestrator 已把外部 PowerShell 重启命令（`& "$env:LOCALAPPDATA\hermes\bin\hermes.exe" gateway restart`，禁止在本聊天框输入）交用户，并给出 B4 §8.2 两个选项（默认推荐 A：重启 1 次 + 团队 2 个冷进程同构样本；B：真实重启 3 次）。
-2. **用户重启后 @verifier 独立核对并取证**：
-   - 核对 gateway 新 PID/启动时间晚于重启指令、加载的是新插件路径；两个 home 的 manifest 51 条与 sha256 对齐（注意工作区 CRLF 两文件 `adapter/topics.py`、`core/obs/__init__.py` 与仓内工作区逐字节一致、规范化后与 `main` blob 一致）；
-   - 只读确认 live `ledger.db`/`ledger_obs.db` 已幂等补上 `tokenizer_branch` 列；跑 `hermes memory status`（确认无空 reason 误导，当前 `LEDGER_TRANSPORT` 未设走 inproc）；网关日志无 provider unavailable 告警；
-   - B4 取证：live 样本用 `tests/acceptance/b7_issue1/p7_b4_post_restart_check.py`（先 `--help` 核参数格式，只读 live obs 侧车副本），如选 A 再跑 2 个生产同构冷进程样本（网关 venv python、同一 staged/live 插件目录、live DB 只读副本、完整 `initialize()`→首条真实 `prefetch()`），记录 `duration_ms<7500 & warm_ready=1 & deadline_hit=0 & impl='rust' & tokenizer_branch='bigram'` 原始字段。
-3. **关闭 6 个 issue**：verifier 把 B4/live 证据报回并按合同 §8.3 起草评论（#7/#8 严格区分对方环境观测 vs 我方隔离复现证据；#6 附 memory status 与日志证据；#1/#3/#4 附 main commit、验收报告、A7 基准与 B4 原始样本），orchestrator 审核后用 `gh issue comment` + `gh issue close` 依次关闭 #1 #3 #4 #6 #7 #8，并跑 `gh issue list --state open` 确认清空、更新 TRACKER 终态（含遗留可选加固项：install 回灌 sha256 内容级校验）。
+1. ~~用户执行 gateway 重启~~（已完成：用户 2027-01-01 15:5x 执行重启，新 gateway **PID 34796** 在跑，默认按方案 A 取证；只读确认 obs `recall_event` 已有 `tokenizer_branch` 列，近期非短路行 `impl='rust'`、`tokenizer_branch='bigram'`、`duration_ms` 790/2752ms、`warm_ready=1`、`deadline_hit=0`）。
+2. **当前：@verifier 立即做重启后验收取证（方案 A）**：① 用进程创建时间拿到 PID 34796 精确 ISO 重启时刻，跑 `p7_b4_post_restart_check.py --obs-db <live obs 只读快照> --restarts <ISO> --rounds-json '[{"round":1,"pid":34796,"start_time":...}]'`（注意若窗口内混入短电路或非首条非 sc 样本，如实贴原始字段并说明窗口选取）；② 跑 **2 个生产同构冷进程首查样本**（网关 venv python、同一 staged 插件目录、**live DB 只读拷贝到临时目录**避免写入探针行污染 live 库、完整 `initialize()` → 首条真实 `prefetch()`），要求 3 条样本均满足 `duration_ms<7500 & warm_ready=1 & deadline_hit=0 & impl='rust' & tokenizer_branch='bigram'`；③ 跑 `hermes memory status`、查网关日志无空 reason/unavailable 告警、复核两 home 新进程加载 `.pyd`（`rust` 生效）。把证据报告 commit 到 `test/b8-issues`（`docs/b8_acceptance.md` 追加部署验收节，或独立报告 `docs/b7_issue1_live_verdict.md`）并 push，同时按合同 §8.3 起草 #1/#3/#4/#6/#7/#8 六段关闭评论草稿（贴群里或存文件给路径，不自行执行 `gh issue close`）。
+3. **orchestrator 收齐证据后审核并关闭 6 个 issue**：用 `gh issue comment` + `gh issue close` 关闭 #1 #3 #4 #6 #7 #8，`gh issue list --state open` 确认为空，更新 TRACKER 终态并向用户汇报 commit、证据路径与遗留可选项（install 回灌 sha256 校验加固）。
 
 ## 5. 已裁决事项
 
