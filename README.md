@@ -332,6 +332,114 @@ copy can both be imported and registered in the same multiplexed gateway process
 provider). The client syncs the per-request timeout onto the reused keep-alive socket, so a short first request (e.g.
 `initialize` at 3.0 s) no longer caps later `prefetch` calls (7.6 s budget).
 
+#### Running the service at startup and keeping it alive
+
+Service mode only helps if the service is actually up. Two things have to hold at once: after a reboot, or after
+someone kills the process, the service comes back on its own — and when you stop it on purpose with
+`python -m service stop`, it stays stopped. `tools/service_task.py` is a portable reference that gets both on Windows
+using the Task Scheduler (stdlib only, no home-grown daemon); Linux and macOS use the native units at the end of this
+section.
+
+```powershell
+# Replace the PATH\TO values with your own, then paste.
+
+# install at user logon (default: no admin rights needed)
+python tools\service_task.py install --plugin-root PATH\TO\plugin-root --state-dir PATH\TO\state-dir --port 18765 --python PATH\TO\python.exe --tokenizer-branch jieba --hermes-agent-root PATH\TO\hermes-agent
+
+python tools\service_task.py status --json     # task mode, service.json meta (never the token), /v1/health, log tail
+python tools\service_task.py uninstall         # remove the task
+
+# run from the plugin root so that `python -m service` resolves
+python -m service stop --state-dir PATH\TO\state-dir      # clean stop (rc=0): the supervisor exits and does not restart
+python -m service restart --state-dir PATH\TO\state-dir   # stop then start a fresh process (still supervised)
+```
+
+`status` prints a short summary (and `--json` returns the same fields plus `supervisor_log_tail`; the bearer token
+never appears):
+
+```
+task 'TAL_Ledger_Service': installed (mode=boot)
+service: pid 24020 alive=True port 18765 started_at 2027-01-01T13:34:06+00:00
+health : ok=True pid=24020 tokenizer_branch=jieba
+```
+
+- `--plugin-root` is the directory that contains `service/`, `core/` and `vendor/` (the repository root, or a deployed
+  `plugins/ledger` directory). It is put on `PYTHONPATH` with `vendor` first so `import jieba` resolves to the vendored
+  copy; add `--hermes-agent-root` when the service imports `agent.*`. `install --dry-run` prints the XML it would
+  register and touches nothing.
+- Supervision has two layers. The supervisor loop restarts the service after a non-zero exit (killed or crashed) after
+  `--restart-delay` seconds (default 3); a clean exit (`rc=0`, which is what `python -m service stop` produces) stops the
+  supervisor too. The task itself is kept alive and across reboots by `RestartOnFailure` (999 attempts, 1 minute) plus
+  the trigger, with `ExecutionTimeLimit=PT0S`, `MultipleInstancesPolicy=IgnoreNew` and battery limits disabled. The
+  supervisor log (`<state-dir>/service-supervisor.log`) is appended to and never rotated — delete or trim it if it
+  grows. A service that keeps crashing is restarted indefinitely by default (every `--restart-delay` s); pass
+  `--max-restarts N` to bound it, and look at the `status` log tail if the PID keeps changing. The bearer token in
+  `service.json` is never printed or logged.
+- **Choose a mode for what "startup" means.** `--mode logon` (default) registers `LogonTrigger` (15 s delay) +
+  `InteractiveToken` + `LeastPrivilege`, so an ordinary user can install it; it runs when that user signs in to a
+  desktop session. `--mode boot` registers `BootTrigger` (10 s delay) + `LogonTrigger` (15 s) with `LogonType=S4U` +
+  `RunLevel=LeastPrivilege`, so the service starts without an interactive sign-in; registering it needs an elevated
+  (Administrator) shell, and a non-elevated attempt exits with code 5 plus guidance instead of leaving a broken task.
+  Replacing an existing task of the same name requires `--backup-dir <dir>`: the old XML is exported first and an
+  existing backup file is never overwritten; without the flag install refuses (exit 2) without changing anything.
+- **Tokenizer branch and first start.** Pass `--tokenizer-branch jieba` (or set `LEDGER_TOKENIZER_BRANCH` when
+  installing) to store it in the service environment. Switching an existing library from `bigram` to `jieba`
+  re-tokenises every row in an abortable background job — roughly 40–60 s for ~5k rows; recalls during that window fail
+  open with empty results instead of hanging, and steady state resumes when it finishes.
+- **Upgrades and reinstall.** Stop the service cleanly first: a running service (and a gateway in `inproc` mode) maps
+  native extensions such as `vendor/ledger_core_rs/*.pyd`, and Windows cannot delete a mapped file. Run
+  `python -m service stop --state-dir <state-dir>`, replace the files, then restart through the task
+  (`schtasks /Run /TN <task-name>`) or `python -m service restart`.
+- **What this does not cover.** It supervises the service only, not the gateway or Hermes itself; the tool is a Windows
+  Task Scheduler wrapper (the systemd/launchd snippets below replace it elsewhere); `install --dry-run` prints the XML
+  it would register and touches nothing.
+
+On Linux/macOS use the native mechanisms instead of this tool (same `python -m service run` command, `vendor` first on
+`PYTHONPATH`). Paths are examples; adjust them to match your install.
+
+```ini
+# /etc/systemd/system/tal-ledger.service (or ~/.config/systemd/user/tal-ledger.service)
+[Unit]
+Description=TAL ledger loopback service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tal-ledger
+Environment=PYTHONPATH=/opt/tal-ledger/vendor:/opt/tal-ledger:/opt/hermes-agent
+Environment=LEDGER_TOKENIZER_BRANCH=jieba
+ExecStart=/usr/bin/python3 -m service run --port 18765 --state-dir /var/lib/tal-ledger
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```xml
+<!-- ~/Library/LaunchAgents/com.example.tal-ledger.plist -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.tal-ledger</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>-m</string><string>service</string>
+    <string>run</string><string>--port</string><string>18765</string>
+    <string>--state-dir</string><string>/var/lib/tal-ledger</string>
+  </array>
+  <key>WorkingDirectory</key><string>/opt/tal-ledger</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PYTHONPATH</key><string>/opt/tal-ledger/vendor:/opt/tal-ledger:/opt/hermes-agent</string>
+    <key>LEDGER_TOKENIZER_BRANCH</key><string>jieba</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+```
+
+`Restart=on-failure` and `KeepAlive` with `SuccessfulExit=false` restart only on abnormal exit, so a clean
+`python -m service stop` keeps the service down until the next start.
+
 ## Archiving
 
 ```bash
@@ -362,7 +470,7 @@ the message still counts as `inserted`).
 ## Tests
 
 ```bash
-python3 -m pytest tests -q      # 519 passed on the frozen tree (Python 3.14, with jieba)
+python3 -m pytest tests -q      # full suite (Python 3.14, with jieba; current count in NOTES.md)
 python tests/venv_smoke.py      # smoke test for bare standard-library environments (bigram branch)
 ```
 
