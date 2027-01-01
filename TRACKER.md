@@ -20,10 +20,10 @@
 |---|---|---|---|---|---|
 | B7-M0 | batch7 合同与基线 | @designer / @orchestrator | #1 剩余项（M1b 首查 ≤7.5s + jieba）书面合同落库；#3/#4 按冻结 §7 复核接口无歧义 | ✅ | `dev@334b5be` `issues/batch7_issue1.md`（含 A1–A8 补遗） |
 | B7-M1 | #3 Rust 内核 + #4 bit-exact 金标准 | @dev（实现）/ @verifier（金标准与独立验收） | 全部达成：`_expand` O(1) 索引；crate + abi3 制品入 `SHA256SUMS`；A1–A8 全过；金标 31/31；A7-M 冻结语料 list 中位 86.246ms（<100）、长 query 1.134ms | ✅ | `dev@d0b7de3`、`main@041eeb6`；verdict=PASS 报告 `docs/b7_rust_acceptance.md`（`test/b7-golden@1db036d`） |
-| B7-M2 | #1 主张二 jieba + M1b 首查 ≤7.5s | @dev（实现）/ @verifier（独立验收） | B1–C6/D 代码全部 PASS；B4 按 §8.2 口径（1 live 重启 + 2 冷进程，或 3 轮重启）部署后核对 | 🟨 代码已合 main，待部署 B4 | `main@ba9a582`；`docs/b7_issue1_verdict.md` |
-| B7-M3 | 合并 dev→main、部署与关闭 #1/#3/#4（及 B8 合批） | @orchestrator / @dev / @verifier / 用户（重启门） | `dev`/`main` 已合推；两个 live home 安装核对通过后交用户重启命令；重启后 B4 + live sha256/obs 核对全过；6 个 issue 评论并 close | 🟨 待执行双 home 安装与用户一次重启 | `dev@db396fb`、`main@ba9a582` |
-| B8-M1 | #6 service transport 准入与工具路由修复 | @designer（合同）/ @dev（实现）/ @verifier（验收） | 代码 PASS 已合 dev/main；部署后 live 无空 reason 告警 + `hermes memory status` 正常 | 🟨 已合 main 待部署生效 | `main@ba9a582`；`docs/b8_acceptance.md` §4/§5（`1ed61a4`） |
-| B8-M2 | #7 install 保留 target 增补 + #8 prewarm LRU 收敛 | @designer（合同）/ @dev（实现）/ @verifier（验收） | 代码 PASS 已合 dev/main；部署后两 home manifest 51 条 sha256 对齐（`extras=0`）+ 关闭评论按 §8.3 证据口径 | 🟨 已合 main 待部署生效 | `main@ba9a582`；`docs/b8_acceptance.md` §4/§5 |
+| B7-M2 | #1 主张二 jieba + M1b 首查 ≤7.5s | @dev（实现）/ @verifier（独立验收） | B1–C6/D 代码 PASS；B4 按 §8.2 方案 A 3/3 达标（live 2752.117ms + cold 996.945/997.805ms） | ✅ | `main@ad112fc`；`docs/b8_acceptance.md` §6 |
+| B7-M3 | 合并 dev→main、部署与关闭 #1/#3/#4（及 B8 合批） | @orchestrator / @dev / @verifier / 用户（重启门） | `dev`/`main` 合推；两 home 部署 sha 核对通过；用户重启 PID 34796 生效；B4/live 核对全过；#1/#3/#4/#6/#7/#8 全部评论关闭，`gh issue list --state open` = `[]` | ✅ | `main@ad112fc`（终态 TRACKER 随后同步）；2027-01-01T08:00Z 全闭 |
+| B8-M1 | #6 service transport 准入与工具路由修复 | @designer（合同）/ @dev（实现）/ @verifier（验收） | 代码 PASS + 部署后 `hermes memory status` 两 home available 无空 reason、日志无异常；#6 CLOSED(COMPLETED) | ✅ | `main@ad112fc`；`docs/b8_acceptance.md` §4.1/§5/§6.6 |
+| B8-M2 | #7 install 保留 target 增补 + #8 prewarm LRU 收敛 | @designer（合同）/ @dev（实现）/ @verifier（验收） | 代码与隔离探针 PASS，#7 本机 extras=0 已按 §8.3 口径如实写明；#7/#8 CLOSED(COMPLETED) | ✅ | `main@ad112fc`；`docs/b8_acceptance.md` §4.2/4.3/§5/§6 |
 
 ## 2. 任务卡
 
@@ -46,9 +46,14 @@
 
 ## 4. 下一步
 
-1. ~~用户执行 gateway 重启~~（已完成：用户 2027-01-01 15:5x 执行重启，新 gateway **PID 34796** 在跑，默认按方案 A 取证；只读确认 obs `recall_event` 已有 `tokenizer_branch` 列，近期非短路行 `impl='rust'`、`tokenizer_branch='bigram'`、`duration_ms` 790/2752ms、`warm_ready=1`、`deadline_hit=0`）。
-2. **当前：@verifier 立即做重启后验收取证（方案 A）**：① 用进程创建时间拿到 PID 34796 精确 ISO 重启时刻，跑 `p7_b4_post_restart_check.py --obs-db <live obs 只读快照> --restarts <ISO> --rounds-json '[{"round":1,"pid":34796,"start_time":...}]'`（注意若窗口内混入短电路或非首条非 sc 样本，如实贴原始字段并说明窗口选取）；② 跑 **2 个生产同构冷进程首查样本**（网关 venv python、同一 staged 插件目录、**live DB 只读拷贝到临时目录**避免写入探针行污染 live 库、完整 `initialize()` → 首条真实 `prefetch()`），要求 3 条样本均满足 `duration_ms<7500 & warm_ready=1 & deadline_hit=0 & impl='rust' & tokenizer_branch='bigram'`；③ 跑 `hermes memory status`、查网关日志无空 reason/unavailable 告警、复核两 home 新进程加载 `.pyd`（`rust` 生效）。把证据报告 commit 到 `test/b8-issues`（`docs/b8_acceptance.md` 追加部署验收节，或独立报告 `docs/b7_issue1_live_verdict.md`）并 push，同时按合同 §8.3 起草 #1/#3/#4/#6/#7/#8 六段关闭评论草稿（贴群里或存文件给路径，不自行执行 `gh issue close`）。
-3. **orchestrator 收齐证据后审核并关闭 6 个 issue**：用 `gh issue comment` + `gh issue close` 关闭 #1 #3 #4 #6 #7 #8，`gh issue list --state open` 确认为空，更新 TRACKER 终态并向用户汇报 commit、证据路径与遗留可选项（install 回灌 sha256 校验加固）。
+全部目标已达成（#1–#8 除历史已闭外均 CLOSED / COMPLETED，`gh issue list --state open` 返回 `[]`），无待办开发项。
+
+可选后续（非本批范围，需用户另行发起）：
+1. #7 回灌 extras 校验升级为内容/sha256 级（当前按合同存在+`st_size` 已收口）；
+2. 给 `adapter/topics.py`、`core/obs/__init__.py` 等补 `.gitattributes` 文本 LF 规范化，便于未来与 git blob 做逐字节 sha256 直比；
+3. 未来如切 `LEDGER_TRANSPORT=service`，再按 §8.1 口径评估独立伴生 service 的进程生命周期管理；清理本地历史 worktree/分支（需用户同意再执行删分支）。
+
+**证据索引**：验收报告 `docs/b8_acceptance.md`（含 §4 分支 PASS、§5 集成 PASS、§6 部署与 B4 方案 A 3/3 PASS）、`docs/b7_rust_acceptance.md`、`docs/b7_issue1_verdict.md`；原始观测与探针输出存于 verifier scratch（`scratch/b8_live/`、`scratch/b8_cold_run{1,2}.out.json`）；live 回滚备份在 `C:\Users\diphda\AppData\Local\hermes\backups\ledger-pre-batch78-20270101T065342Z\`。
 
 ## 5. 已裁决事项
 
@@ -76,3 +81,4 @@
 - 2026-12-31 @orchestrator：三条分支独立验收全部 verdict=PASS（`test/b8-issues@cf04d24`，`docs/b8_acceptance.md` §4；#7 size 校验判符合合同文字，sha256 列可选加固）。按 #6→#7→#8 顺序合入 `dev`，仅 `NOTES.md` §7.3/§7.4 相邻插入冲突（两节全保留，7.3→7.4），其余无冲突，文件级 diff 与三分支并集一致；再合入 `test/b8-issues@cf04d24` 得合并 HEAD `f15049e`。暂不推 `main`，建 `wt-verify-integration` 交 @verifier 做集成总验收。
 - 2026-12-31 @orchestrator：集成总验收 verdict=PASS（`test/b8-issues@1ed61a4` 报告 §5，`docs/b8_acceptance.md` 已并入 `dev`；43 PASS/1 INFO、b7_issue1 87/0、两 gate PASS，pytest 唯一失败判为既有 loopback flake 隔离 3/3 过）。追认 designer §8 补遗 `9303a78`（双 home 部署、先停后装后续前置、B4 §8.2 等价口径、§8.3 关闭证据分列——本机 live 勘察无 `start-tal.cmd`/`service.json`/repo 外增补，issue 中 live 增补描述属对方环境观测）。`origin/dev@db396fb`、`origin/main@ba9a582` 已合推；派 @dev 做双 home 备份安装，准备给用户交一次 gateway 重启命令。
 - 2027-01-01 @orchestrator：@dev 完成双 home 备份（`...\hermes\backups\ledger-pre-batch78-20270101T065342Z\`）与 `--allow-real` 安装（均无 preserve/note）。orchestrator 独立只读复核：51 文件内容全部对齐 `main`（`adapter/topics.py`、`core/obs/__init__.py` 为工作区 CRLF 行尾，与仓内工作区逐字节一致、规范化后与 blob 相同）、`extras=0`、manifest v1 51 条、`.pyd` sha `5f433ee5…` 与 LF `SHA256SUMS` 正确。进入唯一确认门：交用户外部执行 gateway 重启命令。
+- 2027-01-01 @orchestrator：**全部目标 issue 闭环完成**。用户重启 gateway（新 PID 34796，2027-01-01T07:52:55.464Z）；verifier 部署后独立取证 verdict=PASS（`test/b8-issues@14dc163`，`docs/b8_acceptance.md` §6）：B4 方案 A 3/3 达标（live id 485 2752.117ms + 冷进程 996.945/997.805ms，均 rust/bigram/warm_ready=1/deadline_hit=0），`hermes memory status` 两 home available、obs 补齐 `tokenizer_branch`、日志无异常。报告合入 `dev` 与 `main`（`origin/main@ad112fc`）。orchestrator 审核 6 份 §8.3 评论后用 `gh issue comment` + `gh issue close --reason completed` 关闭 #1、#3、#4、#6、#7、#8（时间 2027-01-01T07:59:59Z~08:00:22Z），`gh issue list --state open` 实测为 `[]`。
