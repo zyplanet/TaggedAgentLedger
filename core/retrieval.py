@@ -14,6 +14,7 @@ cache, and the diagnostic coverage/missing-term fields on each hit.
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -119,6 +120,23 @@ ZH_STOPWORDS: frozenset[str] = frozenset({
     "也", "还", "又", "再", "才", "很", "太",
 })
 
+# C-QN: single-character CLOSED-CLASS noise of the jieba query branch (R2).
+# jieba emitted these as standalone query tokens with very high df (是 22%,
+# 把 19.7%, 你 14.5%, 它 12.5% ...), filling the candidate slate so session
+# dedupe emptied injections. 19 single characters, verbatim; closed classes
+# only (pronouns / copula / coverbs). NEVER add polarity negations
+# (不 没 无 别 未), conjunctions with signal (和 及 或) or content/measure
+# characters (会 用 问 先 做 有 上 下 内 外 多 少 高 低 各 本 该 每 等 一 个) --
+# a filtered real signal word loses the hit outright. The len==1 guard means
+# two-character words (把握, 你们, 问题 ...) are never touched.
+JIEBA_SINGLE_NOISE: frozenset[str] = frozenset(
+    "为 从 他 以 们 你 其 她 它 对 我 把 是 给 被 让 跟 这 那".split()
+)
+
+# R1: a token made only of \W (or underscore) characters is pure punctuation /
+# symbols -- structural test, not a punctuation blacklist (，。？… 、（） etc.).
+_JIEBA_SYMBOL_ONLY = re.compile(r"^[\W_]+$")
+
 ENV_ZH_STOPWORDS = "LEDGER_ZH_STOPWORDS"
 _ZH_ON = frozenset({"1", "true", "yes", "on"})
 _ZH_OFF = frozenset({"0", "false", "no", "off"})
@@ -170,7 +188,40 @@ def _zh_wrap(query_fn: Callable[[str], list[str]]) -> Callable[[str], list[str]]
 
 
 _bigram_query_zh = _zh_wrap(_bigram_query)
-_jieba_query_zh = _zh_wrap(b4a_tok.query_tokens)
+
+
+def filter_jieba_query_noise(tokens: Sequence[str]) -> list[str]:
+    """C-QN R1 + R2: drop pure-symbol tokens and the 19 closed-class singles.
+
+    Order/dups are preserved; never adds tokens and never empties on purpose
+    (the never-empty guarantee is R3 in ``_jieba_query_zh``). Index side,
+    bigram branch and scoring parameters are not involved.
+    """
+    return [
+        t
+        for t in tokens
+        if not _JIEBA_SYMBOL_ONLY.match(t)
+        and not (len(t) == 1 and t in JIEBA_SINGLE_NOISE)
+    ]
+
+
+def _jieba_query_zh(text: str) -> list[str]:
+    """Query tokenizer of the jieba branch: B4A query tokens -> R1/R2 -> ZH stopwords.
+
+    R3: if a non-empty raw token list is filtered down to nothing, fall back to
+    the longest non-symbol raw token (first on ties); if every raw token is
+    symbol-only, take the longest raw token (first on ties). Empty input stays
+    empty. ``filter_zh_stopwords`` keeps its own fallback and
+    ``LEDGER_ZH_STOPWORDS`` switch semantics (R1/R2 run regardless of it).
+    """
+    raw = list(b4a_tok.query_tokens(text))
+    out = filter_zh_stopwords(filter_jieba_query_noise(raw))
+    if out or not raw:
+        return out
+    non_symbol = [t for t in raw if not _JIEBA_SYMBOL_ONLY.match(t)]
+    if non_symbol:
+        return [max(non_symbol, key=len)]
+    return [max(raw, key=len)]
 
 
 def load_jieba():
