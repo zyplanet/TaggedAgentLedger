@@ -42,3 +42,16 @@ and none is needed at runtime):
 The kernel contains no other third-party code; its BM25 semantics, `stem_term`
 rules, `_within_one_edit`, `_phrasable` and `window_proximity` follow the
 vendored Brain4Agent module named above.
+
+## jieba 0.42.1 (`vendor/jieba/`)
+
+`vendor/jieba/` is an unmodified vendored copy of the jieba Chinese
+segmentation library, version **0.42.1**, licensed under the **MIT License**
+(copyright (c) 2013 Sun Junyi). The upstream MIT licence text is at
+`vendor/jieba/LICENSE`. Only the modules needed for `jieba.cut` /
+`jieba.tokenize` are shipped (`__init__.py`, `__main__.py`, `_compat.py`,
+`dict.txt`, `finalseg/`); the optional `posseg/`, `analyse/` and `lac_small/`
+trees are pruned. `dict.txt` is byte-identical to upstream 0.42.1
+(sha256 7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8).
+No algorithm or dictionary file is modified. jieba is used only when
+`LEDGER_TOKENIZER_BRANCH=jieba` is set explicitly (default is bigram).

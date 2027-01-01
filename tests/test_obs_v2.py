@@ -346,13 +346,13 @@ def test_proxy_ref_signals_and_summary(tmp_path, monkeypatch):
             assert p._obs_df, "df cache built in background after initialize"
             # lexical_reuse: a new turn reusing >=2 rare words of the injected item
             p.sync_turn(text, "好的", session_id="s1")
-            refs = obs.raw_refs_between("2026-01-01", "2026-12-31")
+            refs = obs.raw_refs_between("2020-01-01", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
             reuse = [r for r in refs if r["signal"] == "lexical_reuse"]
             assert reuse and reuse[0]["memory_id"] == ev.items[0]["id"]
             assert reuse[0]["overlap_n"] >= 2 and reuse[0]["event_id"] is not None
             # searched_again: searching for what was just injected
             _call(p, "memory_search", {"query": query})
-            refs = obs.raw_refs_between("2026-01-01", "2026-12-31")
+            refs = obs.raw_refs_between("2020-01-01", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
             assert any(r["signal"] == "searched_again" for r in refs)
         finally:
             obs.close()

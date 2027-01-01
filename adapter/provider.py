@@ -388,8 +388,17 @@ def _load_search_config() -> tuple[
     _zh_on, zh_warning = _retrieval.parse_zh_stopwords(
         os.environ.get(_retrieval.ENV_ZH_STOPWORDS, "")
     )
+    # Contract C1: the tokenizer branch is resolved through the single source
+    # in core.retrieval (default bigram; jieba only when explicitly requested
+    # and importable). Its warning joins the provider's config_warning list.
+    _tb_branch, tokenizer_warning = _retrieval.resolve_tokenizer_branch(
+        os.environ.get(_retrieval.TOKENIZER_BRANCH_ENV, "")
+    )
     warnings = [
-        w for w in (warning, deadline_warning, tool_warning, warm_warning, zh_warning) if w
+        w
+        for w in (warning, deadline_warning, tool_warning, warm_warning, zh_warning,
+                  tokenizer_warning)
+        if w
     ]
     # issue #1 claim 1: operator-supplied template short-circuit prefixes.
     template_prefixes, tpl_warning = parse_template_prefixes(
@@ -988,6 +997,9 @@ class LedgerProvider(MemoryProvider):
                 build_ms=float(getattr(result, "build_ms", 0.0) or 0.0),
                 phase=getattr(result, "phase", None),
                 matched_prefix=matched_prefix,
+                # contract C3: the branch serving this recall; build_event
+                # forces '' for template short-circuit events.
+                tokenizer_branch=getattr(self._store, "branch", "") or "",
             )
             row_id = obs.record_recall(event)
             # E4: rare-word sets for the batch come from the cached df table; an
@@ -1684,6 +1696,11 @@ class LedgerProvider(MemoryProvider):
                 stats["project"] = self._project
                 stats["profile"] = self._profile
                 stats["agent_context"] = self._agent_context
+                # contract C2: branch-switch job visibility -> stats()["retokenize"]
+                try:
+                    stats["retokenize"] = store.retokenize_status()
+                except Exception:  # noqa: BLE001 - stats must never raise
+                    stats["retokenize"] = None
             obs = self._obs or ObsRecorder(enabled=False)
             try:
                 stats["obs"] = obs.stats_block(stats.get("anchor"))

@@ -326,7 +326,9 @@ def _event(impl: str = "", *, matched_prefix: str = "") -> obs_model.RecallEvent
 
 def test_impl_column_is_additive_with_frozen_domain():
     assert "impl" in obs_model.ROW_COLUMNS
-    assert obs_model.ROW_COLUMNS[-1] == "impl"  # appended at the end
+    # appended at the end (impl first; contract C3 src/b7-issue1 appends
+    # tokenizer_branch right after it)
+    assert tuple(obs_model.ROW_COLUMNS[-2:]) == ("impl", "tokenizer_branch")
     assert any(name == "impl" for name, _ddl in ADDITIVE_COLUMNS["recall_event"])
     assert obs_model.IMPLS == (
         "", "python", "rust", "fallback-import", "fallback-abi", "fallback-error",
@@ -448,6 +450,12 @@ def test_artifact_sha256sums_and_gitignore_boundary():
     assert artifact.is_file(), f"missing built artifact under {vendor}"
     sums = vendor / "SHA256SUMS"
     assert sums.is_file()
+    # M1: LF only — a CRLF checksum file breaks `sha256sum -c` on MSYS/Linux
+    raw_sums = sums.read_bytes()
+    _CR = bytes([13])
+    _LF = bytes([10])
+    assert _CR not in raw_sums, "SHA256SUMS must be LF-terminated (no CR)"
+    assert raw_sums.endswith(_LF) and raw_sums.count(_LF) == 1
     entries = {}
     for line in sums.read_text(encoding="utf-8").splitlines():
         if line.strip():
