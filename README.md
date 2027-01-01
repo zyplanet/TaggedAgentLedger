@@ -134,6 +134,8 @@ memory:
 
 > `install.py` only copies files and never edits config. Restart the host process afterwards; a running process does not hot-reload plugins.
 
+> **Live additions survive a reinstall (issue #7).** `install.py` records the exact files it shipped in `<plugins/ledger>/.tal-install-manifest.json`. On the next install, any file or empty directory in the target that is **not** in that manifest is a repo-external addition (your own helper script, notes, an extra directory): it is staged next to the target, restored after the rebuild, verified byte-for-byte, and printed (`preserve: <path>` plus `preserved N repo-external path(s) not shipped by this install`). Files the previous manifest shipped but the current repo no longer ships are **not** additions — they are removed by the rebuild. `__pycache__`/`*.pyc`/`*.pyo` are never treated as additions (and are cleaned). A first install with no previous manifest compares against the current repo deploy list instead and prints `note: no previous install manifest; comparing against this repo deploy list`; the preserved list is printed so you can delete what you do not want, and the note is gone on the next install once a manifest exists.
+
 **3. Check it works**
 
 Tell the agent “记一下：我在用 WSL 跑训练”, then ask “我平时怎么跑训练的”, or have it call `memory_stats`.
