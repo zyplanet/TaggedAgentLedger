@@ -46,12 +46,12 @@
 
 ## 4. 下一步
 
-1. **@dev 立即执行双 home 部署安装（不重启 gateway，不动库）**：从 `D:\hermes-workspace\hermes-memory`（产品树与 `main@ba9a582` 一致，先用 `git diff main HEAD -- plugin core adapter vendor service` 核实为空）运行：
-   - 先备份 `C:\Users\diphda\AppData\Local\hermes\plugins\ledger` 与 `C:\Users\diphda\AppData\Local\hermes\profiles\orchestrator\plugins\ledger` 到 `C:\Users\diphda\AppData\Local\hermes\backups\ledger-pre-batch78-<UTC时间戳>\{default,orchestrator}\`；
-   - 用 `python3 plugin/install.py <home> --allow-real` 对两个 home 各装一次（预期 stdout 各仅 1 行 `installed ledger provider -> ...`、无 preserve/note；若出现任何 `preserve:`/`note:` 行立刻停下报告）；
-   - 自验：两个 `.tal-install-manifest.json` `files` == `deploy_files()`（51 条）、target 内 deploy 集逐文件 sha256 == `main` 源文件（含 `.pyd` `5f433ee5…` 与 `vendor/jieba`），`__init__.py` 之外非 deploy 文件只有 `__pycache__`；回群贴完整自验摘要。
-2. **@orchestrator** 核 @dev 自验后把 gateway 重启命令交给用户（PowerShell 外部窗口执行 `hermes gateway restart` 或 `& "$env:LOCALAPPDATA\hermes\bin\hermes.exe" gateway restart`；明确提醒**不要在本聊天窗口输入**，因为本 bot 跑在被重启的 gateway 内），同时给 §8.2 两个 B4 选项让用户选（默认推荐选项 A：只重启 1 次 + 团队补 2 个生产同构冷进程样本）。
-3. 用户重启回来后：**@verifier** 独立核对两 home 文件 sha256/manifest/obs `tokenizer_branch` 列、`hermes memory status` 无空 reason、跑 `p7_b4_post_restart_check.py` 与冷进程样本（如选 A），把结果与原始字段报回，并按合同 §8.3 口径起草 6 个 issue 的证据分列关闭评论交 orchestrator 审核后关闭。
+1. **等待用户执行 gateway 重启（唯一确认门）**：orchestrator 已把外部 PowerShell 重启命令（`& "$env:LOCALAPPDATA\hermes\bin\hermes.exe" gateway restart`，禁止在本聊天框输入）交用户，并给出 B4 §8.2 两个选项（默认推荐 A：重启 1 次 + 团队 2 个冷进程同构样本；B：真实重启 3 次）。
+2. **用户重启后 @verifier 独立核对并取证**：
+   - 核对 gateway 新 PID/启动时间晚于重启指令、加载的是新插件路径；两个 home 的 manifest 51 条与 sha256 对齐（注意工作区 CRLF 两文件 `adapter/topics.py`、`core/obs/__init__.py` 与仓内工作区逐字节一致、规范化后与 `main` blob 一致）；
+   - 只读确认 live `ledger.db`/`ledger_obs.db` 已幂等补上 `tokenizer_branch` 列；跑 `hermes memory status`（确认无空 reason 误导，当前 `LEDGER_TRANSPORT` 未设走 inproc）；网关日志无 provider unavailable 告警；
+   - B4 取证：live 样本用 `tests/acceptance/b7_issue1/p7_b4_post_restart_check.py`（先 `--help` 核参数格式，只读 live obs 侧车副本），如选 A 再跑 2 个生产同构冷进程样本（网关 venv python、同一 staged/live 插件目录、live DB 只读副本、完整 `initialize()`→首条真实 `prefetch()`），记录 `duration_ms<7500 & warm_ready=1 & deadline_hit=0 & impl='rust' & tokenizer_branch='bigram'` 原始字段。
+3. **关闭 6 个 issue**：verifier 把 B4/live 证据报回并按合同 §8.3 起草评论（#7/#8 严格区分对方环境观测 vs 我方隔离复现证据；#6 附 memory status 与日志证据；#1/#3/#4 附 main commit、验收报告、A7 基准与 B4 原始样本），orchestrator 审核后用 `gh issue comment` + `gh issue close` 依次关闭 #1 #3 #4 #6 #7 #8，并跑 `gh issue list --state open` 确认清空、更新 TRACKER 终态（含遗留可选加固项：install 回灌 sha256 内容级校验）。
 
 ## 5. 已裁决事项
 
@@ -78,3 +78,4 @@
 - 2026-12-31 @orchestrator：开发方交三条实现 `#6@42cf38e`、`#7@ef10de7`、`#8@23d6b4b`；核对均含 T7-ISSUE1 `516ac62` 与 `test/b8-issues@ad2720e`、verifier 独占文件零改动。建 detach 验收 worktree `wt-verify-i6`/`wt-verify-i7`/`wt-verify-i8`，#裁决-8 补第③条跨批回归门（#8 与合并树须过 `b7_issue1` run_all 87/0），派 @verifier 独立验收。
 - 2026-12-31 @orchestrator：三条分支独立验收全部 verdict=PASS（`test/b8-issues@cf04d24`，`docs/b8_acceptance.md` §4；#7 size 校验判符合合同文字，sha256 列可选加固）。按 #6→#7→#8 顺序合入 `dev`，仅 `NOTES.md` §7.3/§7.4 相邻插入冲突（两节全保留，7.3→7.4），其余无冲突，文件级 diff 与三分支并集一致；再合入 `test/b8-issues@cf04d24` 得合并 HEAD `f15049e`。暂不推 `main`，建 `wt-verify-integration` 交 @verifier 做集成总验收。
 - 2026-12-31 @orchestrator：集成总验收 verdict=PASS（`test/b8-issues@1ed61a4` 报告 §5，`docs/b8_acceptance.md` 已并入 `dev`；43 PASS/1 INFO、b7_issue1 87/0、两 gate PASS，pytest 唯一失败判为既有 loopback flake 隔离 3/3 过）。追认 designer §8 补遗 `9303a78`（双 home 部署、先停后装后续前置、B4 §8.2 等价口径、§8.3 关闭证据分列——本机 live 勘察无 `start-tal.cmd`/`service.json`/repo 外增补，issue 中 live 增补描述属对方环境观测）。`origin/dev@db396fb`、`origin/main@ba9a582` 已合推；派 @dev 做双 home 备份安装，准备给用户交一次 gateway 重启命令。
+- 2027-01-01 @orchestrator：@dev 完成双 home 备份（`...\hermes\backups\ledger-pre-batch78-20270101T065342Z\`）与 `--allow-real` 安装（均无 preserve/note）。orchestrator 独立只读复核：51 文件内容全部对齐 `main`（`adapter/topics.py`、`core/obs/__init__.py` 为工作区 CRLF 行尾，与仓内工作区逐字节一致、规范化后与 blob 相同）、`extras=0`、manifest v1 51 条、`.pyd` sha `5f433ee5…` 与 LF `SHA256SUMS` 正确。进入唯一确认门：交用户外部执行 gateway 重启命令。
