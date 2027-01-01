@@ -68,3 +68,27 @@ B8_REPO_ROOT=<被测仓库路径> python3 tests/acceptance/b8_issues/p3_issue8.p
 | #7 | `ef10de7` | **PASS** | p2 13/0/0 + 1 INFO(symlink 权限) | 637 passed | 校验按合同为 size 级；sha256 加固仅建议 |
 | #8 | `23d6b4b` | **PASS** | p3 7/7 + b7_issue1 87/0 | 637 passed | release_gate/golden_gate 全 PASS；bench 478.6ms/15.8ms/45 |
 三条合入 `dev` 后由 @verifier 在集成树上总跑 `b8_issues/run_all.py`（目标 44 PASS / 0 FAIL / 0 RED，含 1 INFO symlink skip）+ `b7_issue1/run_all.py`（87 PASS）再合 `main`；部署与 gateway 重启统一一次，由用户执行。
+
+---
+
+## 5. 集成总验收（放行 `main` 前最后一道门）— **verdict = PASS**
+
+验收树：`D:\hermes-workspace\wt-verify-integration`（detach **`feac8e5`** = `feac8e5edc78828a6812d910425267dde7b1cb0c`，`origin/dev` 合并 `feat/issue6-service@42cf38e` → `feat/issue7-install@ef10de7` → `feat/issue8-prewarm@23d6b4b` → `test/b8-issues@cf04d24` 后的合并提交 `122ab59` + TRACKER 记录）。
+
+### 5.1 并集与归属独立核对
+- `git diff feac8e5 origin/dev`（验收时 `origin/dev`=`9303a78` docs-only 补遗）**仅 2 个文档文件**：`issues/batch7_issue1.md`(+1) + `issues/batch8_issue6_7_8_contract.md`(+44/-7)，产品与测试零改动 → 不影响本 verdict。
+- 三条分支并集一致性（空 diff 即无串改）：`git diff HEAD origin/feat/issue6-service -- adapter/ tests/test_service_skeleton.py tests/test_architecture.py` 空；`git diff HEAD origin/feat/issue7-install -- plugin/install.py tests/test_install_preserve.py` 空；`git diff HEAD origin/feat/issue8-prewarm -- core/store.py core/index_registry.py tests/test_b8_prewarm_scopes.py tests/test_entry_validation.py` 空。
+- 探针与门脚本未被产品改动：`git diff HEAD origin/test/b8-issues -- tests/acceptance/b8_issues docs/b8_acceptance.md tests/acceptance/b7_impl tests/acceptance/b7_issue1 tools/b7_golden_gate.py tools/release_gate.py` 空。
+- `NOTES.md` 两节并存且无冲突标记：`### 7.3 ...`(422) → `### 7.4 ...`(433) → `## 8. 归属`(446)；`git grep "<<<<<<<\|>>>>>>>"` 对 `NOTES.md/README*.md/TRACKER.md` 无命中；`plugin/install.py::deploy_files()` 计数 **51**。
+
+### 5.2 集成树总跑结果
+| 门 | 命令 | 结果 |
+|---|---|---|
+| batch8 全套探针 | `B8_REPO_ROOT=wt-verify-integration python3 tests/acceptance/b8_issues/run_all.py` | **rc=0：43 PASS / 0 FAIL / 0 RED / 1 INFO**（p1_issue6 23/23；p2_issue7 13/0/1 INFO symlink 权限 skip；p3_issue8 7/7 —— 共 44 行，与预期「44 行全部非 FAIL」一致；行数说明：预期 44 指总行数，PASS 43 + INFO 1） |
+| batch7 跨批回归 | `B7_REPO_ROOT=wt-verify-integration python3 tests/acceptance/b7_issue1/run_all.py` | **rc=0：87 PASS / 0 FAIL / 0 RED**（p1 17、p2 15+2 INFO、p3 11、p4 14、p5 8、p6 9+3 INFO、p7 4、p8 9+2 INFO） |
+| 全量单测 | `python3 -m pytest tests -q` | **646 passed / 1 failed** —— 唯一失败项为已知 Windows loopback 既有 flake `test_service_skeleton.py::test_auth_unknown_method_bad_request_and_body_limit`（`ConnectionAbortedError [WinError 10053]`：客户端发 4MB+1 时服务端 413 后先关连接）；**隔离复跑 3/3 passed**（`b8_integration/flake_rerun_{1,2,3}.log`）；失败堆栈位于测试自身 client 代码，该测试函数相对 `89a0d23` **零改动**，且 T7-ISSUE1 验收（#6 尚未落地）已出现过同一失败 → 既有 flake，非 #6 新增资源释放问题 |
+| Rust/金标门 | `python3 tools/b7_golden_gate.py` | **PASSED**（金标 31 + 探针 57：p1 22+1 INFO、p2 27、p3 8+9 INFO；A7 冻结语料中位 **83.554ms**、120-term 长 query 中位 **1.109ms**） |
+| 发布门 | `python3 tools/release_gate.py` | **GATE PASSED**（prewarm_1x 343.7ms、22 inputs clean、warm_8k p95 701.7ms、add max 188.46ms、heartbeat 38.9ms、lock_wait p95 6.94ms、prewarm_2x_global 1011.2ms≤6600、`PASS golden_gate(--skip-probes) rc=0`） |
+
+### 5.3 结论
+`origin/dev@feac8e5`（及 docs-only `9303a78`）**集成验收 PASS**，可合入 `main` 并进入统一部署：对两个 home（默认 `C:\Users\diphda\AppData\Local\hermes` 与 `...\hermes\profiles\orchestrator`）各跑一次 `plugin/install.py <home> --allow-real`，随后由用户执行一次 gateway 重启；B4 出口门（`p7_b4_post_restart_check.py` live 首样本 + 设计 §8.2 等价口径的冷进程样本）与 #6/#7 部署后 live 核对（两 home manifest 51 条且 == `deploy_files()`、逐文件 sha256 对齐、`.pyd` sha `5f433ee5…ddc949`、首装 `extras=0` 无 `preserve:`/`note:` 行）留部署阶段由 @verifier 执行。
