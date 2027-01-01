@@ -326,6 +326,11 @@ wall clock as `budget_ms`, and the service caps its entry budget to `min(7000, b
 never 0). Index state never leaves the service process, and the service process is the **single writer** of the
 database. Service-side limits: request body ≤ 4 MB, `prefetch.query` ≤ 200,000 chars, `tool.call.args` ≤ 1 MB,
 16 in-flight requests (`503 overloaded`, `service.stop` and health exempt), 32 instances (least-recently-used evicted).
+In `service` mode the plugin entry loads only the thin loopback client inside its own package namespace: it adds nothing
+to `sys.path` and claims no top-level `core`/`adapter`/`service` name, so a default-home copy and a `profiles/<name>`
+copy can both be imported and registered in the same multiplexed gateway process (each profile keeps its own memory
+provider). The client syncs the per-request timeout onto the reused keep-alive socket, so a short first request (e.g.
+`initialize` at 3.0 s) no longer caps later `prefetch` calls (7.6 s budget).
 
 ## Archiving
 

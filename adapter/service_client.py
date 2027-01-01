@@ -188,8 +188,16 @@ class ServiceClient:
             headers["Authorization"] = f"Bearer {info.get('token', '')}"
         conn, _info = self._conn()
         old_timeout = conn.timeout
-        if timeout is not None:
-            conn.timeout = float(timeout)
+        timeout_s = float(timeout) if timeout is not None else float(self._default_timeout)
+        conn.timeout = timeout_s
+        # A reused HTTP/1.1 keep-alive connection already has a socket: http.client
+        # only applies ``conn.timeout`` when it CONNECTS, so assigning the attribute
+        # alone left the socket pinned to the timeout of the request that created
+        # the connection (e.g. initialize's 3.0s) and cut later prefetch calls
+        # (7.6s budget) short.  Sync the live socket timeout for every request.
+        sock = conn.sock
+        if sock is not None:
+            sock.settimeout(timeout_s)
         try:
             conn.request(method, path, body=raw, headers=headers)
             resp = conn.getresponse()
@@ -197,8 +205,7 @@ class ServiceClient:
             data = resp.read()
             close_hdr = (resp.getheader("Connection") or "").lower()
         finally:
-            if timeout is not None:
-                conn.timeout = old_timeout
+            conn.timeout = old_timeout
         if close_hdr == "close":
             self._tls.conn = None
         try:

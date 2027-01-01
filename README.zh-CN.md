@@ -291,7 +291,7 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 
 ### 服务模式（`LEDGER_TRANSPORT=service`）
 
-服务进程（`python -m service run --port 0 --state-dir <dir>`，写出带端口和 token 的 `service.json`）持有库和索引；网关经本机 loopback HTTP 用 Bearer token 访问它，客户端超时 7.6 s（高于服务端名义 7.4 s 入口上限、低于宿主 8 s join）。`prefetch` 把剩余墙钟作为 `budget_ms` 传给服务，服务端把入口预算封顶为 `min(7000, budget_ms − 200)`（下限 1 ms，永不传 0）。索引状态不出服务进程，服务进程是数据库的**唯一写者**。服务端上限：请求体 ≤ 4 MB、`prefetch.query` ≤ 200,000 字符、`tool.call.args` ≤ 1 MB、在飞请求 16（`503 overloaded`，`service.stop` 和 health 豁免）、实例 32（按最久未用驱逐）。
+服务进程（`python -m service run --port 0 --state-dir <dir>`，写出带端口和 token 的 `service.json`）持有库和索引；网关经本机 loopback HTTP 用 Bearer token 访问它，客户端超时 7.6 s（高于服务端名义 7.4 s 入口上限、低于宿主 8 s join）。`prefetch` 把剩余墙钟作为 `budget_ms` 传给服务，服务端把入口预算封顶为 `min(7000, budget_ms − 200)`（下限 1 ms，永不传 0）。索引状态不出服务进程，服务进程是数据库的**唯一写者**。服务端上限：请求体 ≤ 4 MB、`prefetch.query` ≤ 200,000 字符、`tool.call.args` ≤ 1 MB、在飞请求 16（`503 overloaded`，`service.stop` 和 health 豁免）、实例 32（按最久未用驱逐）。`service` 模式下插件入口只在本插件包命名空间内加载 loopback 薄客户端：不向 `sys.path` 加任何路径、不占用顶层 `core`/`adapter`/`service` 名，因此默认 home 与 `profiles/<name>` 两份插件副本可以在同一个 multiplexed gateway 进程里各自 import + 注册（两个 profile 各自保留记忆 provider）。客户端每次请求把超时同步到复用的 keep-alive socket，首请求的短超时（如 `initialize` 3.0 s）不再封顶后续 `prefetch`（契约 7.6 s 预算）。
 
 ## 归档
 

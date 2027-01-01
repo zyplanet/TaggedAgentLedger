@@ -13,8 +13,8 @@ from typing import Any, Optional
 
 from agent.memory_provider import MemoryProvider, RecallStatus
 
-from adapter.service_client import ServiceClient, ServiceError
-from adapter.tool_schemas import tool_schemas
+from .service_client import ServiceClient, ServiceError
+from .tool_schemas import tool_schemas
 
 PROVIDER_LABEL = "ledger"
 # contract 3 §3.2 budget chain: host join 8000 > adapter client timeout 7600
