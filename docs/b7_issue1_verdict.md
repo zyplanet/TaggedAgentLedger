@@ -1,6 +1,9 @@
 # T7-ISSUE1 正式独立验收报告（issue #1：M1b 首查 + jieba + D 挂载）
 
-**verdict：FAIL —— 1 项合同条款未满足（C2：`entry.cancel` 未让 `RetokenizeJob` 在块边界停止）；其余 B1/B2、C1/C3/C4/C5/C6、A7-①、M1、发布门、全量测试/门禁全部 PASS。**
+**verdict：PASS（R1 复验后终判，2026-12-30）—— 首轮 FAIL 的 C2-7 已在 `516ac62` 修复并独立复验通过；全部条款（B1/B2、C1–C6、A7-①、M1、发布门、全量测试/门禁）PASS。**
+
+> 首轮（`1fb01da`）verdict = FAIL：C2-7 `entry.cancel` 未让 job 在块边界停止；R1（`516ac62`）修复后复验见 §8。
+> 结论：**T7-ISSUE1 可合并**（B4 的 ≥3 轮重启样本仍留部署阶段，用 `p7_b4_post_restart_check.py`）。
 
 @verifier 2026-12-30。验收对象：`feat/b7-issue1` 交付 `1fb01da`（含 `86f2f11`）+ 探针 `test/b7-issue1@4f17c17`。合同：`issues/batch7_issue1.md` §3–§6 + `dev@29f7992`。
 
@@ -78,4 +81,29 @@ python3 -m pytest tests -q                             # 628 passed
 python3 tools/b7_golden_gate.py                        # B7 GOLDEN GATE PASSED (31 + 57, A7 median 87.57ms)
 python3 tools/release_gate.py                          # GATE PASSED（含 golden_gate --skip-probes 硬门）
 cargo test --no-default-features --offline --manifest-path native/ledger-core-rs/Cargo.toml   # 11 passed
+```
+
+## 8. R1 复验（`feat/b7-issue1@516ac62`，2026-12-30）
+
+独立验收树：`D:\hermes-workspace\wt-verify-issue1-r1`（detach `516ac62` → merge `test/b7-issue1@b416446` + merge `origin/dev@7ecc0d1` → HEAD `a3b9226`）；`git diff origin/test/b7-issue1 HEAD -- tests/golden tests/acceptance tools/b7_golden_gate.py` 为空；`.pyd` sha == `5f433ee5…`，`native/`、`vendor/ledger_core_rs/` 相对 `1fb01da` 零改动（内核未动，无需复跑 cargo）。
+
+| 项 | 结果 |
+|---|---|
+| `run_all.py` | **87 PASS / 0 FAIL / 0 RED**（p1 17 / **p2 15** / p3 11 / p4 14 / p5 8 / p6 9 / p7 自检 4 / p8 9；INFO 7） |
+| C2-7（首轮唯一 RED） | **PASS**：`done_at_cancel=10 state_after=cancelled done_after=12/120 stopped=True`（`core/store.py::_retokenize_run` 三处检查改 `job._cancel or entry.cancel`，命中置 `cancelled`）；新增单测 `tests/test_b7_tokenizer_branch.py::test_c2_entry_cancel_stops_job_at_next_chunk_boundary` / `::test_c2_close_cancels_running_job_and_store_resumes`（O3 close 先 `job.cancel()+wait(5)`）均绿 |
+| `pytest tests -q` | **629 passed / 1 failed**：失败项为已知 Windows loopback flake `tests/test_service_skeleton.py::test_auth_unknown_method_bad_request_and_body_limit`，按先例隔离复跑 **3/3 passed**（`b7_i1_r1_flake_rerun3.log`），非回归 |
+| `tools/b7_golden_gate.py` | **B7 GOLDEN GATE PASSED**（金标 31 + 探针 57；A7 冻结语料中位 **84.298ms** 样本 `[83.29, 85.516, 99.737, 82.817, 84.298]`；120-term 长 query 中位 **1.061ms**） |
+| `tools/release_gate.py` | **GATE PASSED**（prewarm_1x 358.6ms、warm p95 680.9ms、add max 92.78ms、heartbeat 54.1ms、lock_wait p95 7.47ms、prewarm_2x 954.2ms≤6600；`PASS golden_gate(--skip-probes) rc=0`） |
+| D1 / O1 / O2 文案 | README 双语第二张 env 表旧行改为默认 `bigram` 口径；NOTES §7.2 与报告体积改干净树口径（7.70MB / 8.31MB，注明 8.94/9.60 为含 `__pycache__` 的 du 读数）；NOTES 增 O2 说明（`PrepareOutcome.global_ready` 只断言 global 索引对象已发布，召回面以 `warm_ready`/`deadline_hit` 为准） |
+| 测试日期窗口修复 | `tests/test_obs_v2.py`/`tests/test_obs_v3.py` 把硬编码 `"2026-01-01".."2026-12-31"` 改 `"2020-01-01"..今天(UTC)`（3 处，纯测试窗口；已核 diff 无其它断言变化，属既有计时炸弹修复） |
+| 剩余观察（非阻断） | O2 未改 `PrepareOutcome.global_ready` 语义（已文档化）；A7 单样本本次 99.737ms、中位 84.298ms（门按中位，余量 ~16%） |
+
+**R1 复验原样命令**
+
+```bash
+cd D:/hermes-workspace/wt-verify-issue1-r1
+python3 tests/acceptance/b7_issue1/run_all.py          # 87 PASS / 0 FAIL
+python3 -m pytest tests -q                             # 629 passed (+已知 loopback flake 隔离 3/3)
+python3 tools/b7_golden_gate.py                        # PASSED（31 + 57；A7 中位 84.298ms）
+python3 tools/release_gate.py                          # GATE PASSED（含 golden_gate --skip-probes）
 ```
