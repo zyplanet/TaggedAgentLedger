@@ -36,3 +36,35 @@ B8_REPO_ROOT=<被测仓库路径> python3 tests/acceptance/b8_issues/p3_issue8.p
 - #7：核 dev 新增 `tests/test_install_preserve.py`；核既有 `tests/test_plugin_loader.py`、`tests/test_cron_drill.py`、`tests/test_m4_host_chain.py` 全绿；核 README 双语/NOTES 写明 manifest 名、首装回退与清理方式；`G7-7` 依赖 T7-ISSUE1 合 `dev`（届时 GREEN）。
 - #8：核 `tests/test_b8_prewarm_scopes.py` 与 `tests/test_entry_validation.py::test_scope_cache_lru_evicts_oldest` 扩断言；核 `Entry.warm_keys_lock` 为 leaf lock（无反向嵌套）、8 个读写点走 helper/快照、`_warm_scope_keys` 返回只读快照；修复后 `G8-BENCH` 3 次原始样本与 issue 复现值（45 次 10079ms / 最差 715ms / 1→9–27 次）对比写进验收报告；B1/C2 兼容断言绿。
 - 三个 issue 的关闭都需部署 + 一次 gateway 重启（用户执行），`test/b8-issues` 不含在线部署验证。
+
+---
+
+## 4. 正式独立验收结论（2026-12-31，按 #裁决-8 分支分验）
+
+三条分支各自在独立 detach 验收 worktree 验收（`detach <交付sha>`，均为 `origin/test/b8-issues@ad2720e` 的后代，`git diff origin/test/b8-issues HEAD -- tests/acceptance/b8_issues docs/b8_acceptance.md` 为空；`git diff <base> HEAD -- TRACKER.md` 为空）。
+
+### 4.1 #6 — `feat/issue6-service@42cf38e`：**verdict = PASS**
+- 验收树 `D:\hermes-workspace\wt-verify-i6`（HEAD `42cf38e`）；改动面仅 `adapter/tool_schemas.py`(新)、`adapter/provider.py`、`adapter/service_client.py`、`adapter/service_provider.py`、`tests/test_service_skeleton.py`、`tests/test_architecture.py`（`git diff origin/dev HEAD -- tests/acceptance/b7_impl tests/golden tools/*` 为空）。
+- `p1_issue6.py`：**23 PASS / 0 FAIL / 0 RED**（配置四态 3 valid + 15 invalid 全过、`reason==""⟺is_available` 不变量、无网络桩 0 命中、`TOOL_SCHEMAS` 8 工具单源 + 深拷贝 + `LedgerProvider()==ServiceLedgerProvider()==tool_schemas()`、initialize 空保留/非空覆盖、`_reinitialize` 保留、服务停用后 `_schemas` 保留 + `not initialized` error 串、**真实 loopback 宿主顺序 `is_available→add_provider 8/8 路由→initialize→handle_tool_call` 返回服务端 `{count,build_ms,...}`**、停服/未 init 降级 error 串不抛、status 路径空 reason 不再出现、模块边界 + 架构测试）。
+- `pytest tests/test_service_skeleton.py tests/test_architecture.py -q`：**21 passed**；全量 `pytest tests -q`：**633 passed**（0 failed；stub 服务 teardown 处有一条既有 `Exception occurred during processing of request` 日志，非失败；3 条 warning 为 vendored jieba 既有 SyntaxWarning）。`adapter/provider.py` 相对 `origin/dev` 仅新增 `tool_schemas` import 与 `get_tool_schemas()` 改返单源，T7-ISSUE1 的 inproc 逻辑零丢失。
+
+### 4.2 #7 — `feat/issue7-install@ef10de7`：**verdict = PASS**
+- 验收树 `D:\hermes-workspace\wt-verify-i7`（HEAD `ef10de7`）；改动面仅 `plugin/install.py`、`tests/test_install_preserve.py`(新)、`README.md`、`README.zh-CN.md`、`NOTES.md`。
+- `p2_issue7.py`：**13 PASS / 0 FAIL / 0 RED / 1 INFO**（`G7-6b` 本机 Windows 无 symlink 创建权限 → 如实 INFO skip）。覆盖：干净首装 manifest v1 `files==deploy(50)` 排序且无 pycache 条目、staged 含 `vendor/jieba/{__init__,dict.txt,LICENSE}` 与 `vendor/ledger_core_rs/{pyd,SHA256SUMS}`；4 类本地增补（`start-tal.cmd`、`local_extra/notes.txt`、`local_extra/deep/x.bin`、空目录 `local_empty/`）字节相等保留、pycache 干扰不保留、stdout 4 行 `preserve:` + `preserved 4 repo-external path(s) not shipped by this install`、manifest 仍 == deploy；三次安装幂等（manifest 字节相等、无 note）；real-shaped home 无 `--allow-real` 拒装且快照不变、带 flag 装成且增补保留；旧 manifest 记录的旧 ship 文件被删且无 preserve 行、真增补保留；无 manifest 回退 `note: no previous install manifest...` 后重装不再 note；坏 manifest 不中止 + `note: install manifest unreadable...` + 重写合法 manifest；缺 home / target 是文件 `NotADirectoryError` 未改动；删 staged `vendor/jieba` 重装恢复；**删 `vendor/jieba` 后经 staged 插件召回 obs `tokenizer_branch='bigram'`（`impl='rust'`）**。
+- `pytest tests/test_plugin_loader.py tests/test_install_preserve.py tests/test_cron_drill.py tests/test_m4_host_chain.py -q`：**15 passed**；全量 `pytest tests -q`：**637 passed**。
+- **合同 §3.4 ⑤ 校验口径裁定**：合同原文为「校验每个 extra 文件存在且字节数一致（逐文件 `stat().st_size`，目录存在）」；实现即按 `dst.is_file() and dst.stat().st_size == src.stat().st_size` + 目录存在校验 → **符合合同文字，不构成缺陷**；sha256 内容级校验可作为后续可选加固（非本批要求，记 minor 建议）。`is_real_profile_home` 相对 `origin/dev` 零改动。
+
+### 4.3 #8 — `feat/issue8-prewarm@23d6b4b`：**verdict = PASS**
+- 验收树 `D:\hermes-workspace\wt-verify-i8`（HEAD `23d6b4b`）；改动面仅 `core/store.py`、`core/index_registry.py`、`tests/test_b8_prewarm_scopes.py`(新)、`tests/test_entry_validation.py`、`NOTES.md`。
+- `p3_issue8.py`：**7 PASS / 0 FAIL**——`G8-1` cap=2 顺序 `len=2`、s0 淘汰移出、构建恰 3；`G8-2` 重请求 +1；`G8-3` 一次 4 scope 构建恰 4；`G8-4` 失效保留请求集并重建；`G8-5` 1.2s 并发无异常、终态 warm、`len<=cap+1`；`G8-6` B1 三空 scope `ready 3/3`、零行构建 0、`len<=2`；**`G8-BENCH` 冻结基准（5000 行/45 scope/cap16/仅 prepare×45，rust 臂）3 次原始样本：合计 437.85 / 478.56 / 490.62 ms（中位 478.6 < 1000；修前中位 7857ms）、最差 15.77 / 14.99 / 17.13 ms（中位 15.8 < 100；修前中位 505ms）、`_build_scope_index` 45 / 45 / 45 次（≤46；修前 1022）、每次后 `len(_warm_scope_keys)<=16`（0 违例）、末次 `wait_warm(2.0)` 真且 `warming=False`**。独立复现数字与 dev 自报同量级（423.7ms/15.8ms/45 次）。
+- **跨批回归门（#裁决-8③）**：`B7_REPO_ROOT=D:\hermes-workspace\wt-verify-i8 python3 tests/acceptance/b7_issue1/run_all.py` → **87 PASS / 0 FAIL / 0 RED**（p1 17 含慢 scope 2500ms 降级；p2 15 含 C2 切换/取消；p3 11/p4 14/p5 8/p6 9/p7 4/p8 9），M1b/C2 未被「立即部分就绪返回」击穿。
+- 全量 `pytest tests -q`：**637 passed**；`tools/b7_golden_gate.py`：**PASSED**（金标 31 + 探针 57；A7 冻结语料中位 **83.639ms**、120-term 长 query 中位 **1.102ms**）；`tools/release_gate.py`：**GATE PASSED**（`prewarm_1x 339.5ms`、`warm_8k p95 664.8ms`、`add max 103.1ms`、`heartbeat 35.9ms`、`lock_wait p95 7.45ms`、`prewarm_2x_global 984.7ms≤6600`、`PASS golden_gate(--skip-probes) rc=0`）。
+- 代码复核：`Entry.warm_keys_lock` 为 leaf lock（只包 set 拷贝/合并/discard，锁序仅 `build_lock → warm_keys_lock`）；全部 `warm_scope_keys` 读写点改 helper/快照（`grep -rn warm_scope_keys core` 无裸 set 迭代）；淘汰 discard 在 `entry.current = IndexState(...)` 发布之后；`_drop_scope`/`_clear_scopes`/全量发布不清请求集；`empty_scope_ready` 随真实索引/失效清除；`_warm_scope_keys` 属性返 `frozenset` 快照；`_index_for` 零成员 scope 直接发 marker 不走 0 行 `build_index`。
+
+### 4.4 汇总
+| issue | commit | verdict | 验收探针 | 全量 pytest | 备注 |
+|---|---|---|---|---|---|
+| #6 | `42cf38e` | **PASS** | p1 23/23 | 633 passed | — |
+| #7 | `ef10de7` | **PASS** | p2 13/0/0 + 1 INFO(symlink 权限) | 637 passed | 校验按合同为 size 级；sha256 加固仅建议 |
+| #8 | `23d6b4b` | **PASS** | p3 7/7 + b7_issue1 87/0 | 637 passed | release_gate/golden_gate 全 PASS；bench 478.6ms/15.8ms/45 |
+三条合入 `dev` 后由 @verifier 在集成树上总跑 `b8_issues/run_all.py`（目标 44 PASS / 0 FAIL / 0 RED，含 1 INFO symlink skip）+ `b7_issue1/run_all.py`（87 PASS）再合 `main`；部署与 gateway 重启统一一次，由用户执行。
