@@ -66,6 +66,19 @@ def test_scope_cache_lru_evicts_oldest(store, monkeypatch):
     assert (("profile:dev",), None) in store._scope_cache
     assert (("session:s1",), None) in store._scope_cache
     assert (("project:p1",), None) not in store._scope_cache
+    # issue #8: LRU eviction also drops the key from the prewarm request set.
+    # Request three scopes under cap=2: one is evicted and must leave the
+    # request set; the steady state keeps warm_scope_keys within the cache.
+    out = store.prepare(
+        warm_wait_ms=4000,
+        scopes=[(["profile:dev"], None), (["project:p1"], None), (["session:s1"], None)],
+        detail=True,
+    )
+    assert store.wait_warm(10.0)
+    assert len(store._warm_scope_keys) <= 2
+    assert set(store._warm_scope_keys) <= set(store._scope_cache)
+    assert store._warming is False
+    assert out.global_ready is True
 
 
 # -- phase_json attribution --------------------------------------------------
