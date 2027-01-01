@@ -61,6 +61,8 @@ class ServiceLedgerProvider(MemoryProvider):
             with self._lock:
                 self._reason = reason or "ledger service unavailable"
             return False
+        with self._lock:
+            self._reason = ""  # available -> keep internal state clean (contract 2.1)
         return True
 
     def unavailable_reason(self) -> str:
@@ -138,7 +140,7 @@ class ServiceLedgerProvider(MemoryProvider):
             self._instance = instance
             server_schemas = list(res.get("tool_schemas") or [])
             self._server_schemas = server_schemas
-            self._schemas = server_schemas or self._schemas or tool_schemas()
+            self._schemas = server_schemas or self._schemas
             self._prompt = str(res.get("system_prompt_block") or self._prompt)
             self._backup_paths = list(res.get("backup_paths") or self._backup_paths)
             self._available = True
