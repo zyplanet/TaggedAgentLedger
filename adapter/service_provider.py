@@ -14,6 +14,7 @@ from typing import Any, Optional
 from agent.memory_provider import MemoryProvider, RecallStatus
 
 from adapter.service_client import ServiceClient, ServiceError
+from adapter.tool_schemas import tool_schemas
 
 PROVIDER_LABEL = "ledger"
 # contract 3 §3.2 budget chain: host join 8000 > adapter client timeout 7600
@@ -30,7 +31,12 @@ class ServiceLedgerProvider(MemoryProvider):
         self._instance = ""
         self._available = False
         self._reason = ""
-        self._schemas: list[dict[str, Any]] = []
+        # Issue #6: static schemas are available BEFORE initialize(). The host
+        # snapshots get_tool_schemas() at add_provider() time (before
+        # initialize) to build its tool routing table, so an empty list here
+        # silently removes the whole memory tool group.
+        self._schemas: list[dict[str, Any]] = tool_schemas()
+        self._server_schemas: list[dict[str, Any]] = []
         self._prompt = ""
         self._backup_paths: list[str] = []
         self._last_count: int | None = None
@@ -42,10 +48,35 @@ class ServiceLedgerProvider(MemoryProvider):
         return PROVIDER_LABEL
 
     def is_available(self) -> bool:
-        return self._available
+        """Host contract: configured/ready check only — NO network, no init.
+
+        The host asks this BEFORE ``initialize()`` (activation gate) and
+        ``hermes memory status`` asks it without ever initializing, so it must
+        not depend on ``initialize()`` having run: a readable ``service.json``
+        with a valid loopback port is enough. RPC health is strictly
+        initialize()/call time (a dead service degrades there, never here).
+        """
+        info, reason = self._client.config_status()
+        if info is None:
+            with self._lock:
+                self._reason = reason or "ledger service unavailable"
+            return False
+        with self._lock:
+            self._reason = ""  # available -> keep internal state clean (contract 2.1)
+        return True
 
     def unavailable_reason(self) -> str:
-        return self._reason
+        """Non-empty whenever :meth:`is_available` is False (issue #6).
+
+        The host logs this verbatim; an empty string produced the misleading
+        "reports unavailable" warning with no cause. Only returns "" when the
+        provider IS available.
+        """
+        if self.is_available():
+            return ""
+        with self._lock:
+            reason = self._reason
+        return reason or "ledger service unavailable"
 
     def backup_paths(self) -> list[str]:
         return list(self._backup_paths)
@@ -78,9 +109,14 @@ class ServiceLedgerProvider(MemoryProvider):
             self._reason = f"ledger service unavailable: {type(exc).__name__}: {exc}"
             return
         instance = str(res.get("instance_id") or "")
+        server_schemas = list(res.get("tool_schemas") or [])
         with self._lock:
             self._instance = instance
-            self._schemas = list(res.get("tool_schemas") or [])
+            # merge rule (issue #6): the service's own tool_schemas replace the
+            # static list when non-empty; an empty/missing list (older service)
+            # keeps the static list so the routing snapshot stays complete.
+            self._server_schemas = server_schemas
+            self._schemas = server_schemas or tool_schemas()
             self._prompt = str(res.get("system_prompt_block") or "")
             self._backup_paths = list(res.get("backup_paths") or [])
             self._available = bool(instance)
@@ -102,7 +138,9 @@ class ServiceLedgerProvider(MemoryProvider):
             return False
         with self._lock:
             self._instance = instance
-            self._schemas = list(res.get("tool_schemas") or self._schemas)
+            server_schemas = list(res.get("tool_schemas") or [])
+            self._server_schemas = server_schemas
+            self._schemas = server_schemas or self._schemas
             self._prompt = str(res.get("system_prompt_block") or self._prompt)
             self._backup_paths = list(res.get("backup_paths") or self._backup_paths)
             self._available = True

@@ -419,6 +419,28 @@ python tests/venv_smoke.py          # 仅标准库环境（bigram 分支）冒�
 - **O2 说明（分支切换未完成时的 `global_ready`）**：以 `LEDGER_TOKENIZER_BRANCH=jieba` 打开仍是 bigram 行的库时，`prepare(warm_wait_ms=200)` 可能很快返回 `global_ready=True`，此刻 RetokenizeJob 尚未把行迁到目标分支、本轮索引只含目标分支已有的行（`_tokens` 对尚未迁移的行是占位）。召回面以 `warm_ready`/`deadline_hit` 与部分就绪降级为准：切换未完成时 `tiered_search` 会给出 `warm_ready=False`（可在 `deadline_hit=True` 时拿到全局已有证据），job 完成后标脏重建即 `warm_ready=True`。`PrepareOutcome.global_ready` 只断言 global 索引对象已发布。
 - **测试面**：新增 `tests/test_b7_m1b.py`（B1×4 两臂、B2×4）与 `tests/test_b7_tokenizer_branch.py`（C1/C2/C3/C5/C6 共 13 条）。
 
+### 7.3 install 集合判定与部署清单（issue #7，batch8）
+
+- **分界**：jieba 入仓（`vendor/jieba/`）与 `recall_event.tokenizer_branch` 已由 batch7/T7-ISSUE1 覆盖；本节只讲 `plugin/install.py` 的部署模型。
+- **manifest**：`<hermes_home>/plugins/ledger/.tal-install-manifest.json`，内容 `{"version": 1, "files": [...]}`（`sort_keys`，UTF-8，尾换行）；`files = deploy_files()` —— 本次从仓库拷出的全部目标相对 posix 路径 = `plugin/ledger/**`（落在 target 根）+ `COPY_DIRS` 树 + 存在的 `COPY_FILES`，排除 `__pycache__` / `*.pyc` / `*.pyo` 与 manifest 自身。
+- **判定（按集合，不硬编码路径）**：`known = 旧 manifest.files`（无旧 manifest 时 `= deploy_files()`）；`target_files = scan_target(target) - {manifest}`（跳过 `__pycache__` 目录、`*.pyc`/`*.pyo`，记录空目录为带尾 `/` 的条目）；`extras = sorted(target 中不在 known 里的条目)`。
+- **旧版 ship、新版删的文件**：它在旧 manifest 里 → 不是 extras → 随重建删除（不会永久残留）。**首装无旧 manifest** 的回退：`known = deploy`，target 里不在当前部署集的文件保守保留一次并打印 `note: no previous install manifest; comparing against this repo deploy list`，写回 manifest 后不再误判；用户按打印清单人工清理。**坏 manifest**（解析失败/结构不符）不中止：打印 `note: install manifest unreadable; falling back to repo deploy list`，行为同回退。
+- **保留流程**：`extras` 先 `copy2` 暂存到 target 兄弟目录 `.ledger-install-preserve-<pid>-<rand>` → `rmtree(target)` → 拷 repo（忽略 `__pycache__`/`*.pyc`/`*.pyo`）→ 把 extras 写回 target → 逐文件验存在且字节数一致（目录存在）→ 成功才删暂存目录；任一步失败 `raise RuntimeError("install failed to preserve local additions: ...")`，异常消息带暂存目录路径且不删暂存、不静默丢。
+- **stdout**：每个 extra 一行 `preserve: <rel>`（排序，目录带尾 `/`）；非空时一行 `preserved N repo-external path(s) not shipped by this install`；无旧 manifest 且有 extras 时再加 `note:` 行；无 extras 不打印任何 preserve/汇总/note（普通输出干净）。`install()` 返回值仍 `Path`（target）；`main()` 仍打 `installed ledger provider -> <target>`；`--check` 不变。
+- **守卫与边界**：`is_real_profile_home` 一字未改，未授权真实 home 在**读 target/写任何东西之前** `raise PermissionError`（target 不变）；`--allow-real` 与普通路径共用同一保留逻辑。`home` 不存在 → `NotADirectoryError`；`target` 存在但不是目录 → `NotADirectoryError`（新增明确化）；target 内出现符号链接或非普通文件 → `scan_target` 在任何改动前 `raise RuntimeError`（防 `rmtree` 跟链）。
+- **测试**：`tests/test_install_preserve.py`（deploy 集、干净装、增补保留+打印+pycache 清理、旧 ship 文件删除、无 manifest 回退 note、坏 manifest 不中止、guard/target-is-file、未授权真实 home 不动 target + allow-real 保留）；探针 `tests/acceptance/b8_issues/p2_issue7.py` 14 项（13 PASS + 1 INFO symlink skip）。
+
+### 7.4 prewarm 请求集与 LRU 淘汰收敛（issue #8，batch8）
+
+- **根因**：`_publish_scope_state` 的 LRU 淘汰只删 `scopes`/`scope_order`，被淘汰 key 还留在 `entry.warm_scope_keys` → worker 的 `missing` 恒非空 → 在 `range(8)` 里反复重建刚淘汰的 scope（45 scope / cap 16 / 5000 行基准修前：45 次 prepare 合计 7381–7969 ms、最差 497–522 ms、`_build_scope_index` 1006–1041 次）；请求集无锁、worker 直接迭代裸 `set`，与 `update` 并发会 `RuntimeError: Set changed size during iteration` 被 worker 的 `except Exception: pass` 吞掉 → 预热静默中止。
+- **不变量**：I1 稳态 `warm_scope_keys ⊆ scope_cache` 且 `len <= MAX_SCOPE_CACHE(16)`；I2 LRU 淘汰（cap）同刻从请求集移出（在 `entry.current = IndexState(...)` **发布之后**，同一 `build_lock` 临界区内），失效/全量重建（`_drop_scope`/`_clear_scopes`/`_publish_locked` 清 scopes）**不**移出请求集（预热需要重建）；I3 请求集稳定且 ≤cap 时 worker `missing == []` 可达并退出；I4 任何线程不在无保护下迭代/修改请求集。
+- **Entry（`core/index_registry.py`）**：`warm_keys_lock = threading.Lock()` 是 **leaf lock**（只包住 set 的拷贝/合并/discard，不跨 I/O、不调 `_plan_warm`、不嵌套 `build_lock`/`conn_lock`；锁序只允许 `build_lock → warm_keys_lock`）。helper：`add_warm_scope_keys(keys)`、`discard_warm_scope_keys(keys)`、`warm_scope_keys_snapshot() -> frozenset`。`LedgerStore._warm_scope_keys` 属性改返回快照 `frozenset`（只读视图）。store 内所有读写点（`prepare` 入口、`start_prewarm`、`_prewarm_worker`、`_prewarm_once`、`_plan_warm` 传参、`_prewarm_once` 末尾 scope 列表）全部走 helper / 快照，无裸 set 迭代残留。
+- **B1 联动**：空 scope 的「应立即就绪」记在 `entry.empty_scope_ready`（同锁）：`_publish_scope_state` 发布 `_EMPTY_SCOPE_INDEX` 时记入、发布真实索引/失效时移出（`_drop_scope`/`_clear_scopes`/`_publish_locked` 丢弃的 key）。这样 cap < 请求空 scope 数时，被 LRU 淘汰的空 scope 仍算 ready（`ready_scopes` 含请求键、不建 0 行 index），且请求集按淘汰规则 ≤ cap。`_index_for` 对零成员 scope 直接发布 marker（不再走 0 行 `build_index`）。
+- **请求多于 cap 不风暴**：`_prepare_wait` 增加收敛出口——global 就绪、worker 空闲且 `warm_scope_keys ⊆ scope_cache` 时立即以部分就绪返回（否则「请求的 scope 永远多于可缓存数」会让 `start_prewarm` 反复重拉 worker 形成淘汰风暴）。请求 4 scope / cap 2 实测 `_build_scope_index` 恰 4 次、返回值 `global_ready=True`、`len(_warm_scope_keys)==2`。
+- **不改**：`MAX_SCOPE_CACHE=16` 与 LRU 语义、B2 常数（`SCOPE_WAIT_CAP_MS=2500` 等）、`warm_ready`/`deadline_hit` 定义、B1 空 scope 语义、C2 retokenize 语义。
+- **基准（冻结协议：5000 行 / 45 `session:s00..s44` / cap 16 / 仅 prepare 45 次 / rust 臂）**：修前（验收方基线）合计 7381–7969 ms、最差 497–522 ms、构建 1006–1041 次；**修后** 3 次重复合计 **417.8 / 423.7 / 446.3 ms**（中位 423.7 < 1000）、最差 **14.3 / 16.5 / 15.8 ms**（中位 15.8 < 100）、构建 **45 次**（≤46）、每次后 `len(_warm_scope_keys) <= 16`、末次 `wait_warm` 真且 `warming=False`。
+- **测试**：`tests/test_b8_prewarm_scopes.py`（cap=2 顺序 3 scope 与请求集同步、重请求已淘汰 scope +1 次、一次请求 4 scope 无风暴、失效保留请求集并重建、并发 1s 无异常且收敛、B1 空 scope 超 cap ready 不构建、Entry helper/锁契约）+ `tests/test_entry_validation.py::test_scope_cache_lru_evicts_oldest` 扩一条淘汰后 `warm_scope_keys ⊆ scope_cache` 且 `len<=2` 断言；探针 `tests/acceptance/b8_issues/p3_issue8.py` 7/7 PASS。
+
 ---
 
 ## 8. 归属

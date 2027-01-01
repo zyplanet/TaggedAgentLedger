@@ -133,6 +133,8 @@ memory:
 
 > `install.py` 只拷文件，不改配置；装完需要重启宿主进程，运行中的进程不会热加载插件。
 
+> **重装不毁本地增补（issue #7）**：`install.py` 把本次从仓库拷出的全部文件记在 `<plugins/ledger>/.tal-install-manifest.json`。下次装时，target 里**不在**该 manifest 中的文件或空目录都算「repo 之外的本机增补」（你自己加的入口脚本、笔记、额外目录）：先暂存到 target 兄弟目录 → 重建后再写回 → 逐文件校验字节数 → 打印 `preserve: <路径>` 和汇总行 `preserved N repo-external path(s) not shipped by this install`。上一版 manifest 里记过、当前仓库已不再 ship 的文件**不算**增补——重建时照删（不会永久残留）。`__pycache__`/`*.pyc`/`*.pyo` 永不算增补（重建会清掉）。首次安装没有旧 manifest 时退回拿「当前仓库部署清单」比较并打印 `note: no previous install manifest; comparing against this repo deploy list`：按打印的清单人工清理不需要的保留项，写出 manifest 后下一次不再出现该 note。
+
 **3. 确认可用**
 
 重启后对 agent 说一句“记一下：我在用 WSL 跑训练”，再问它“我平时怎么跑训练的”，或让它调用 `memory_stats`。
