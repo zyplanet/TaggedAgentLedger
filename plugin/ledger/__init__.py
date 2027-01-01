@@ -3,26 +3,39 @@
 Installed as ``$HERMES_HOME/plugins/ledger/``: this ``__init__.py`` plus copies
 of the repo's ``core/``, ``adapter/``, ``cron/`` and ``vendor/`` packages. The
 loader imports this module and calls ``register(ctx)``; the AST check also sees
-the ``MemoryProvider`` contract here (``register_memory_provider`` call +
-subclass import), so discovery works even without the text heuristic.
+the ``MemoryProvider`` contract here (``register_memory_provider`` call), so
+discovery works even without the text heuristic.
 
-Namespace guard (ruling 10)
----------------------------
-This plugin exposes generic top-level package names (``core``, ``adapter``,
-``brain4agent``) on the Hermes process's ``sys.path``. Before doing that it
-checks that none of them is already loaded from somewhere else or would be
-resolved from an earlier ``sys.path`` entry. A conflict refuses the load with a
-clear message instead of silently shadowing another plugin's ``core`` (or being
-shadowed by it).
+Transports (``LEDGER_TRANSPORT``)
+---------------------------------
+``service`` (recommended for the multiplexed gateway)
+    The plugin only loads the thin loopback client (``ServiceLedgerProvider``)
+    from inside its own package namespace (relative imports). It puts NOTHING
+    on ``sys.path`` and never occupies the generic top-level names ``core`` /
+    ``adapter`` / ``service`` / ``brain4agent`` / ``vendor`` — so one plugin
+    copy per profile home (default + ``profiles/<name>``) can be imported and
+    registered in the SAME Hermes process, each getting its own
+    ``ServiceLedgerProvider`` pointing at the shared loopback service.
+
+``inproc`` (default; single-copy in-process store)
+    The plugin exposes its own top-level packages on ``sys.path`` and imports
+    ``LedgerProvider`` (which pulls in ``core``). Namespace guard (ruling 10)
+    below refuses the load when any of those generic top-level names is
+    already loaded from another tree or resolves from an earlier ``sys.path``
+    entry, instead of silently shadowing / being shadowed.
 """
 
 from __future__ import annotations
 
+import hashlib
+import importlib
 import os
 import sys
+import types
 from pathlib import Path
 
-# Top-level modules this plugin puts on sys.path / imports from its own tree.
+# Top-level modules this plugin puts on sys.path / imports from its own tree
+# (inproc transport only; the service transport owns none of them).
 OWNED_TOP_LEVEL = ("core", "adapter", "brain4agent", "service")
 
 
@@ -113,27 +126,77 @@ def _package_dir(name: str, root: Path) -> Path:
     return Path("vendor") / "brain4agent"
 
 
-_ROOT = _find_root()
-_CONFLICT = namespace_conflict(_ROOT)
-if _CONFLICT:
-    raise ImportError(
-        f"ledger plugin refused to load (namespace guard): {_CONFLICT}; "
-        "remove the conflicting module or reinstall the plugin in its own home"
-    )
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
-
-from adapter.provider import LedgerProvider  # noqa: E402
-from adapter.service_provider import ServiceLedgerProvider  # noqa: E402
-
-
 def _transport() -> str:
     return (os.environ.get("LEDGER_TRANSPORT", "inproc") or "inproc").strip().lower()
+
+
+def _load_inproc_classes():
+    """In-process transport: guard, expose the plugin tree on ``sys.path`` and
+    import the store-backed provider (pulls in ``core``). Raises ImportError
+    when a generic top-level name collides (ruling 10 namespace guard)."""
+    global _ROOT, _CONFLICT
+    root = _find_root()
+    _ROOT = root
+    _CONFLICT = namespace_conflict(root)
+    if _CONFLICT:
+        raise ImportError(
+            f"ledger plugin refused to load (namespace guard): {_CONFLICT}; "
+            "remove the conflicting module or reinstall the plugin in its own home"
+        )
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from adapter.provider import LedgerProvider  # noqa: E402
+    from adapter.service_provider import ServiceLedgerProvider  # noqa: E402
+
+    return LedgerProvider, ServiceLedgerProvider
+
+
+def _load_thin_service_provider(here: Path):
+    """Service transport: load the thin loopback client strictly inside this
+    plugin's own package namespace.
+
+    No plugin-root ``sys.path`` entry, no top-level ``core``/``adapter``/
+    ``service``/``vendor`` module, no ``core``/``vendor`` import: two profile
+    copies in one process register side by side.  Under the Hermes loader the
+    plugin is a synthetic package (``__package__`` set, ``__path__`` = plugin
+    dir), so plain relative imports stay namespaced.  A bare-module load (no
+    package context) or a package whose directory does not hold ``adapter/``
+    (repo checkout layout: ``plugin/ledger/__init__.py`` with ``adapter/`` at
+    the repo root) gets a private package name derived from the plugin root.
+    """
+    if __package__:
+        try:
+            from .adapter.service_provider import ServiceLedgerProvider
+            return ServiceLedgerProvider
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").rsplit(".", 1)[-1] not in ("adapter", "service_provider"):
+                raise
+    base = here if (here / "adapter" / "service_provider.py").is_file() else _find_root()
+    name = "_tal_ledger_thin_" + hashlib.sha1(str(base).encode("utf-8")).hexdigest()[:12]
+    pkg = sys.modules.get(name)
+    if pkg is None:
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [str(base)]
+        pkg.__package__ = name
+        sys.modules[name] = pkg
+    return importlib.import_module(f"{name}.adapter.service_provider").ServiceLedgerProvider
+
+
+if _transport() == "service":
+    # Thin client only: nothing top-level, nothing on sys.path.
+    ServiceLedgerProvider = _load_thin_service_provider(Path(__file__).resolve().parent)
+else:
+    LedgerProvider, ServiceLedgerProvider = _load_inproc_classes()
 
 
 def register(ctx) -> None:
     """Loader entry point: one fresh provider; ``LEDGER_TRANSPORT=service`` picks the thin client."""
     if _transport() == "service":
         ctx.register_memory_provider(ServiceLedgerProvider())
-    else:
-        ctx.register_memory_provider(LedgerProvider())
+        return
+    provider_cls = globals().get("LedgerProvider")
+    if provider_cls is None:
+        # Imported in service mode, registering in inproc mode: load the
+        # store-backed provider now (guard + sys.path insert happen here).
+        provider_cls, _service_cls = _load_inproc_classes()
+    ctx.register_memory_provider(provider_cls())
