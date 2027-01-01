@@ -173,7 +173,8 @@ def build_task_xml(
 
     ``mode`` is ``"logon"`` (InteractiveToken + LeastPrivilege; a normal user
     can register it; runs only while the user is logged on) or ``"boot"``
-    (S4U + BootTrigger + LogonTrigger; requires an elevated registration).
+    (S4U + LeastPrivilege + BootTrigger + LogonTrigger; requires an elevated
+    registration).
     """
     if mode not in ("logon", "boot"):
         raise ValueError(f"unknown mode: {mode!r}")
@@ -195,7 +196,7 @@ def build_task_xml(
     )
     arguments = " ".join(_quote_arg(a) for a in argv)
     logon_type = "S4U" if mode == "boot" else "InteractiveToken"
-    run_level = "" if mode == "boot" else "      <RunLevel>LeastPrivilege</RunLevel>\n"
+    run_level = "      <RunLevel>LeastPrivilege</RunLevel>\n"
 
     logon_trigger = (
         "    <LogonTrigger>\n"
@@ -444,11 +445,34 @@ def cmd_install(args: argparse.Namespace, runner=default_runner, platform: str |
         print(f"service-task: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    # 1) back up an existing task of the same name (never overwrite a backup)
+    # 1) read-only probe: would this replace an existing task of the same name?
     q_res = runner(["schtasks", "/Query", "/TN", c["task_name"], "/XML"])
     q_rc = int(getattr(q_res, "returncode", 1))
     q_raw = _decode(getattr(q_res, "stdout", b"")).rstrip("\r\n")
     existed = q_rc == 0 and "<Task" in q_raw
+
+    # 2) --dry-run: print the XML, write nothing, create nothing, no backup export
+    if args.dry_run:
+        if existed and not args.backup_dir:
+            print(
+                f"service-task: note: a task named {c['task_name']!r} already exists; "
+                "a real install would require --backup-dir (exit 2)",
+                file=sys.stderr,
+            )
+        elif existed and args.backup_dir:
+            print(
+                f"service-task: note: existing task XML would be backed up to "
+                f"{Path(args.backup_dir).expanduser().resolve()}",
+                file=sys.stderr,
+            )
+        print(xml_text)
+        print(
+            f"# dry-run: would run: schtasks /Create /TN {c['task_name']} /XML <temp.xml> /F",
+            file=sys.stderr,
+        )
+        return EXIT_OK
+
+    # 3) real install: an existing task must be exported first (never overwrite a backup)
     backup_path: Path | None = None
     if existed:
         if not args.backup_dir:
@@ -462,14 +486,6 @@ def cmd_install(args: argparse.Namespace, runner=default_runner, platform: str |
         backup_path = _unique_backup_path(Path(args.backup_dir).expanduser().resolve(), c["task_name"])
         backup_path.write_text(q_raw, encoding="utf-8")
         print(f"service-task: backed up existing task to {backup_path}")
-
-    if args.dry_run:
-        print(xml_text)
-        print(
-            f"# dry-run: would run: schtasks /Create /TN {c['task_name']} /XML <temp.xml> /F",
-            file=sys.stderr,
-        )
-        return EXIT_OK
 
     fd, tmp_name = tempfile.mkstemp(prefix=f"{c['task_name']}-", suffix=".xml")
     tmp = Path(tmp_name)

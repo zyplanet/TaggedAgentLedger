@@ -295,26 +295,38 @@ python -m core.obs.cli maintenance        # 手动跑一次 rollup + 保留/容�
 
 #### 开机自启与进程守护（Windows 计划任务 + supervisor）
 
-`tools/service_task.py` 是 Windows 上让服务开机自启并自动重拉的通用参考实现（仅标准库、无任何本机硬编码路径）。它复用仓库原生入口 `python -m service run`，注册一个运行 supervisor 循环的计划任务：
+服务模式只有在服务真的在跑时才有用。两件事得同时成立：机器重启或被误杀后服务自己回来；而你故意 `python -m service stop` 时它真的停住、不再被拉起。`tools/service_task.py` 是 Windows 上同时拿到这两点的通用参考实现（用任务计划程序，仅标准库、不自造守护 daemon）；Linux 与 macOS 用本节末尾的原生配置片段。
 
 ```powershell
+# 把 PATH\TO 换成你自己的路径再粘贴。
+
 # 登录用户时启动（默认模式，普通用户免管理员权限即可安装）
-python tools/service_task.py install --plugin-root <plugin-root> --state-dir <state-dir> --port 18765 --python <python.exe> --tokenizer-branch jieba --hermes-agent-root <hermes-agent-dir>
+python tools\service_task.py install --plugin-root PATH\TO\plugin-root --state-dir PATH\TO\state-dir --port 18765 --python PATH\TO\python.exe --tokenizer-branch jieba --hermes-agent-root PATH\TO\hermes-agent
 
-python tools/service_task.py status --json          # 任务模式、service.json 元数据（绝不含 token）、/v1/health、日志尾部
-python tools/service_task.py uninstall              # 卸载计划任务
+python tools\service_task.py status --json     # 任务模式、service.json 元数据（绝不含 token）、/v1/health、日志尾部
+python tools\service_task.py uninstall         # 卸载计划任务
 
-python -m service stop --state-dir <state-dir>      # 优雅停止（rc=0）→ supervisor 随之退出，不再重拉
-python -m service restart --state-dir <state-dir>   # 停掉并拉起新进程（仍受守护）
+# 在插件根目录下执行，`python -m service` 才能解析到
+python -m service stop --state-dir PATH\TO\state-dir      # 优雅停止（rc=0）→ supervisor 随之退出，不再重拉
+python -m service restart --state-dir PATH\TO\state-dir   # 停掉并拉起新进程（仍受守护）
 ```
 
-- `--plugin-root` 是包含 `service/`、`core/`、`vendor/` 的目录（仓库根目录，或部署后的 `plugins/ledger`）。它会被放到 `PYTHONPATH` 上且 **`vendor` 在最前**，保证 `import jieba` 用 vendored 版本；服务会 import `agent.*` 时再加 `--hermes-agent-root`。
-- 守护分两层。supervisor 循环在服务**非零退出**（被强杀/崩溃）时等待 `--restart-delay` 秒（默认 3）后重拉；服务**干净退出**（`rc=0`，`python -m service stop` 就是这种）则 supervisor 一起退出。计划任务本身由 `RestartOnFailure`（默认 999 次 / 1 分钟）+ 触发器保活与跨重启拉起，并设 `ExecutionTimeLimit=PT0S`、`MultipleInstancesPolicy=IgnoreNew`、电池不限制。日志写 `<state-dir>/service-supervisor.log`；`service.json` 里的 bearer token 永不打印、永不写日志。
-- **模式与权限边界。** `--mode logon`（默认）注册 `LogonTrigger`（延迟 15 s）+ `InteractiveToken` + `LeastPrivilege`，普通用户可装，但需要该用户登录桌面后才会运行。`--mode boot` 注册 `BootTrigger`（延迟 10 s）+ `LogonTrigger`（延迟 15 s），`LogonType=S4U`，无需交互登录即可启动；注册需要管理员（UAC 提权）终端，非管理员运行会以退出码 5 给出清晰指引，不会硬失败留下一堆坏状态。覆盖同名已有任务时必须显式给 `--backup-dir <dir>`：先导出旧任务 XML，**已有的备份文件永不覆盖**；不给该参数则拒绝安装（退出码 2）且不做任何改动。
-- **分词分支与首次启动。** 传 `--tokenizer-branch jieba`（或安装时设 `LEDGER_TOKENIZER_BRANCH`）会把该环境变量固化进服务环境。把已有库从 `bigram` 切到 `jieba` 会在可中止的后台任务里重分词全部行——约 5000 行需要数十秒（约 40–60 s）；窗口内召回按契约 fail-open 返回空而不是卡死，迁移完成后自动恢复稳态。
-- **升级重装注意。** 升级前先优雅停服务：运行中的服务（以及 `inproc` 模式的 gateway）会内存映射 `vendor/ledger_core_rs/*.pyd` 等原生扩展，Windows 下被映射的文件删不掉。先 `python -m service stop --state-dir <state-dir>`，替换文件后再用计划任务（`schtasks /Run /TN <task-name>`）或 `python -m service restart` 拉起。
+`status` 输出示例（`--json` 返回同样字段并附 `supervisor_log_tail`；bearer token 永不出现）：
 
-Linux / macOS 不套用这个 Windows 工具，直接用系统原生机制（命令仍是 `python -m service run`，`vendor` 放在 `PYTHONPATH` 最前）：
+```
+task 'TAL_Ledger_Service': installed (mode=boot)
+service: pid 24020 alive=True port 18765 started_at 2027-01-01T13:34:06+00:00
+health : ok=True pid=24020 tokenizer_branch=jieba
+```
+
+- `--plugin-root` 是包含 `service/`、`core/`、`vendor/` 的目录（仓库根目录，或部署后的 `plugins/ledger`）。它会被放到 `PYTHONPATH` 上且 **`vendor` 在最前**，保证 `import jieba` 用 vendored 版本；服务会 import `agent.*` 时再加 `--hermes-agent-root`。`install --dry-run` 只打印将要注册的 XML，不写盘、不做任何改动。
+- 守护分两层。supervisor 循环在服务**非零退出**（被强杀/崩溃）时等待 `--restart-delay` 秒（默认 3）后重拉；服务**干净退出**（`rc=0`，`python -m service stop` 就是这种）则 supervisor 一起退出。计划任务本身由 `RestartOnFailure`（默认 999 次 / 1 分钟）+ 触发器保活与跨重启拉起，并设 `ExecutionTimeLimit=PT0S`、`MultipleInstancesPolicy=IgnoreNew`、电池不限制。supervisor 日志（`<state-dir>/service-supervisor.log`）是追加写且**永不轮转**——变大请自行裁剪或删除；服务若持续崩溃，默认会一直按 `--restart-delay` 重拉，可用 `--max-restarts N` 设上限；PID 频繁变化时看 `status` 打印的日志尾部定位原因。`service.json` 里的 bearer token 永不打印、永不写日志。
+- **按“启动”的含义选模式。** `--mode logon`（默认）注册 `LogonTrigger`（延迟 15 s）+ `InteractiveToken` + `LeastPrivilege`，普通用户可装，但需要该用户登录桌面后才会运行。`--mode boot` 注册 `BootTrigger`（延迟 10 s）+ `LogonTrigger`（延迟 15 s），`LogonType=S4U` + `RunLevel=LeastPrivilege`，无需交互登录即可启动；注册需要管理员（UAC 提权）终端，非管理员运行会以退出码 5 给出清晰指引，不会硬失败留下一堆坏状态。覆盖同名已有任务时必须显式给 `--backup-dir <dir>`：先导出旧任务 XML，**已有的备份文件永不覆盖**；不给该参数则拒绝安装（退出码 2）且不做任何改动。
+- **分词分支与首次启动。** 传 `--tokenizer-branch jieba`（或安装时设 `LEDGER_TOKENIZER_BRANCH`）会把该环境变量固化进服务环境。把已有库从 `bigram` 切到 `jieba` 会在可中止的后台任务里重分词全部行——约 5000 行约需 40–60 s；窗口内召回按契约 fail-open 返回空而不是卡死，迁移完成后自动恢复稳态。
+- **升级重装注意。** 升级前先优雅停服务：运行中的服务（以及 `inproc` 模式的 gateway）会内存映射 `vendor/ledger_core_rs/*.pyd` 等原生扩展，Windows 下被映射的文件删不掉。先 `python -m service stop --state-dir <state-dir>`，替换文件后再用计划任务（`schtasks /Run /TN <task-name>`）或 `python -m service restart` 拉起。
+- **边界声明（它不负责什么）。** 它只守护服务进程，不守护 gateway 或 Hermes 本身；这个工具是 Windows 任务计划程序的包装（其它平台用下面的 systemd/launchd 片段替代）；`install --dry-run` 只打印将要注册的 XML，不做任何改动。
+
+Linux / macOS 不套用这个 Windows 工具，直接用系统原生机制（命令仍是 `python -m service run`，`vendor` 放在 `PYTHONPATH` 最前）。下面的路径只是示例，请按你的安装位置调整。
 
 ```ini
 # /etc/systemd/system/tal-ledger.service（用户级可放 ~/.config/systemd/user/tal-ledger.service）
@@ -324,10 +336,10 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=<plugin-root>
-Environment=PYTHONPATH=<plugin-root>/vendor:<plugin-root>:<hermes-agent-dir>
+WorkingDirectory=/opt/tal-ledger
+Environment=PYTHONPATH=/opt/tal-ledger/vendor:/opt/tal-ledger:/opt/hermes-agent
 Environment=LEDGER_TOKENIZER_BRANCH=jieba
-ExecStart=/usr/bin/python3 -m service run --port 18765 --state-dir <state-dir>
+ExecStart=/usr/bin/python3 -m service run --port 18765 --state-dir /var/lib/tal-ledger
 Restart=on-failure
 RestartSec=3
 
@@ -344,11 +356,11 @@ WantedBy=multi-user.target
   <key>ProgramArguments</key><array>
     <string>/usr/bin/python3</string><string>-m</string><string>service</string>
     <string>run</string><string>--port</string><string>18765</string>
-    <string>--state-dir</string><string><state-dir></string>
+    <string>--state-dir</string><string>/var/lib/tal-ledger</string>
   </array>
-  <key>WorkingDirectory</key><string><plugin-root></string>
+  <key>WorkingDirectory</key><string>/opt/tal-ledger</string>
   <key>EnvironmentVariables</key><dict>
-    <key>PYTHONPATH</key><string><plugin-root>/vendor:<plugin-root>:<hermes-agent-dir></string>
+    <key>PYTHONPATH</key><string>/opt/tal-ledger/vendor:/opt/tal-ledger:/opt/hermes-agent</string>
     <key>LEDGER_TOKENIZER_BRANCH</key><string>jieba</string>
   </dict>
   <key>RunAtLoad</key><true/>
@@ -381,7 +393,7 @@ cron 任务体是 `plugin/ledger/cron/ledger_archive.py`（由 Hermes 零模型 
 ## 测试
 
 ```bash
-python3 -m pytest tests -q      # 冻结树 519 passed（Python 3.14，装了 jieba）
+python3 -m pytest tests -q      # 全量套件（Python 3.14，装了 jieba；当前用例数见 NOTES.md）
 python tests/venv_smoke.py      # 仅标准库环境（bigram 分支）冒烟
 ```
 

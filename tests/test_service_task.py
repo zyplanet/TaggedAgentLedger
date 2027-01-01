@@ -144,6 +144,7 @@ def test_build_task_xml_boot_mode_and_overrides():
     root = ElementTree.fromstring(xml)
     principal = root.find("t:Principals/t:Principal", NS)
     assert principal.findtext("t:LogonType", namespaces=NS) == "S4U"
+    assert principal.findtext("t:RunLevel", namespaces=NS) == "LeastPrivilege"
     assert principal.findtext("t:UserId", namespaces=NS) == "PC\\alice"
     triggers = root.find("t:Triggers", NS)
     assert [c.tag.split("}")[1] for c in triggers] == ["BootTrigger", "LogonTrigger"]
@@ -244,6 +245,7 @@ def test_install_existing_task_without_backup_dir_refuses(tmp_path, capsys):
     assert "--backup-dir" in err
     assert not any("/Create" in c for c in runner.commands())
     assert not any("/Delete" in c for c in runner.commands())
+    assert list(tmp_path.rglob("Svc_Test-*.xml")) == []  # refused path writes nothing
 
 
 def test_install_backs_up_existing_task_and_never_overwrites_backup(tmp_path, capsys):
@@ -372,6 +374,35 @@ def test_install_dry_run_prints_xml_without_create(tmp_path, capsys):
     assert "<Task version=\"1.3\"" in out
     assert "--port 19999" in out
     assert all(c[:2] != ["schtasks", "/Create"] for c in runner.commands())
+    assert not (tmp_path / "state").exists()
+
+
+def test_install_dry_run_existing_task_no_backup_dir_touches_nothing(tmp_path, capsys):
+    """--dry-run with an existing task and no --backup-dir: rc 0, XML printed, zero writes."""
+    runner = FakeRunner(lambda cmd, **_kw: _Result(0, EXISTING_XML)
+                        if cmd[:2] == ["schtasks", "/Query"] else pytest.fail(f"unexpected {cmd}"))
+    rc = st.main(_base_install_args(tmp_path, "--dry-run"), runner=runner)
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert '<Task version="1.3"' in out
+    assert "--backup-dir" in err and "would require" in err
+    assert all(c[:2] != ["schtasks", "/Create"] for c in runner.commands())
+    assert not (tmp_path / "state").exists()
+    assert list(tmp_path.rglob("Svc_Test-*.xml")) == []
+
+
+def test_install_dry_run_existing_task_with_backup_dir_writes_no_backup(tmp_path, capsys):
+    """--dry-run with --backup-dir: note on stderr, but the backup dir is not written to."""
+    backup_dir = tmp_path / "backups"
+    runner = FakeRunner(lambda cmd, **_kw: _Result(0, EXISTING_XML)
+                        if cmd[:2] == ["schtasks", "/Query"] else pytest.fail(f"unexpected {cmd}"))
+    rc = st.main(_base_install_args(tmp_path, "--dry-run", "--backup-dir", str(backup_dir)), runner=runner)
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert '<Task version="1.3"' in out
+    assert "would be backed up to" in err
+    assert all(c[:2] != ["schtasks", "/Create"] for c in runner.commands())
+    assert not backup_dir.exists() or list(backup_dir.glob("*")) == []
 
 
 def test_uninstall_success_not_installed_and_failure(tmp_path, capsys):
